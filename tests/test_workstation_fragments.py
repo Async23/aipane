@@ -855,7 +855,7 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
         self.assertIn("tmux-session-picker", text)
         self.assertIn("AIPANE_PICKER_ORIGIN_PANE=#{pane_id}", text)
         self.assertIn("bind y run-shell", text)
-        self.assertIn("unbind -n DoubleClick1Status", text)
+        self.assertIn("bind -n DoubleClick1Status", text)
         self.assertIn("unbind -n MouseDown1Border", text)
         self.assertIn("bind -n DoubleClick1Border resize-pane -Z -t =", text)
         self.assertIn("bind -n MouseDown3Border display-menu", text)
@@ -1059,6 +1059,7 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                 (r"M-S-K", r"resize-pane -U 2"),
                 (r"M-S-L", r"resize-pane -R 2"),
                 (r"DoubleClick1Border", r"resize-pane -Z -t ="),
+                (r"DoubleClick1Status", r".*resize-pane -Z -t =.*"),
                 (r"MouseDown3Border", r"display-menu.*Copy Session Ref.*Copy Raw Session ID"),
                 (r"M-MouseDown3Border", r"display-menu.*Copy Session Ref.*Copy Raw Session ID"),
             ):
@@ -1066,7 +1067,6 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                     root_keys,
                     re.compile(rf"root\s+{key_name}\s+{cmd_pattern}"),
                 )
-            self.assertNotRegex(root_keys, re.compile(r"root\s+DoubleClick1Status\b"))
             self.assertNotRegex(root_keys, re.compile(r"root\s+MouseDown1Border\b"))
             fmt0 = subprocess.run(
                 [
@@ -1850,6 +1850,7 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                 "list-clients", "-t", "drag", "-F", "#{client_pid}",
             ).stdout.strip().splitlines()[0]
             drag_var = f"AIPANE_STATUS_DRAG_{client_pid}"
+            dbl_var = f"AIPANE_STATUS_DBLCLICK_{client_pid}"
             time.sleep(0.15)
             drain()
 
@@ -1953,8 +1954,8 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
             self.assertEqual(window_order(), [(1, "AAA"), (2, "BBB"), (3, "CCC"), (4, "DDD")])
             tmux("send-keys", "-t", pane1, "-X", "cancel")
 
-            # 6. Click A then 40ms later drag B→D must NOT zoom any window, and
-            # double-clicking a status tab must NOT zoom either (zoom lives on pane borders).
+            # 6. Click A then 40ms later drag B→D must NOT zoom C via delayed DoubleClick1Status,
+            # while a real same-tab double-click zooms and double-clicking again unzooms.
             for idx in (1, 2, 3, 4):
                 tmux("split-window", "-d", "-t", f"drag:{idx}", "sleep 120")
             time.sleep(0.35)
@@ -1981,8 +1982,9 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                 if line.endswith(":1")
             ]
             self.assertEqual(zoomed, [], f"click-then-drag triggered stray zoom: {zoomed}")
+            self.assertIsNone(global_env(dbl_var))
 
-            # Restore order AAA BBB CCC DDD, then verify same-tab double-click does NOT zoom.
+            # Restore order AAA BBB CCC DDD, then test real same-tab double-click zoom & unzoom.
             send_drag(21, 30, 9, 30)
             self.assertTrue(
                 wait_until(
@@ -1995,14 +1997,28 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
             send_release(3, 30)
             send_press(3, 30)
             send_release(3, 30)
-            time.sleep(0.45)
-            drain()
-            self.assertEqual(
-                tmux(
-                    "display-message", "-p", "-t", "drag:1", "#{window_zoomed_flag}"
-                ).stdout.strip(),
-                "0",
-                "double-click on status tab unexpectedly zoomed pane",
+            self.assertTrue(
+                wait_until(
+                    lambda: tmux(
+                        "display-message", "-p", "-t", "drag:1", "#{window_zoomed_flag}"
+                    ).stdout.strip() == "1",
+                    timeout=2.0,
+                ),
+                "double-click on same status tab did not zoom pane",
+            )
+            time.sleep(0.35)
+            send_press(3, 30)
+            send_release(3, 30)
+            send_press(3, 30)
+            send_release(3, 30)
+            self.assertTrue(
+                wait_until(
+                    lambda: tmux(
+                        "display-message", "-p", "-t", "drag:1", "#{window_zoomed_flag}"
+                    ).stdout.strip() == "0",
+                    timeout=2.0,
+                ),
+                "second double-click on same status tab did not unzoom pane",
             )
 
             # 7. Rapid 3 consecutive drags at ~45ms intervals (hits SecondClick + TripleClick).
@@ -2940,8 +2956,8 @@ class DocsPointerTests(unittest.TestCase):
         self.assertIn("| `Cmd+B` | toggle tmux statusline |", cheatsheet)
         self.assertIn("| `prefix T` / `Cmd+B` | toggle current session statusline |", cheatsheet)
         self.assertIn("| double-click pane top bar | zoom / unzoom that pane |", cheatsheet)
+        self.assertIn("| double-click status window label | zoom / unzoom that window's pane |", cheatsheet)
         self.assertIn("| right-click pane top bar | pane menu", cheatsheet)
-        self.assertNotIn("double-click status window label", cheatsheet)
         self.assertIn("red-background `OFF` badge", cheatsheet)
         self.assertIn(
             "| `prefix P` | indexed colour palette "
