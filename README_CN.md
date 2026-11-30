@@ -1,8 +1,55 @@
 # aipane
 
-面向日常 AI CLI 工作流的 zsh 工具集与 Agent Skills 套件：通过 tmux 窗格编排多个 AI 工具、清理相关进程、可选的 **Ghostty + tmux 工作台**（Cmd 键位桥、广播输入、窗口标签多行换行），以及一套中文 `aipane-*` Agent Skills。
+面向日常多 AI CLI 并行工作流的编排与治理套件：零索引跨工具会话检索、孤儿 MCP/无头浏览器清理、可选的 **Ghostty + tmux 工作台**，以及可独立安装的中文 `aipane-*` Agent Skills。
 
-[English README](README.md) | [Agent Skills 目录](skills/README.md) | [会话恢复与发布机制](docs/recovery-runtime.md)
+[English README](README.md) | [Agent Skills 目录](skills/README.md) | [Ghostty + tmux 工作台文档](docs/ghostty-tmux-workstation.md) | [会话恢复与发布机制](docs/recovery-runtime.md)
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workstation-overview-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workstation-overview-light.svg">
+  <img alt="aipane Ghostty + tmux 多 Agent 工作台总览" src="docs/assets/workstation-overview-dark.svg" width="100%">
+</picture>
+
+## 快速上手（按需渐进接入）
+
+按实际需求选用任意一层；除非你主动在个人配置里 `include` / `source`，否则不会改动现有的 `~/.tmux.conf` 或 Ghostty 配置：
+
+### 1. 仅安装独立 Agent Skills（跨系统即装即用，无需 zsh / tmux）
+
+将 7 个无环境依赖的通用工作流技能（`aipane-cold-critique`、`aipane-semantic-residue-review`、`aipane-first-principles`、`aipane-readme-governance` 等）直接装入 Claude Code、Codex、Cursor 或 Antigravity：
+
+```bash
+npx skills add Async23/aipane
+
+# 或按需安装单个独立技能：
+npx skills add Async23/aipane --skill aipane-cold-critique
+```
+
+### 2. CLI 与 zsh 工具集（`ai`、`aipane-sessions`、`killmcp`、`killrod`）
+
+克隆仓库并运行幂等安装脚本（可先加 `--dry-run` 预览将创建的软链与 `.zshrc` 变更）：
+
+```bash
+git clone https://github.com/Async23/aipane.git ~/.aipane
+~/.aipane/install.sh --zshrc
+source ~/.zshrc
+```
+
+装好后可立即体验跨 7 个编程 CLI 的零索引本地会话检索与进程清理预演：
+
+```bash
+aipane-sessions list --limit 10   # 列出本机近期 Claude/Codex/dsh/Grok/Pi/Kimi/Antigravity 会话
+killmcp --dry-run                 # 预览过期或孤立的 MCP 辅助进程（不实际终止）
+killrod --dry-run                 # 预览残留的 Rod 与 Playwright 无头浏览器进程
+ai cxp --layout main-left         # 一键切分三窗格：Claude Code + Codex + Pi
+```
+
+> [!TIP]
+> 如果只想把独立命令行工具（`aipane-sessions`、`aipane-cleanup`、`aipane-doctor`）软链到 `~/.local/bin` 而不写入 `.zshrc`，直接执行 `~/.aipane/install.sh` 即可。后续更新运行 `git -C ~/.aipane pull --ff-only && ~/.aipane/install.sh`。
+
+### 3. 可选：Ghostty + tmux 多 Agent 工作台
+
+需要 `Cmd` 快捷键桥、pane 级子集广播、带实时活动脉冲的多行窗口标签栏，以及 `Cmd+Opt+P` 跨会话拾取弹窗时，按需引入两份公开配置片段即可，详见下方 [可选：Ghostty + tmux 工作台](#可选ghostty--tmux-工作台)。
 
 ## 架构与工程设计
 
@@ -33,146 +80,42 @@
 | 命令 / 表面 | 说明 |
 |---|---|
 | `ai [--new\|-n] [--layout\|-l <layout>] <tools_string> [tool_args...]` | 直接启动一个 AI CLI，或在 tmux 窗格中编排多个 CLI |
+| `aipane-sessions <list\|find\|read\|yank>` | 无后台索引查询、检索、导出或复制 7 个 AI CLI 的本地会话 |
 | `killmcp [options]` | 清理过期、已分离或孤立的 MCP 辅助进程 |
 | `killrod [options]` | 强制清理匹配的 Rod/Leakless 浏览器进程和 Playwright `chrome-headless-shell` 进程 |
-| 可选 Ghostty + tmux 工作台 | Cmd↔tmux 键位桥、广播、窗口标签多行（**不会**被 `init.zsh` 加载） |
-| `skills/`（`aipane-*`） | 8 个中文 Agent Skills：含 1 个工作台会话检索技能（`aipane-sessions`）与 7 个可独立复用的通用工作流技能（代码残留审计、零前情冷审、README 治理、公开长文改写、Obsidian CLI 等） |
+| 可选 Ghostty + tmux 工作台 | Cmd↔tmux 键位桥、pane 级广播、窗口标签多行、`Cmd+Opt+P` 会话拾取器（**不会**被 `init.zsh` 加载） |
+| `skills/`（`aipane-*`） | 8 个中文 Agent Skills：含 1 个工作台会话检索技能（`aipane-sessions`）与 7 个可独立复用的通用工作流技能（代码残留审计、零前情冷审、第一性原理、README 治理、公开长文改写、Obsidian CLI、Skill 编写评审） |
 
 > [!WARNING]
-> 部分 `ai` 启动器（含 `ai c` 启动 Claude Code）会关闭对应工具的审批检查；清理命令会终止进程。请先确认命令定义，不确定时先用 `--dry-run` 检查清理范围。
-
-## 安装
-
-```bash
-git clone https://github.com/Async23/aipane.git ~/.aipane
-grep -qxF 'source ~/.aipane/init.zsh' ~/.zshrc 2>/dev/null ||
-  printf '\nsource ~/.aipane/init.zsh\n' >> ~/.zshrc
-source ~/.zshrc
-```
-
-更新已有安装：
-
-```bash
-git -C ~/.aipane pull --ff-only
-```
+> 默认配置下，部分 `ai` 启动器（`c`、`x`、`g`、`k`）会附加免确认参数（`--dangerously-skip-permissions`、`--yolo`、`--always-approve`、`--auto`），清理命令会终止匹配进程。若希望保留各工具默认的交互式权限确认，请在 `source ~/.aipane/init.zsh` 前粘贴下方 [可选配置](#可选配置) 中的安全模式覆盖项；不确定清理范围时先执行 `killmcp --dry-run` / `killrod --dry-run`。
 
 ## 依赖
 
-- macOS 和 zsh
-- Claude Code：供 `ai` 的 `c` 工具使用（不用 `c` 时可省略）
-- tmux：供多工具 `ai` 调用，以及使用 `--new` 或 `--layout` 时使用
-- 其他 `ai` 工具对应的可选 CLI：Codex、dsh-TUI（`dsh-tui`）、Grok、Pi（`pi`）、Kimi Code（`kimi`）或 Antigravity CLI（`agy`）
+- macOS 和 zsh（供 `init.zsh` 与工作台脚本使用；独立 `skills/` 不限操作系统）
+- `~/.local/bin` 已加入 `PATH`（供 `./install.sh` 软链的 CLI 工具使用）
+- tmux：供多工具 `ai` 调用，以及使用 `--new` 或 `--layout` 时使用（交互弹窗需安装 `fzf`）
+- 按需安装你实际使用的 AI CLI：Claude Code（`claude`）、Codex（`codex`）、dsh-TUI（`dsh-tui`）、Grok（`grok`）、Pi（`pi`）、Kimi Code（`kimi`）或 Antigravity CLI（`agy`）
 
 `ai x` 这类单工具调用默认在当前 shell 中运行；未使用 `--new` 或 `--layout` 时不依赖 tmux。
 
-## 可选：Ghostty + tmux 工作台
-
-为多 AI CLI 窗格准备的终端壳层。**不会**被 `init.zsh` 加载。个人字体/主题/TPM 仍放本机；公共片段只做 **include/source**。
-
-| 部分 | 作用 |
-|------|------|
-| Ghostty Cmd 桥 | `Cmd+S` prefix；单次 `Cmd+T/W/D/[]/…`；`Cmd+I` 中央弹窗重命名；`Cmd+Opt+P` 打开交互式会话与窗格拾取器；`Cmd+Opt+Y` 复制当前窗格 AI 会话引用（`<agent>:<id>`）；`Cmd+Opt+Shift+Y` 进入本窗原地多格会话复制选格 |
-| Shift+Enter | tmux 里给 Codex 等稳定换行（→ Ctrl+J） |
-| tmux workstation | 数字连按跳窗、zoom 保持导航、pane 级子集广播与无弹窗数字直选、pane 顶栏、256 色表、vi 复制 |
-| window-wrap | 状态栏窗口标签最多 3 行 |
-| copy-mode `Y` | 可选长截图，依赖 [tmux-shot](https://github.com/Async23/tmux-shot) |
-
-**深色主题**
-
-![深色主题下的 tmux 终端 256 色表弹窗](docs/assets/tmux-colour-palette-dark.png)
-
-**浅色主题**
-
-![浅色主题下的 tmux 终端 256 色表弹窗](docs/assets/tmux-colour-palette-light.png)
-
-```bash
-AIPANE_ROOT="${AIPANE_ROOT:-$HOME/.aipane}"
-mkdir -p ~/.local/bin
-ln -sf "$AIPANE_ROOT/bin/aipane-doctor" ~/.local/bin/aipane-doctor
-ln -sf "$AIPANE_ROOT/bin/tmux-rename-window-popup" ~/.local/bin/tmux-rename-window-popup
-ln -sf "$AIPANE_ROOT/bin/tmux-session-picker" ~/.local/bin/tmux-session-picker
-ln -sf "$AIPANE_ROOT/bin/tmux-session-pick" ~/.local/bin/tmux-session-pick
-ln -sf "$AIPANE_ROOT/bin/tmux-close-window-popup" ~/.local/bin/tmux-close-window-popup
-ln -sf "$AIPANE_ROOT/bin/tmux-colour-palette" ~/.local/bin/tmux-colour-palette
-ln -sf "$AIPANE_ROOT/bin/tmux-window-jump" ~/.local/bin/tmux-window-jump
-ln -sf "$AIPANE_ROOT/bin/tmux-layout-cycle" ~/.local/bin/tmux-layout-cycle
-ln -sf "$AIPANE_ROOT/bin/tmux-pane-sync" ~/.local/bin/tmux-pane-sync
-ln -sf "$AIPANE_ROOT/bin/tmux-status-autohide" ~/.local/bin/tmux-status-autohide
-ln -sf "$AIPANE_ROOT/bin/aipane-activity" ~/.local/bin/aipane-activity
-ln -sf "$AIPANE_ROOT/bin/tmux-window-wrap" ~/.local/bin/tmux-window-wrap
-ln -sf "$AIPANE_ROOT/bin/ai-restart" ~/.local/bin/ai-restart
-ln -sf "$AIPANE_ROOT/bin/aipane-dsh-tui-pill" ~/.local/bin/aipane-dsh-tui-pill
-ln -sf "$AIPANE_ROOT/bin/aipane-sessions" ~/.local/bin/aipane-sessions
-```
-
-重命名弹窗要求 `PATH` 中存在 `fzf`。
-
-**Ghostty**（`~/.config/ghostty/config`）— 个人外观 + include：
-
-```ini
-config-file = /path/to/aipane/conf/ghostty-tmux.conf
-```
-
-**tmux**（`~/.tmux.conf`）：
-
-```tmux
-source-file ~/.aipane/conf/tmux-workstation.conf
-source-file ~/.aipane/conf/tmux-window-wrap.conf
-```
-
-| 路径 | 作用 |
-|------|------|
-| `conf/ghostty-tmux.conf` | Cmd 桥 + Shift+Enter |
-| `conf/tmux-workstation.conf` | prefix、键位、广播、状态栏样式 |
-| `conf/tmux-window-wrap.conf` | 窗口列表多行 |
-| `bin/aipane-doctor` | 只读检查安装与 Agent Activity 布线 |
-| `bin/tmux-rename-window-popup` | 中央弹窗、稳定目标的窗口重命名 UI |
-| `bin/tmux-session-picker` | 交互式 AI 会话与窗格拾取器弹窗（`Cmd+Opt+P` / `prefix+Q`） |
-| `bin/tmux-session-pick` | 同窗口无弹窗空间多格 AI 会话复制选格控制器（`Cmd+Opt+Shift+Y` / `prefix+Y`，`f` 切换青色 `agent:sid` / 品红纯 `sid`） |
-| `bin/tmux-colour-palette` | 终端索引色表（`0–255`） |
-| `bin/tmux-window-jump` | 同数字连按、精确 index 的窗口选择器 |
-| `bin/tmux-layout-cycle` | 3 态布局循环与 4+ 窗格列优先网格切换器（`prefix Space`） |
-| `bin/tmux-pane-sync` | pane 级 `synchronize-panes` 子集广播与无弹窗数字直选控制器 |
-| `bin/tmux-status-autohide` | 可选的按 session 状态栏自动隐藏状态机（`@aipane-status-auto-hide`） |
-| `bin/tmux-window-wrap` | 渲染 CLI |
-| `bin/aipane-activity` | Agent Activity CLI |
-| `bin/aipane-sessions` | 零索引跨 Agent 本地会话检索与导出 CLI（`list` / `find` / `read`） |
-| `skills/aipane-sessions/SKILL.md` | 面向 Agent 的 `aipane-sessions` Skill |
-| `bin/ai-restart` | 原地安全重启并续接可恢复的 AI pane |
-| `bin/aipane-restore-executor` | 带验证、重试和持久 pending 意图的恢复执行器 |
-| [`integrations/`](integrations/README.md) | Agent 生命周期集成 |
-| `tests/test_agent_activity.py` | Agent Activity 行为测试 |
-| `tests/test_agent_activity_integrations.py` | Agent Activity 契约测试 |
-| `tests/test_restore_executor.py` | 恢复验证、重试与 pending 意图测试 |
-| `tests/test_tmux_window_jump.py` | window-jump 行为 + 真 tmux 测试 |
-| `tests/test_tmux_window_wrap.py` | window-wrap 单元 + 真 tmux 测试 |
-| `tests/test_workstation_fragments.py` | conf 片段结构测试 |
-| [`docs/ghostty-tmux-workstation.md`](docs/ghostty-tmux-workstation.md) | 安装与所有权 |
-| [`docs/cheatsheet.md`](docs/cheatsheet.md) | 键位速查 |
-| [`docs/tmux-window-wrap.md`](docs/tmux-window-wrap.md) | 换行与 Agent Activity 说明 |
-
-安装后或拉取 workstation 变更后运行 `aipane-doctor`。
-
-改 workstation conf 或 wrap 渲染器后：
-
-```bash
-python3 "$AIPANE_ROOT/tests/test_aipane_doctor.py"
-python3 "$AIPANE_ROOT/tests/test_agent_activity.py"
-python3 "$AIPANE_ROOT/tests/test_agent_activity_integrations.py"
-python3 "$AIPANE_ROOT/tests/test_tmux_window_jump.py"
-python3 "$AIPANE_ROOT/tests/test_workstation_fragments.py"
-python3 "$AIPANE_ROOT/tests/test_tmux_window_wrap.py"
-```
-
-若 Ghostty 已在运行，用 **Cmd+Shift+,**（`reload_config`）重载配置以加载 include。
-
 ## 可选配置
 
-在加载 `init.zsh` 之前设置覆盖值：
+在 `~/.zshrc` 中、`source ~/.aipane/init.zsh` **之前**设置环境变量覆盖。
+
+若希望**保留各 CLI 默认的交互式权限确认提示**（安全模式）：
+
+```bash
+export AIPANE_CLAUDE_LAUNCH_CMD="claude"
+export AIPANE_CODEX_LAUNCH_CMD="codex -c check_for_update_on_startup=false"
+export AIPANE_GROK_LAUNCH_CMD="grok"
+export AIPANE_KIMI_LAUNCH_CMD="kimi"
+```
+
+内置默认值（可按工具单独覆盖）：
 
 ```bash
 export AIPANE_CLAUDE_LAUNCH_CMD="claude --dangerously-skip-permissions"
-export AIPANE_CODEX_LAUNCH_CMD="codex --yolo"
+export AIPANE_CODEX_LAUNCH_CMD="codex --yolo -c check_for_update_on_startup=false"
 export AIPANE_DSH_LAUNCH_CMD="dsh-tui"
 export AIPANE_GROK_LAUNCH_CMD="grok --always-approve"
 export AIPANE_PI_LAUNCH_CMD="pi"
@@ -180,10 +123,7 @@ export AIPANE_KIMI_LAUNCH_CMD="kimi --auto"
 export AIPANE_AGY_LAUNCH_CMD="agy"
 ```
 
-加载这些覆盖值后，`ai --help` 会显示实际生效的启动命令。
-
-可选的 Claude Code 模型菜单及安装方式见
-[Claude Code 模型菜单](docs/claude-model-picker.md)。
+加载这些覆盖值后，`ai --help` 会显示实际生效的启动命令。自定义 Codex 启动命令时建议保留 `-c check_for_update_on_startup=false`，原因见 [Codex 活动状态上报说明](docs/tmux-window-wrap.md#codex-launcher-and-activity)。可选的 Claude Code 模型菜单及安装方式见 [Claude Code 模型菜单](docs/claude-model-picker.md)。
 
 ## `ai` 启动器
 
@@ -192,7 +132,7 @@ export AIPANE_AGY_LAUNCH_CMD="agy"
 | 键 | 工具 | 默认命令 |
 |---|---|---|
 | `c` | Claude Code | `claude --dangerously-skip-permissions` |
-| `x` | Codex | `codex --yolo` |
+| `x` | Codex | `codex --yolo -c check_for_update_on_startup=false` |
 | `d` | dsh-TUI | `dsh-tui` |
 | `g` | Grok | `grok --always-approve` |
 | `p` | Pi | `pi` |
@@ -226,21 +166,77 @@ ai cc                                     # 重复的键会启动重复的工具
 
 在 tmux 内，窗格布局会直接在当前窗格内原地切分，不影响同窗口的其他窗格；使用 `--new` 可改为新建窗口。在 tmux 外，窗格调用会创建临时会话并自动 attach。
 
-## 重启 AI Pane
+## 可选：Ghostty + tmux 工作台
 
-`ai-restart` 在原 tmux pane 中重启并续接可恢复的 AI 会话。
-完整预览、失败记录处理和固定运行版本的安装统一见
-[`会话恢复与稳定运行版本`](docs/recovery-runtime.md)。
+为多 AI CLI 窗格准备的终端壳层。**不会**被 `init.zsh` 加载。个人字体/主题/TPM 仍放本机；公共片段只做 **include/source**。
 
-macOS 完成通知 Adapter 与声音覆盖入口统一记录在
-[`docs/agent-notifications.md`](docs/agent-notifications.md)。
+| 部分 | 作用 |
+|---|---|
+| Ghostty Cmd 桥 | `Cmd+S` prefix；单次 `Cmd+T/W/D/[]/…`；`Cmd+I` 中央弹窗重命名；`Cmd+Opt+P` 打开交互式会话与窗格拾取器；`Cmd+Opt+Y` 复制当前窗格 AI 会话引用（`<agent>:<id>`）；`Cmd+Opt+Shift+Y` 进入本窗原地多格会话复制选格 |
+| Shift+Enter | tmux 里给 Codex 等稳定换行（→ Ctrl+J） |
+| tmux workstation | 数字连按跳窗、zoom 保持导航、pane 级子集广播与无弹窗数字直选、pane 顶栏、256 色表（`prefix P`）、vi 复制 |
+| window-wrap | 状态栏窗口标签最多 3 行换行，带下标 Agent 计数与活动脉冲 |
+| copy-mode `Y` | 可选长截图，依赖 [tmux-shot](https://github.com/Async23/tmux-shot) |
 
-dsh-TUI 的活动状态、精确会话恢复、通知与 Web 配置入口见
-[`docs/dsh-integration.md`](docs/dsh-integration.md)。
+### 1. 软链 CLI 与工作台可执行文件
 
-Antigravity CLI 的状态、精确恢复和通知安装入口见
-[`docs/antigravity-integration.md`](docs/antigravity-integration.md)。
+```bash
+~/.aipane/install.sh
+aipane-doctor
+```
 
+窗口重命名与会话拾取弹窗要求 `PATH` 中存在 `fzf`。
+
+### 2. 引入公共配置片段
+
+**Ghostty**（`~/.config/ghostty/config`）— 保留个人字体/主题后追加 include：
+
+```ini
+config-file = /Users/YOU/.aipane/conf/ghostty-tmux.conf
+```
+
+**tmux**（`~/.tmux.conf`）：
+
+```tmux
+source-file ~/.aipane/conf/tmux-workstation.conf
+source-file ~/.aipane/conf/tmux-window-wrap.conf
+```
+
+若 Ghostty 已在运行，用 **Cmd+Shift+,**（`reload_config`）重载配置，并在 tmux 中执行 `tmux source-file ~/.tmux.conf`。
+
+| 路径 | 作用 |
+|---|---|
+| `install.sh` | 幂等软链安装器（支持 `--dry-run`、`--zshrc`） |
+| `conf/ghostty-tmux.conf` | Cmd 桥 + Shift+Enter |
+| `conf/tmux-workstation.conf` | prefix、键位、广播、状态栏样式 |
+| `conf/tmux-window-wrap.conf` | 窗口列表多行 |
+| `bin/aipane-doctor` | 只读检查安装与 Agent Activity 布线 |
+| `bin/tmux-rename-window-popup` | 中央弹窗、稳定目标的窗口重命名 UI |
+| `bin/tmux-session-picker` | 交互式 AI 会话与窗格拾取器弹窗（`Cmd+Opt+P` / `prefix+Q`） |
+| `bin/tmux-session-pick` | 同窗口无弹窗空间多格 AI 会话复制选格控制器（`Cmd+Opt+Shift+Y` / `prefix+Y`，`f` 切换青色 `agent:sid` / 品红纯 `sid`） |
+| `bin/tmux-close-window-popup` | 中央弹窗、稳定目标的窗口关闭确认 |
+| `bin/tmux-colour-palette` | 终端索引色表（`0–255`，深浅主题实机截图见 [`docs/ghostty-tmux-workstation.md`](docs/ghostty-tmux-workstation.md)） |
+| `bin/tmux-window-jump` | 同数字连按、精确 index 的窗口选择器 |
+| `bin/tmux-layout-cycle` | 3 态布局循环与 4+ 窗格列优先网格切换器（`prefix Space`） |
+| `bin/tmux-pane-sync` | pane 级 `synchronize-panes` 子集广播与无弹窗数字直选控制器 |
+| `bin/tmux-status-autohide` | 可选的按 session 状态栏自动隐藏状态机（`@aipane-status-auto-hide`） |
+| `bin/tmux-window-wrap` | 渲染 CLI |
+| `bin/aipane-activity` | Agent Activity CLI |
+| `bin/aipane-sessions` | 零索引跨 Agent 本地会话检索与导出 CLI（`list` / `find` / `read` / `yank`） |
+| `skills/aipane-sessions/SKILL.md` | 面向 Agent 的 `aipane-sessions` Skill |
+| `bin/ai-restart` | 原地安全重启并续接可恢复的 AI pane |
+| `bin/aipane-restore-executor` | 带验证、重试和持久 pending 意图的恢复执行器 |
+| `lib/recovery_plan.py` | 带版本号与摘要保护的重启计划契约 |
+| [`integrations/`](integrations/README.md) | Agent 生命周期集成 |
+| [`docs/ghostty-tmux-workstation.md`](docs/ghostty-tmux-workstation.md) | 工作台安装、256 色表截图与配置所有权说明 |
+| [`docs/cheatsheet.md`](docs/cheatsheet.md) | 完整键位与鼠标操作速查 |
+| [`docs/tmux-window-wrap.md`](docs/tmux-window-wrap.md) | 换行与 Agent Activity 说明 |
+
+## 重启 AI Pane 与生命周期集成
+
+- **原地安全重启（`ai-restart`）**：完整预览、失败记录处理与只读运行副本发布回滚（`bin/aipane-release`）统一见 [`docs/recovery-runtime.md`](docs/recovery-runtime.md)。
+- **macOS 完成通知**：各 Agent 专属通知 App、点击跳回目标 tmux 窗格与提示音覆盖入口记录在 [`docs/agent-notifications.md`](docs/agent-notifications.md)。
+- **dsh-TUI 与 Antigravity 集成**：活动态上报、精确会话恢复与通知配置分别见 [`docs/dsh-integration.md`](docs/dsh-integration.md) 与 [`docs/antigravity-integration.md`](docs/antigravity-integration.md)。
 
 ## 进程清理
 
@@ -267,7 +263,6 @@ killrod --dry-run
 ```
 
 默认的 `all` 模式执行 Rod 和 MCP 清理。`--session-age` 用于清理旧 AI 会话树下的 MCP 辅助进程。
-
 在 `rod` 模式中，`--force` 会忽略进程年龄，选中所有匹配的 Rod/Leakless Chromium 进程以及所有匹配的 `ms-playwright/.../chrome-headless-shell` 进程。
 
 清理操作记录在 `~/logs/aipane-cleanup.log`。可通过以下环境变量覆盖时间阈值：
@@ -296,67 +291,24 @@ npx skills add Async23/aipane --skill aipane-cold-critique
 
 ```text
 .
+├── install.sh               # 幂等 CLI 与工作台软链安装脚本
 ├── init.zsh                 # zsh 入口
 ├── aipane.zsh               # 兼容入口
-├── lib/core.zsh
-├── lib/agent_activity.py    # Agent Activity 策略与证据 Adapter
-├── lib/agent_notifications.py # 通知适配与投递策略
+├── lib/                     # Agent Activity、会话检索、通知策略与重启计划契约
 ├── cmd/                     # ai/pane 与 kill* 命令
-├── bin/
-│   ├── aipane-cleanup
-│   ├── aipane-doctor
-│   ├── aipane-activity
-│   ├── aipane-claude-activity
-│   ├── ai-restart
-│   ├── ai-restore
-│   ├── aipane-restore-executor
-│   ├── rod-cleanup
-│   ├── tmux-rename-window-popup
-│   ├── tmux-colour-palette
-│   ├── tmux-window-jump
-│   └── tmux-window-wrap     # 可选状态栏渲染器
-├── conf/                    # 可选；不会被 init.zsh 加载
-│   ├── ghostty-tmux.conf
-│   ├── tmux-workstation.conf
-│   └── tmux-window-wrap.conf
-├── integrations/            # AI Tool Agent Activity Adapter
-│   ├── antigravity/
-│   ├── claude/
-│   ├── codex/
-│   ├── dsh/
-│   ├── grok/
-│   ├── kimi/
-│   └── pi/
+├── bin/                     # aipane-*、ai-restart 与 tmux-* 可执行文件
+├── conf/                    # 可选 Ghostty + tmux 配置片段（不会被 init.zsh 加载）
+├── integrations/            # 7 个 AI CLI 的生命周期与通知 Adapter
 ├── skills/                  # aipane-* Agent Skills（完整索引见 skills/README.md）
-├── docs/
-│   ├── agent-notifications.md
-│   ├── cheatsheet.md
-│   ├── ghostty-tmux-workstation.md
-│   └── tmux-window-wrap.md
-└── tests/
-    ├── ai-contracts.zsh
-    ├── ai-p-launches-pi.zsh
-    ├── aipane-cleanup-modes.sh
-    ├── aipane-cleanup-contracts.sh
-    ├── init-reload.zsh
-    ├── test_ai_restart.py
-    ├── test_aipane_doctor.py
-    ├── test_agent_activity.py
-    ├── test_agent_activity_integrations.py
-    ├── test_agent_notification_sounds.py
-    ├── test_agent_notifications.py
-    ├── test_kimi_notify.py
-    ├── test_session_restore.py
-    ├── test_tmux_window_jump.py
-    ├── test_tmux_window_wrap.py
-    └── test_workstation_fragments.py
+├── docs/                    # 工作台指南、键位速查、会话恢复机制与架构记录
+└── tests/                   # zsh、POSIX sh、Python 与 Node 契约及隔离 tmux 测试
 ```
 
 ## 验证
 
 ```bash
 zsh -n init.zsh aipane.zsh cmd/*.zsh lib/*.zsh tests/*.zsh
-sh -n bin/aipane-cleanup bin/aipane-claude-activity bin/rod-cleanup bin/tmux-colour-palette bin/tmux-rename-window-popup bin/tmux-window-jump tests/*.sh
+sh -n install.sh bin/aipane-cleanup bin/aipane-claude-activity bin/rod-cleanup bin/tmux-colour-palette bin/tmux-rename-window-popup bin/tmux-window-jump tests/*.sh
 
 zsh -fc '
   source ./init.zsh
@@ -373,14 +325,17 @@ zsh -fc '
 ./tests/aipane-cleanup-modes.sh
 ./tests/aipane-cleanup-contracts.sh
 
-# 可选工作台 / window-wrap
+# 工作台、安装器、会话检索与恢复契约测试
+python3 tests/test_install_sh.py
 python3 tests/test_ai_restart.py
 python3 tests/test_aipane_doctor.py
 python3 tests/test_agent_activity.py
 python3 tests/test_agent_activity_integrations.py
+python3 tests/test_codex_tmux_launch.py
 python3 tests/test_agent_notification_sounds.py
 python3 tests/test_agent_notifications.py
 python3 tests/test_kimi_notify.py
+python3 tests/test_recovery_plan.py
 python3 tests/test_session_restore.py
 python3 tests/test_restore_executor.py
 node --experimental-strip-types --test tests/pi-session-binding.test.mjs

@@ -34,25 +34,41 @@ Optional terminal shell for multi-agent CLI work. **Not** loaded by `init.zsh`.
 
 ## Install
 
+Link the CLI and workstation helpers into `~/.local/bin` via `./install.sh` (pass `--dry-run` first to preview):
+
+```bash
+~/.aipane/install.sh
+aipane-doctor
+```
+
+The rename and session-picker popups require `fzf` on `PATH`.
+
+<details>
+<summary>Manual symlink list (if not using <code>./install.sh</code>)</summary>
+
 ```bash
 AIPANE_ROOT="${AIPANE_ROOT:-$HOME/.aipane}"
 mkdir -p ~/.local/bin
 
 ln -sf "$AIPANE_ROOT/bin/aipane-doctor" ~/.local/bin/aipane-doctor
-ln -sf "$AIPANE_ROOT/bin/tmux-rename-window-popup" ~/.local/bin/tmux-rename-window-popup
-ln -sf "$AIPANE_ROOT/bin/tmux-session-picker" ~/.local/bin/tmux-session-picker
-ln -sf "$AIPANE_ROOT/bin/tmux-session-pick" ~/.local/bin/tmux-session-pick
-ln -sf "$AIPANE_ROOT/bin/tmux-close-window-popup" ~/.local/bin/tmux-close-window-popup
-ln -sf "$AIPANE_ROOT/bin/tmux-colour-palette" ~/.local/bin/tmux-colour-palette
+ln -sf "$AIPANE_ROOT/bin/aipane-sessions" ~/.local/bin/aipane-sessions
+ln -sf "$AIPANE_ROOT/bin/aipane-cleanup" ~/.local/bin/aipane-cleanup
+ln -sf "$AIPANE_ROOT/bin/aipane-activity" ~/.local/bin/aipane-activity
+ln -sf "$AIPANE_ROOT/bin/ai-restart" ~/.local/bin/ai-restart
+ln -sf "$AIPANE_ROOT/bin/aipane-dsh-tui-pill" ~/.local/bin/aipane-dsh-tui-pill
+ln -sf "$AIPANE_ROOT/bin/tmux-window-wrap" ~/.local/bin/tmux-window-wrap
 ln -sf "$AIPANE_ROOT/bin/tmux-window-jump" ~/.local/bin/tmux-window-jump
 ln -sf "$AIPANE_ROOT/bin/tmux-layout-cycle" ~/.local/bin/tmux-layout-cycle
 ln -sf "$AIPANE_ROOT/bin/tmux-pane-sync" ~/.local/bin/tmux-pane-sync
 ln -sf "$AIPANE_ROOT/bin/tmux-status-autohide" ~/.local/bin/tmux-status-autohide
-ln -sf "$AIPANE_ROOT/bin/aipane-activity" ~/.local/bin/aipane-activity
-ln -sf "$AIPANE_ROOT/bin/tmux-window-wrap" ~/.local/bin/tmux-window-wrap
+ln -sf "$AIPANE_ROOT/bin/tmux-session-picker" ~/.local/bin/tmux-session-picker
+ln -sf "$AIPANE_ROOT/bin/tmux-session-pick" ~/.local/bin/tmux-session-pick
+ln -sf "$AIPANE_ROOT/bin/tmux-rename-window-popup" ~/.local/bin/tmux-rename-window-popup
+ln -sf "$AIPANE_ROOT/bin/tmux-close-window-popup" ~/.local/bin/tmux-close-window-popup
+ln -sf "$AIPANE_ROOT/bin/tmux-colour-palette" ~/.local/bin/tmux-colour-palette
 ```
 
-The rename popup requires `fzf` on `PATH`.
+</details>
 
 Run `aipane-doctor` after installation and after pulling changes that add or
 move workstation executables. It is read-only: missing or misdirected required
@@ -79,6 +95,14 @@ index renumbering cannot change the target. `Ctrl-Space` also provides direct
 access to the tmux prefix. Use `prefix P` to open the complete indexed terminal
 colour palette, grouped into ANSI colours, an RGB cube, and grayscale. Scroll
 with the arrow keys and press `q` or `Esc` to close it.
+
+**Dark theme (`prefix P`)**
+
+![tmux indexed colour palette popup in dark theme](assets/tmux-colour-palette-dark.png)
+
+**Light theme (`prefix P`)**
+
+![tmux indexed colour palette popup in light theme](assets/tmux-colour-palette-light.png)
 
 ### tmux (`~/.tmux.conf`)
 
