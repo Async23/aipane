@@ -2,7 +2,31 @@
 
 A zsh toolkit and Agent Skills suite for daily AI CLI workflows: tmux pane orchestration for multiple AI tools, process cleanup, an optional **Ghostty + tmux workstation** (Cmd key bridge, broadcast, multi-line window list), and a collection of Chinese `aipane-*` Agent Skills.
 
-[中文文档 / Chinese README](README_CN.md) | [Agent Skills Index](skills/README.md)
+[中文文档 / Chinese README](README_CN.md) | [Agent Skills Index](skills/README.md) | [Recovery Runtime](docs/recovery-runtime.md)
+
+## Architecture & Engineering Highlights
+
+`aipane` treats multi-CLI AI workflows as a stateful systems problem rather than a bundle of shell aliases:
+
+```text
+  7 AI CLIs (Claude Code / Codex / dsh-TUI / Grok / Pi / Kimi / Antigravity)
+        │
+        ▼
+  Lifecycle & Evidence Adapters (integrations/ + lib/agent_activity.py)
+        │  fast tmux marker projection vs. verified runtime evidence (busy / idle / unknown)
+        ▼
+  Orchestration, Recovery & Lookup
+    ├── ai / tmux workstation  : pane layout, per-pane broadcast, spatial session pick
+    ├── ai-restart + executor  : versioned SHA-256 sealed plan, single-writer conflict checks,
+    │                            persistent pending-intent ledger, atomic release rollback
+    ├── aipane-sessions        : zero-index local session lookup/search/export across 7 tools
+    └── aipane-cleanup         : safe dry-run / age-gated orphan MCP & Chromium cleanup
+```
+
+- **Evidence-backed activity state ([`lib/agent_activity.py`](lib/agent_activity.py), [`integrations/`](integrations/README.md))**: separates fast tmux UI markers from authoritative runtime evidence across 7 heterogeneous CLIs (`busy` / `idle` / `unknown`), updating projections only on explicit reconcile/repair paths.
+- **Crash-safe restart & single-writer guards ([`lib/recovery_plan.py`](lib/recovery_plan.py), [`docs/recovery-runtime.md`](docs/recovery-runtime.md))**: seals destructive pane restarts into versioned, digest-protected plans, persists recovery intent before pane replacement, enforces pane/socket guards and single-writer session uniqueness, and supports immutable runtime releases with atomic `current`/`previous` rollback (`bin/aipane-release`).
+- **Zero-index cross-agent session CLI & standalone Skills ([`bin/aipane-sessions`](bin/aipane-sessions), [`skills/`](skills/README.md))**: queries local transcripts across all 7 coding agents without a background indexer, paired with 7 standalone Chinese workflow skills installable via `npx skills add`.
+- **Contract & live-tmux verification ([`tests/`](tests/))**: automated Python, shell, and Node test suites covering activity contracts, sealed recovery plans, retry/pending-intent state machines, release rollback, and live isolated tmux sessions.
 
 ## Features
 

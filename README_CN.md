@@ -2,7 +2,31 @@
 
 面向日常 AI CLI 工作流的 zsh 工具集与 Agent Skills 套件：通过 tmux 窗格编排多个 AI 工具、清理相关进程、可选的 **Ghostty + tmux 工作台**（Cmd 键位桥、广播输入、窗口标签多行换行），以及一套中文 `aipane-*` Agent Skills。
 
-[English README](README.md) | [Agent Skills 目录](skills/README.md)
+[English README](README.md) | [Agent Skills 目录](skills/README.md) | [会话恢复与发布机制](docs/recovery-runtime.md)
+
+## 架构与工程设计
+
+`aipane` 把多 AI CLI 并行工作流按有状态系统工程来组织，而不是零散的 shell 别名集合：
+
+```text
+  7 个 AI CLI（Claude Code / Codex / dsh-TUI / Grok / Pi / Kimi / Antigravity）
+        │
+        ▼
+  生命周期与证据适配层（integrations/ + lib/agent_activity.py）
+        │  将 tmux 快速展示投影与运行时证据安全判定（busy / idle / unknown）分离
+        ▼
+  编排、恢复与检索层
+    ├── ai / tmux 工作台       ：多窗格编排、pane 级子集广播、空间多格会话拾取
+    ├── ai-restart + 执行器    ：带版本号与摘要校验的重启契约、单写者冲突检查、
+    │                            持久化 pending 意图账本、只读运行副本原子回滚
+    ├── aipane-sessions        ：零索引跨 7 个工具的本地会话检索与导出
+    └── aipane-cleanup         ：支持 --dry-run 与存活阈值控制的孤儿 MCP/浏览器清理
+```
+
+- **基于运行时证据的活动态判定（[`lib/agent_activity.py`](lib/agent_activity.py)、[`integrations/`](integrations/README.md)）**：面向 7 个异构 CLI 将 tmux 快速展示标记与权威运行态证据解耦，对外统一输出 `busy` / `idle` / `unknown`，仅在显式修复路径下物化新投影。
+- **可验证的重启契约与原子发布回滚（[`lib/recovery_plan.py`](lib/recovery_plan.py)、[`docs/recovery-runtime.md`](docs/recovery-runtime.md)）**：将破坏性窗格重启封装为带 SHA-256 摘要与窗格守卫的 version 2 计划；执行器先原子落盘恢复意图再替换窗格，强制校验单写者会话唯一性，并配套只读运行副本的测试门禁与 `current` / `previous` 原子回滚（`bin/aipane-release`）。
+- **零索引跨工具会话检索与独立 Skills（[`bin/aipane-sessions`](bin/aipane-sessions)、[`skills/`](skills/README.md)）**：不常驻索引进程即可统一查询 7 个编程 Agent 的本地会话历史，并附带 7 个可独立安装的通用工作流 Skill。
+- **契约测试与隔离 tmux 实机验证（[`tests/`](tests/)）**：覆盖活动态契约、重启计划校验、重试与 pending 意图状态机、发布回滚与独立 tmux 服务实测的 Python / Shell / Node 自动化测试套件。
 
 ## 功能
 
