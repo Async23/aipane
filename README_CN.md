@@ -97,6 +97,7 @@ ln -sf "$AIPANE_ROOT/bin/tmux-colour-palette" ~/.local/bin/tmux-colour-palette
 ln -sf "$AIPANE_ROOT/bin/tmux-window-jump" ~/.local/bin/tmux-window-jump
 ln -sf "$AIPANE_ROOT/bin/tmux-layout-cycle" ~/.local/bin/tmux-layout-cycle
 ln -sf "$AIPANE_ROOT/bin/tmux-pane-sync" ~/.local/bin/tmux-pane-sync
+ln -sf "$AIPANE_ROOT/bin/tmux-status-autohide" ~/.local/bin/tmux-status-autohide
 ln -sf "$AIPANE_ROOT/bin/aipane-activity" ~/.local/bin/aipane-activity
 ln -sf "$AIPANE_ROOT/bin/tmux-window-wrap" ~/.local/bin/tmux-window-wrap
 ln -sf "$AIPANE_ROOT/bin/ai-restart" ~/.local/bin/ai-restart
@@ -132,6 +133,7 @@ source-file ~/.aipane/conf/tmux-window-wrap.conf
 | `bin/tmux-window-jump` | 同数字连按、精确 index 的窗口选择器 |
 | `bin/tmux-layout-cycle` | 3 态布局循环与 4+ 窗格列优先网格切换器（`prefix Space`） |
 | `bin/tmux-pane-sync` | pane 级 `synchronize-panes` 子集广播与无弹窗数字直选控制器 |
+| `bin/tmux-status-autohide` | 可选的按 session 状态栏自动隐藏状态机（`@aipane-status-auto-hide`） |
 | `bin/tmux-window-wrap` | 渲染 CLI |
 | `bin/aipane-activity` | Agent Activity CLI |
 | `bin/aipane-sessions` | 零索引跨 Agent 本地会话检索与导出 CLI（`list` / `find` / `read`） |

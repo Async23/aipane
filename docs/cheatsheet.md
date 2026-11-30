@@ -165,3 +165,5 @@ unchanged; numbers beyond the buffer select its final line.
 | double-click status window label | zoom / unzoom that window's pane |
 | right-click pane top bar | pane menu (zoom, copy AI session ref / raw ID without changing focus, split, AI-guarded close) |
 | multi-line window list | `tmux-window-wrap` when labels overflow |
+
+Optional statusline auto-hide: set `set -g @aipane-status-auto-hide on` (and optionally `@aipane-status-auto-hide-ms 3000`) to keep the statusline hidden by default, peek on window switch/create/close/rename/reorder, pause countdown while dragging or right-clicking a status tab, and use `Cmd+B` / `prefix T` to pin visible or hide immediately.
