@@ -408,8 +408,7 @@ class TmuxSessionPickTests(unittest.TestCase):
         # Window with zero AI panes exits immediately back to root.
         shell_win = self.tmux("new-window", "-P", "-F", "#{window_id}", "-t", "pick", "cat").stdout.strip()
         self.send(fd1, b"\x00Y")
-        time.sleep(0.2)
-        self.assertTrue(all(t == "root" for t in self.key_tables()))
+        self.assertTrue(self.wait_until(lambda: all(t == "root" for t in self.key_tables())))
         self.assertEqual(self.window_opt(shell_win, "@aipane-session-draft"), "")
 
     def test_format_toggle_magenta_raw_status_off_space_origin_and_stale_reset(self) -> None:
