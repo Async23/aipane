@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 720" width="1200" height="720" role="img" aria-label="aipane Ghostty and tmux multi-agent workstation overview (light theme)">
   <defs>
     <filter id="winShadow" x="-4%" y="-4%" width="108%" height="110%">
-      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.24"/>
+      <feDropShadow dx="0" dy="8" stdDeviation="10" flood-color="#000000" flood-opacity="0.14"/>
     </filter>
     <filter id="popupShadow" x="-6%" y="-6%" width="112%" height="116%">
-      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000000" flood-opacity="0.38"/>
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000000" flood-opacity="0.22"/>
     </filter>
     <clipPath id="winClip"><rect x="16" y="16" width="1168" height="688" rx="12"/></clipPath>
   </defs>
@@ -28,13 +28,13 @@
     <text x="170" y="71" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#2b2825">claude — ~/work/payment-core</text>
     <line x1="16" y1="80" x2="604" y2="80" stroke="#2f65b9" stroke-width="2"/>
     <rect x="604" y="54" width="580" height="26" fill="#efe9e0"/>
-    <text x="618" y="71" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#6d665f">2</text>
+    <text x="618" y="71" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#6e675f">2</text>
     <text x="634" y="71" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#c94048">▶ ▶ ▶</text>
-    <text x="684" y="71" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6d665f">codex — ~/work/payment-core</text>
+    <text x="684" y="71" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6e675f">codex — ~/work/payment-core</text>
     <line x1="604" y1="80" x2="1184" y2="80" stroke="#d5ccc0" stroke-width="1.5"/>
     <rect x="604" y="222" width="580" height="26" fill="#efe9e0"/>
-    <text x="618" y="239" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#6d665f">3</text>
-    <text x="636" y="239" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6d665f">agy — ~/work/payment-core</text>
+    <text x="618" y="239" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" font-weight="600" fill="#6e675f">3</text>
+    <text x="636" y="239" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6e675f">agy — ~/work/payment-core</text>
     <line x1="604" y1="222" x2="1184" y2="222" stroke="#d5ccc0" stroke-width="2"/>
     <line x1="604" y1="248" x2="1184" y2="248" stroke="#d5ccc0" stroke-width="1.5"/>
     <line x1="604" y1="54" x2="604" y2="652" stroke="#2f65b9" stroke-width="2"/>
@@ -42,69 +42,72 @@
     <text x="34" y="130" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#b8621b">Claude Code</text>
     <text x="130" y="130" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6e675f">session 8f4a2c19 · ~/work/payment-core</text>
     <text x="34" y="156" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" fill="#2b2825">● Mapped outbox state transitions (PENDING → SEALED → COMMITTED)</text>
-    <text x="34" y="178" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" fill="#6e675f">  Updated src/idempotency/fence.py (+42 -11) · guards duplicate settlement</text>
-    <text x="34" y="200" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" fill="#6e675f">  Broadcast group active on panes 1 &amp; 2 (pane 3 excluded from sync)</text>
+    <text x="34" y="178" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" fill="#6e675f">  Updated src/idempotency/fence.py (+42 -11) · prevents replay</text>
+    <text x="34" y="200" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" fill="#6e675f">  Broadcast group active on panes 1 &amp; 2 (pane 3 excluded)</text>
     <rect x="30" y="218" width="558" height="28" rx="5" fill="#ede6dc"/>
     <text x="40" y="237" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" fill="#2b2825"><tspan fill="#265db0" font-weight="700">❯</tspan> Cross-check HTTP 409 retry race with <tspan fill="#1b7888" font-weight="600">codex:019a8c3e</tspan></text>
-    <text x="34" y="614" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#948c82">  [aipane] activity: busy · recovery snapshot sealed (v2 sha256)</text>
+    <text x="34" y="614" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#8d857b">  [aipane] activity: busy · recovery snapshot sealed (v2 sha256)</text>
     <text x="34" y="636" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6e675f">  Cmd+Opt+P sessions · Cmd+Opt+I broadcast · Cmd+I rename window</text>
     <text x="622" y="104" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#1b7888">Codex CLI</text>
     <text x="702" y="104" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6e675f">session 019a8c3e · full-auto</text>
     <text x="622" y="129" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" fill="#2b2825">● Verify singleflight vs HTTP 409 retry race</text>
     <text x="622" y="152" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#2b7a4b">✓ pytest tests/test_idempotency.py (14 passed in 0.41s)</text>
     <text x="622" y="175" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6e675f">  Confirmed lease token rejects stale writer replay</text>
-    <text x="622" y="198" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#948c82">  Waiting for synchronized prompt input...</text>
+    <text x="622" y="198" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#8d857b">  Waiting for synchronized prompt input...</text>
     <text x="622" y="272" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#265db0">Antigravity CLI</text>
     <text x="748" y="272" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6e675f">session 803fb017 · independent pane</text>
     <text x="622" y="614" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#2b7a4b">PASS aipane doctor: 16 entrypoints, 0 drift, 0 shadowed</text>
-    <text x="622" y="636" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6e675f"><tspan fill="#2b7a4b" font-weight="700">$</tspan> killmcp --dry-run  <tspan fill="#948c82"># 2 detached MCP helpers &gt; 5h</tspan></text>
-    <rect x="16" y="54" width="1168" height="598" fill="rgba(43, 40, 37, 0.12)"/>
+    <text x="622" y="636" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6e675f"><tspan fill="#2b7a4b" font-weight="700">$</tspan> killmcp --dry-run  <tspan fill="#8d857b"># 2 detached MCP helpers &gt; 5h</tspan></text>
+    <rect x="16" y="54" width="1168" height="598" fill="rgba(43, 40, 37, 0.14)"/>
     <g filter="url(#popupShadow)">
-      <rect x="190" y="294" width="820" height="286" rx="8" fill="#fffdf9" stroke="#2f65b9" stroke-width="1.8"/>
+      <rect x="190" y="286" width="820" height="304" rx="8" fill="#fffdf9" stroke="#2f65b9" stroke-width="1.8"/>
     </g>
-    <rect x="492" y="283" width="216" height="22" rx="4" fill="#fffdf9"/>
-    <text x="600" y="298" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#265db0">Sessions (Cmd+Opt+P)</text>
-    <text x="210" y="326" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="700" fill="#265db0">Sessions ❯ <tspan fill="#2b2825" font-weight="500">all live + recent disk</tspan></text>
-    <text x="990" y="326" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6e675f">5 / 42</text>
-    <text x="210" y="348" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#6e675f">Enter inject &lt;agent&gt;:&lt;sid&gt; · Tab multi-select · Ctrl+F raw sid · Ctrl+Y copy · Ctrl+G jump</text>
-    <line x1="204" y1="358" x2="996" y2="358" stroke="#d6cdc2" stroke-width="1"/>
-    <rect x="202" y="359" width="796" height="30" rx="5" fill="#e6effc"/>
-    <rect x="202" y="359" width="4" height="30" rx="2" fill="#2f65b9"/>
-    <text x="220" y="380" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#946b00">★</text>
-    <text x="242" y="380" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#2b2825">.2</text>
-    <text x="416" y="380" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="700" fill="#1b7888">codex</text>
-    <text x="496" y="380" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#2b2825">Verify singleflight vs HTTP 409 retry race</text>
-    <text x="988" y="380" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#948c82">019a8c3e</text>
-    <text x="220" y="414" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#6e675f">·</text>
-    <text x="242" y="414" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#6e675f">.1 (self)</text>
-    <text x="416" y="414" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="700" fill="#b8621b">claude</text>
-    <text x="496" y="414" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#2b2825">Refactor payment idempotency state machine</text>
-    <text x="988" y="414" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#948c82">8f4a2c19</text>
-    <text x="220" y="448" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#2b7a4b">●</text>
-    <text x="242" y="448" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#6e675f">2.1 [mcp-gateway]</text>
-    <text x="416" y="448" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="700" fill="#265db0">agy</text>
-    <text x="496" y="448" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#2b2825">Audit MCP stdio daemon idle shutdown</text>
-    <text x="988" y="448" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#948c82">803fb017</text>
-    <text x="220" y="482" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#2b7a4b">●</text>
-    <text x="242" y="482" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#6e675f">4.2 [billing-audit]</text>
-    <text x="416" y="482" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="700" fill="#7c4d9b">dsh</text>
-    <text x="496" y="482" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#2b2825">Reconcile ledger outbox sequence gaps</text>
-    <text x="988" y="482" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#948c82">6c19e4a1</text>
-    <text x="220" y="516" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#6e675f">○</text>
-    <text x="242" y="516" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#6e675f">18m ago</text>
-    <text x="416" y="516" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="700" fill="#2b7a4b">grok</text>
-    <text x="496" y="516" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#2b2825">Compare Redis Lua CAS vs PostgreSQL lease</text>
-    <text x="988" y="516" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#948c82">4d91be02</text>
+    <rect x="492" y="275" width="216" height="22" rx="4" fill="#fffdf9"/>
+    <text x="600" y="290" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#265db0">Sessions (Cmd+Opt+P)</text>
+    <text x="210" y="318" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="700" fill="#265db0">Sessions ❯ <tspan fill="#2b2825" font-weight="500">all live + recent disk</tspan></text>
+    <text x="990" y="318" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6e675f">5 / 42</text>
+    <text x="210" y="340" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#6e675f">Enter inject &lt;agent&gt;:&lt;sid&gt; · Tab multi-select · Ctrl+F raw sid · Ctrl+Y copy · Ctrl+G jump</text>
+    <line x1="204" y1="350" x2="996" y2="350" stroke="#d6cdc2" stroke-width="1"/>
+    <rect x="202" y="354" width="796" height="30" rx="5" fill="#e6effc"/>
+    <rect x="202" y="354" width="4" height="30" rx="2" fill="#265db0"/>
+    <text x="220" y="374" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#946b00">★</text>
+    <text x="242" y="374" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#2b2825">.2</text>
+    <text x="416" y="374" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="700" fill="#1b7888">codex</text>
+    <text x="496" y="374" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#2b2825">Verify singleflight vs HTTP 409 retry race</text>
+    <text x="988" y="374" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#8d857b">019a8c3e</text>
+    <text x="220" y="406" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#6e675f">·</text>
+    <text x="242" y="406" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#6e675f">.1 (self)</text>
+    <text x="416" y="406" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="700" fill="#b8621b">claude</text>
+    <text x="496" y="406" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#2b2825">Refactor payment idempotency state machine</text>
+    <text x="988" y="406" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#8d857b">8f4a2c19</text>
+    <text x="220" y="438" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#2b7a4b">●</text>
+    <text x="242" y="438" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#6e675f">2.1 [mcp-gateway]</text>
+    <text x="416" y="438" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="700" fill="#265db0">agy</text>
+    <text x="496" y="438" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#2b2825">Audit MCP stdio daemon idle shutdown</text>
+    <text x="988" y="438" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#8d857b">803fb017</text>
+    <text x="220" y="470" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#2b7a4b">●</text>
+    <text x="242" y="470" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#6e675f">4.2 [billing-audit]</text>
+    <text x="416" y="470" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="700" fill="#7c4d9b">dsh</text>
+    <text x="496" y="470" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#2b2825">Reconcile ledger outbox sequence gaps</text>
+    <text x="988" y="470" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#8d857b">6c19e4a1</text>
+    <text x="220" y="502" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#6e675f">○</text>
+    <text x="242" y="502" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#6e675f">18m ago</text>
+    <text x="416" y="502" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="700" fill="#2b7a4b">grok</text>
+    <text x="496" y="502" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#2b2825">Compare Redis Lua CAS vs PostgreSQL lease</text>
+    <text x="988" y="502" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#8d857b">4d91be02</text>
+    <rect x="202" y="520" width="796" height="58" rx="5" fill="#f7f2eb" stroke="#d6cdc2" stroke-width="1"/>
+    <text x="216" y="542" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.8" font-weight="700" fill="#1b7888">Preview · codex:019a8c3e <tspan fill="#6e675f" font-weight="400">· live pane .2 · ~/work/payment-core · busy=false</tspan></text>
+    <text x="216" y="564" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.8" fill="#6e675f"><tspan fill="#2b7a4b" font-weight="700">✓</tspan> pytest tests/test_idempotency.py (14 passed) · Confirmed lease token rejects stale replay</text>
     <rect x="16" y="652" width="1168" height="52" fill="#ebe4da"/>
     <line x1="16" y1="652" x2="1184" y2="652" stroke="#d5ccc0" stroke-width="1.5"/>
     <text x="30" y="670" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.5" font-weight="700" fill="#265db0">work</text>
     <rect x="86" y="656" width="154" height="20" rx="4" fill="#d7e5fb"/>
-    <text x="95" y="670" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="700" fill="#1c3f7a">1:payment-core₃* <tspan fill="#2f65b9">▓</tspan></text>
-    <text x="256" y="670" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#5f5952">2:mcp-gateway₂ <tspan fill="#706960">▓</tspan>   3:session-store₁   4:billing-audit₂ <tspan fill="#706960">▓</tspan>   5:release-gate₁</text>
+    <text x="95" y="670" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" font-weight="700" fill="#1c3f7a">1:payment-core₃* <tspan fill="#265db0">▓</tspan></text>
+    <text x="256" y="670" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#6e675f">2:mcp-gateway₂ <tspan fill="#5c5650">▓</tspan>   3:session-store₁   4:billing-audit₂ <tspan fill="#5c5650">▓</tspan>   5:release-gate₁</text>
     <rect x="988" y="656" width="84" height="20" rx="3" fill="#e0b441"/>
     <text x="1030" y="670" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.8" font-weight="700" fill="#211d18">SYNC 2/3</text>
-    <text x="1170" y="670" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#5f5952">11-30 17:04</text>
-    <text x="94" y="694" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#5f5952">6:contract-tests₂   7:doc-sync₁   8:perf-trace₁</text>
-    <text x="1170" y="694" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#948c82">tmux-window-wrap · subscript agent count + live activity</text>
+    <text x="1170" y="670" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6e675f">11-30 17:04</text>
+    <text x="94" y="694" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12.2" fill="#6e675f">6:contract-tests₂   7:doc-sync₁   8:perf-trace₁</text>
+    <text x="1170" y="694" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#8d857b">tmux-window-wrap · subscript agent count + live activity</text>
   </g>
 </svg>

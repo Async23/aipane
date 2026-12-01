@@ -1,14 +1,23 @@
 # aipane
 
-Multi-agent CLI orchestration, zero-index cross-tool session lookup, safe orphan MCP/browser cleanup, an optional **Ghostty + tmux workstation**, and standalone Chinese `aipane-*` Agent Skills.
+[![CI](https://github.com/Async23/aipane/actions/workflows/ci.yml/badge.svg?style=flat-square)](https://github.com/Async23/aipane/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Async23/aipane?style=flat-square)](https://github.com/Async23/aipane/releases/latest)
+[![Platform](https://img.shields.io/badge/macOS%20%7C%20zsh%20%2B%20tmux-Cross--OS%20Skills-334155?style=flat-square)](docs/ghostty-tmux-workstation.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-[中文文档 / Chinese README](README_CN.md) | [Agent Skills Index](skills/README.md) | [Ghostty + tmux Workstation](docs/ghostty-tmux-workstation.md) | [Recovery Runtime](docs/recovery-runtime.md)
+**English** · [简体中文](README_CN.md) · [Agent Skills Index](skills/README.md) · [Ghostty + tmux Workstation](docs/ghostty-tmux-workstation.md) · [Recovery Runtime](docs/recovery-runtime.md)
+
+Multi-agent CLI orchestration, evidence-backed activity state, crash-safe in-place session recovery, zero-index cross-tool transcript search, safe orphan MCP/browser cleanup, an optional **Ghostty + tmux workstation**, and standalone Chinese `aipane-*` Agent Skills.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workstation-overview-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workstation-overview-light.svg">
-  <img alt="aipane Ghostty + tmux multi-agent workstation overview" src="docs/assets/workstation-overview-dark.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workstation-overview-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workstation-overview-light.svg" />
+  <img alt="aipane Ghostty + tmux multi-agent workstation overview (synthetic demo data)" src="docs/assets/workstation-overview-light.svg" width="100%" />
 </picture>
+
+## Walkthrough Demo
+
+![Interactive walkthrough of aipane: multi-agent tmux orchestration, per-pane broadcast, zero-index session search, interactive Cmd+Opt+P picker, crash-safe ai-restart recovery, and dry-run cleanup (synthetic demo data)](docs/assets/demo.gif)
 
 ## Quick Start (Adopt Progressively)
 
@@ -55,20 +64,11 @@ Add `Cmd` key chords, per-pane input broadcast, multi-line wrapped window tabs w
 
 `aipane` treats multi-CLI AI workflows as a stateful systems problem rather than a bundle of shell aliases:
 
-```text
-  7 AI CLIs (Claude Code / Codex / dsh-TUI / Grok / Pi / Kimi / Antigravity)
-        │
-        ▼
-  Lifecycle & Evidence Adapters (integrations/ + lib/agent_activity.py)
-        │  fast tmux marker projection vs. verified runtime evidence (busy / idle / unknown)
-        ▼
-  Orchestration, Recovery & Lookup
-    ├── ai / tmux workstation  : pane layout, per-pane broadcast, spatial session pick
-    ├── ai-restart + executor  : versioned SHA-256 sealed plan, single-writer conflict checks,
-    │                            persistent pending-intent ledger, atomic release rollback
-    ├── aipane-sessions        : zero-index local session lookup/search/export across 7 tools
-    └── aipane-cleanup         : safe dry-run / age-gated orphan MCP & Chromium cleanup
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg" />
+  <img alt="aipane systems architecture: 7 AI CLIs, lifecycle and runtime evidence adapters, orchestration, crash-safe recovery, zero-index session lookup, and hygiene/skills" src="docs/assets/architecture-light.svg" width="100%" />
+</picture>
 
 - **Evidence-backed activity state ([`lib/agent_activity.py`](lib/agent_activity.py), [`integrations/`](integrations/README.md))**: separates fast tmux UI markers from authoritative runtime evidence across 7 heterogeneous CLIs (`busy` / `idle` / `unknown`), updating projections only on explicit reconcile/repair paths.
 - **Crash-safe restart & single-writer guards ([`lib/recovery_plan.py`](lib/recovery_plan.py), [`docs/recovery-runtime.md`](docs/recovery-runtime.md))**: seals destructive pane restarts into versioned, digest-protected plans, persists recovery intent before pane replacement, enforces pane/socket guards and single-writer session uniqueness, and supports immutable runtime releases with atomic `current`/`previous` rollback (`bin/aipane-release`).
@@ -295,6 +295,7 @@ See [skills/README.md](skills/README.md) for the complete catalog, per-skill dep
 
 ```text
 .
+├── .github/workflows/       # GitHub Actions CI (full macOS suite + Linux cross-platform core)
 ├── install.sh               # idempotent CLI & workstation symlink installer
 ├── init.zsh                 # zsh entrypoint
 ├── aipane.zsh               # compatibility entrypoint
@@ -304,15 +305,19 @@ See [skills/README.md](skills/README.md) for the complete catalog, per-skill dep
 ├── conf/                    # optional Ghostty + tmux fragments (not sourced by init.zsh)
 ├── integrations/            # lifecycle & notification adapters across 7 AI CLIs
 ├── skills/                  # aipane-* Agent Skills (see skills/README.md)
-├── docs/                    # workstation guide, cheatsheet, recovery runtime & ADRs
+├── scripts/                 # reproducible synthetic SVG & demo GIF generator
+├── docs/                    # workstation guide, cheatsheet, recovery runtime, assets & ADRs
 └── tests/                   # zsh, POSIX sh, Python, and Node contract + live-tmux suites
 ```
 
 ## Verification
 
+Automated CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs the full zsh, POSIX sh, Node, and Python/live-tmux suites on macOS alongside cross-platform core and Agent Skills verification on Linux. Run the full suite locally:
+
 ```bash
 zsh -n init.zsh aipane.zsh cmd/*.zsh lib/*.zsh tests/*.zsh
 sh -n install.sh bin/aipane-cleanup bin/aipane-claude-activity bin/rod-cleanup bin/tmux-colour-palette bin/tmux-rename-window-popup bin/tmux-window-jump tests/*.sh
+python3 -m py_compile lib/*.py scripts/generate-media.py
 
 zsh -fc '
   source ./init.zsh
@@ -329,26 +334,11 @@ zsh -fc '
 ./tests/aipane-cleanup-modes.sh
 ./tests/aipane-cleanup-contracts.sh
 
-# workstation, installer, session discovery & recovery contracts
-python3 tests/test_install_sh.py
-python3 tests/test_ai_restart.py
-python3 tests/test_aipane_doctor.py
-python3 tests/test_agent_activity.py
-python3 tests/test_agent_activity_integrations.py
-python3 tests/test_codex_tmux_launch.py
-python3 tests/test_agent_notification_sounds.py
-python3 tests/test_agent_notifications.py
-python3 tests/test_kimi_notify.py
-python3 tests/test_recovery_plan.py
-python3 tests/test_session_restore.py
-python3 tests/test_restore_executor.py
-node --experimental-strip-types --test tests/pi-session-binding.test.mjs
-python3 tests/test_tmux_window_jump.py
-python3 tests/test_workstation_fragments.py
-python3 tests/test_tmux_window_wrap.py
-python3 tests/test_skills_cold_critique.py
+for f in tests/*.mjs; do node --experimental-strip-types --test "$f"; done
+python3 -m unittest discover -s tests -p 'test_*.py'
+python3 -m unittest discover -s skills/aipane-cold-critique/tests -p 'test_*.py'
 ```
 
 ## License
 
-MIT
+[MIT](LICENSE)

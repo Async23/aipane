@@ -1,14 +1,23 @@
 # aipane
 
-面向日常多 AI CLI 并行工作流的编排与治理套件：零索引跨工具会话检索、孤儿 MCP/无头浏览器清理、可选的 **Ghostty + tmux 工作台**，以及可独立安装的中文 `aipane-*` Agent Skills。
+[![CI](https://github.com/Async23/aipane/actions/workflows/ci.yml/badge.svg?style=flat-square)](https://github.com/Async23/aipane/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Async23/aipane?style=flat-square)](https://github.com/Async23/aipane/releases/latest)
+[![Platform](https://img.shields.io/badge/macOS%20%7C%20zsh%20%2B%20tmux-Cross--OS%20Skills-334155?style=flat-square)](docs/ghostty-tmux-workstation.md)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
 
-[English README](README.md) | [Agent Skills 目录](skills/README.md) | [Ghostty + tmux 工作台文档](docs/ghostty-tmux-workstation.md) | [会话恢复与发布机制](docs/recovery-runtime.md)
+[English](README.md) · **简体中文** · [Agent Skills 目录](skills/README.md) · [Ghostty + tmux 工作台文档](docs/ghostty-tmux-workstation.md) · [会话恢复与发布机制](docs/recovery-runtime.md)
+
+面向日常多 AI CLI 并行工作流的编排与治理套件：基于运行时证据的活动态判定、崩溃安全的原地会话恢复、零索引跨工具转录检索、孤儿 MCP/无头浏览器清理、可选的 **Ghostty + tmux 工作台**，以及可独立安装的中文 `aipane-*` Agent Skills。
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workstation-overview-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workstation-overview-light.svg">
-  <img alt="aipane Ghostty + tmux 多 Agent 工作台总览" src="docs/assets/workstation-overview-dark.svg" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workstation-overview-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workstation-overview-light.svg" />
+  <img alt="aipane Ghostty + tmux 多 Agent 工作台总览（合成演示数据）" src="docs/assets/workstation-overview-light.svg" width="100%" />
 </picture>
+
+## 交互演示
+
+![aipane 工作流演示：多 Agent 窗格编排、pane 级子集广播、零索引跨工具检索、Cmd+Opt+P 会话拾取、ai-restart 崩溃安全恢复与进程清理预演（合成演示数据）](docs/assets/demo.gif)
 
 ## 快速上手（按需渐进接入）
 
@@ -55,20 +64,11 @@ ai cxp --layout main-left         # 一键切分三窗格：Claude Code + Codex 
 
 `aipane` 把多 AI CLI 并行工作流按有状态系统工程来组织，而不是零散的 shell 别名集合：
 
-```text
-  7 个 AI CLI（Claude Code / Codex / dsh-TUI / Grok / Pi / Kimi / Antigravity）
-        │
-        ▼
-  生命周期与证据适配层（integrations/ + lib/agent_activity.py）
-        │  将 tmux 快速展示投影与运行时证据安全判定（busy / idle / unknown）分离
-        ▼
-  编排、恢复与检索层
-    ├── ai / tmux 工作台       ：多窗格编排、pane 级子集广播、空间多格会话拾取
-    ├── ai-restart + 执行器    ：带版本号与摘要校验的重启契约、单写者冲突检查、
-    │                            持久化 pending 意图账本、只读运行副本原子回滚
-    ├── aipane-sessions        ：零索引跨 7 个工具的本地会话检索与导出
-    └── aipane-cleanup         ：支持 --dry-run 与存活阈值控制的孤儿 MCP/浏览器清理
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg" />
+  <img alt="aipane 系统架构图：7 个 AI CLI、生命周期与运行时证据适配层、工作台编排、崩溃安全恢复、零索引会话检索与治理技能" src="docs/assets/architecture-light.svg" width="100%" />
+</picture>
 
 - **基于运行时证据的活动态判定（[`lib/agent_activity.py`](lib/agent_activity.py)、[`integrations/`](integrations/README.md)）**：面向 7 个异构 CLI 将 tmux 快速展示标记与权威运行态证据解耦，对外统一输出 `busy` / `idle` / `unknown`，仅在显式修复路径下物化新投影。
 - **可验证的重启契约与原子发布回滚（[`lib/recovery_plan.py`](lib/recovery_plan.py)、[`docs/recovery-runtime.md`](docs/recovery-runtime.md)）**：将破坏性窗格重启封装为带 SHA-256 摘要与窗格守卫的 version 2 计划；执行器先原子落盘恢复意图再替换窗格，强制校验单写者会话唯一性，并配套只读运行副本的测试门禁与 `current` / `previous` 原子回滚（`bin/aipane-release`）。
@@ -291,6 +291,7 @@ npx skills add Async23/aipane --skill aipane-cold-critique
 
 ```text
 .
+├── .github/workflows/       # GitHub Actions CI（macOS 全量套件 + Linux 跨平台核心校验）
 ├── install.sh               # 幂等 CLI 与工作台软链安装脚本
 ├── init.zsh                 # zsh 入口
 ├── aipane.zsh               # 兼容入口
@@ -300,15 +301,19 @@ npx skills add Async23/aipane --skill aipane-cold-critique
 ├── conf/                    # 可选 Ghostty + tmux 配置片段（不会被 init.zsh 加载）
 ├── integrations/            # 7 个 AI CLI 的生命周期与通知 Adapter
 ├── skills/                  # aipane-* Agent Skills（完整索引见 skills/README.md）
-├── docs/                    # 工作台指南、键位速查、会话恢复机制与架构记录
+├── scripts/                 # 可复现的合成 SVG 与演示 GIF 生成脚本
+├── docs/                    # 工作台指南、键位速查、会话恢复机制、视觉资源与架构记录
 └── tests/                   # zsh、POSIX sh、Python 与 Node 契约及隔离 tmux 测试
 ```
 
 ## 验证
 
+GitHub Actions CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）会在 macOS 上运行完整的 zsh、POSIX sh、Node 与 Python/隔离 tmux 套件，并在 Linux 上运行跨平台核心与 Agent Skills 校验。本地运行全量验证：
+
 ```bash
 zsh -n init.zsh aipane.zsh cmd/*.zsh lib/*.zsh tests/*.zsh
 sh -n install.sh bin/aipane-cleanup bin/aipane-claude-activity bin/rod-cleanup bin/tmux-colour-palette bin/tmux-rename-window-popup bin/tmux-window-jump tests/*.sh
+python3 -m py_compile lib/*.py scripts/generate-media.py
 
 zsh -fc '
   source ./init.zsh
@@ -325,26 +330,11 @@ zsh -fc '
 ./tests/aipane-cleanup-modes.sh
 ./tests/aipane-cleanup-contracts.sh
 
-# 工作台、安装器、会话检索与恢复契约测试
-python3 tests/test_install_sh.py
-python3 tests/test_ai_restart.py
-python3 tests/test_aipane_doctor.py
-python3 tests/test_agent_activity.py
-python3 tests/test_agent_activity_integrations.py
-python3 tests/test_codex_tmux_launch.py
-python3 tests/test_agent_notification_sounds.py
-python3 tests/test_agent_notifications.py
-python3 tests/test_kimi_notify.py
-python3 tests/test_recovery_plan.py
-python3 tests/test_session_restore.py
-python3 tests/test_restore_executor.py
-node --experimental-strip-types --test tests/pi-session-binding.test.mjs
-python3 tests/test_tmux_window_jump.py
-python3 tests/test_workstation_fragments.py
-python3 tests/test_tmux_window_wrap.py
-python3 tests/test_skills_cold_critique.py
+for f in tests/*.mjs; do node --experimental-strip-types --test "$f"; done
+python3 -m unittest discover -s tests -p 'test_*.py'
+python3 -m unittest discover -s skills/aipane-cold-critique/tests -p 'test_*.py'
 ```
 
 ## 许可证
 
-MIT
+[MIT](LICENSE)

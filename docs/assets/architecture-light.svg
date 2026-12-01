@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 572" width="1200" height="572" role="img" aria-label="aipane multi-agent systems architecture (light theme)">
+  <defs>
+    <marker id="arrowHead" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 9 5 L 0 9 z" fill="#2f65b9"/>
+    </marker>
+  </defs>
+  <rect width="1200" height="572" rx="14" fill="#f2ede7"/>
+  <rect x="16" y="16" width="1168" height="540" rx="10" fill="#faf6f0" stroke="#d6cdc2" stroke-width="1.5"/>
+  <text x="40" y="50" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#2b2825">aipane Systems Architecture</text>
+  <text x="1160" y="50" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="12" fill="#6e675f">stateful multi-CLI orchestration · evidence-backed activity · crash-safe recovery</text>
+  <line x1="40" y1="64" x2="1160" y2="64" stroke="#d5ccc0" stroke-width="1"/>
+  <rect x="40" y="80" width="1120" height="84" fill="#fffdf9" stroke="#d6cdc2" stroke-width="1.3"/>
+  <text x="56" y="102" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#265db0">LAYER 1 · 7 HETEROGENEOUS AI CODING CLIs</text>
+  <text x="1144" y="102" text-anchor="end" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#8d857b">single-character tool keys for `ai &lt;tools_string&gt;`</text>
+  <rect x="56.0" y="114" width="144" height="36" fill="#efe9e0" stroke="#cfc5b8" stroke-width="1"/>
+  <rect x="56.0" y="114" width="4" height="36" fill="#b8621b"/>
+  <text x="70.0" y="137" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#2b2825">Claude Code</text>
+  <rect x="172.0" y="122" width="20" height="20" fill="#faf6f0" stroke="#cfc5b8" stroke-width="1"/>
+  <text x="182.0" y="136" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#b8621b">c</text>
+  <rect x="213.3" y="114" width="144" height="36" fill="#efe9e0" stroke="#cfc5b8" stroke-width="1"/>
+  <rect x="213.3" y="114" width="4" height="36" fill="#1b7888"/>
+  <text x="227.3" y="137" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#2b2825">Codex CLI</text>
+  <rect x="329.3" y="122" width="20" height="20" fill="#faf6f0" stroke="#cfc5b8" stroke-width="1"/>
+  <text x="339.3" y="136" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#1b7888">x</text>
+  <rect x="370.7" y="114" width="144" height="36" fill="#efe9e0" stroke="#cfc5b8" stroke-width="1"/>
+  <rect x="370.7" y="114" width="4" height="36" fill="#7c4d9b"/>
+  <text x="384.7" y="137" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#2b2825">dsh-TUI</text>
+  <rect x="486.7" y="122" width="20" height="20" fill="#faf6f0" stroke="#cfc5b8" stroke-width="1"/>
+  <text x="496.7" y="136" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#7c4d9b">d</text>
+  <rect x="528.0" y="114" width="144" height="36" fill="#efe9e0" stroke="#cfc5b8" stroke-width="1"/>
+  <rect x="528.0" y="114" width="4" height="36" fill="#2b7a4b"/>
+  <text x="542.0" y="137" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#2b2825">Grok CLI</text>
+  <rect x="644.0" y="122" width="20" height="20" fill="#faf6f0" stroke="#cfc5b8" stroke-width="1"/>
+  <text x="654.0" y="136" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#2b7a4b">g</text>
+  <rect x="685.3" y="114" width="144" height="36" fill="#efe9e0" stroke="#cfc5b8" stroke-width="1"/>
+  <rect x="685.3" y="114" width="4" height="36" fill="#946b00"/>
+  <text x="699.3" y="137" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#2b2825">Pi</text>
+  <rect x="801.3" y="122" width="20" height="20" fill="#faf6f0" stroke="#cfc5b8" stroke-width="1"/>
+  <text x="811.3" y="136" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#946b00">p</text>
+  <rect x="842.7" y="114" width="144" height="36" fill="#efe9e0" stroke="#cfc5b8" stroke-width="1"/>
+  <rect x="842.7" y="114" width="4" height="36" fill="#1b7888"/>
+  <text x="856.7" y="137" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#2b2825">Kimi Code</text>
+  <rect x="958.7" y="122" width="20" height="20" fill="#faf6f0" stroke="#cfc5b8" stroke-width="1"/>
+  <text x="968.7" y="136" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#1b7888">k</text>
+  <rect x="1000.0" y="114" width="144" height="36" fill="#efe9e0" stroke="#cfc5b8" stroke-width="1"/>
+  <rect x="1000.0" y="114" width="4" height="36" fill="#265db0"/>
+  <text x="1014.0" y="137" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#2b2825">Antigravity</text>
+  <rect x="1116.0" y="122" width="20" height="20" fill="#faf6f0" stroke="#cfc5b8" stroke-width="1"/>
+  <text x="1126.0" y="136" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#265db0">a</text>
+  <line x1="600" y1="164" x2="600" y2="194" stroke="#2f65b9" stroke-width="1.8" marker-end="url(#arrowHead)"/>
+  <text x="614" y="184" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11" fill="#6e675f">lifecycle hooks, plugin events &amp; native transcripts</text>
+  <rect x="40" y="198" width="1120" height="106" fill="#fffdf9" stroke="#2f65b9" stroke-width="1.5"/>
+  <text x="56" y="220" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" font-weight="700" fill="#265db0">LAYER 2 · LIFECYCLE &amp; RUNTIME EVIDENCE ADAPTERS (integrations/ + lib/agent_activity.py)</text>
+  <rect x="56" y="232" width="528" height="58" fill="#faf6f0" stroke="#d6cdc2" stroke-width="1"/>
+  <text x="72" y="254" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#1b7888">Fast tmux UI Projection</text>
+  <text x="72" y="275" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#6e675f">aipane-activity report busy|idle · sub-100ms status pulse</text>
+  <text x="600" y="266" text-anchor="middle" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="700" fill="#8d857b">≠</text>
+  <rect x="616" y="232" width="528" height="58" fill="#faf6f0" stroke="#d6cdc2" stroke-width="1"/>
+  <text x="632" y="254" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#2b7a4b">Authoritative Runtime Evidence</text>
+  <text x="632" y="275" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.5" fill="#6e675f">reconciles registry/rollout → busy | idle | unknown (never guesses idle)</text>
+  <line x1="600" y1="304" x2="600" y2="322" stroke="#2f65b9" stroke-width="1.8"/>
+  <line x1="173" y1="322" x2="1027" y2="322" stroke="#2f65b9" stroke-width="1.8"/>
+  <line x1="173" y1="322" x2="173" y2="344" stroke="#2f65b9" stroke-width="1.8" marker-end="url(#arrowHead)"/>
+  <line x1="458" y1="322" x2="458" y2="344" stroke="#2f65b9" stroke-width="1.8" marker-end="url(#arrowHead)"/>
+  <line x1="742" y1="322" x2="742" y2="344" stroke="#2f65b9" stroke-width="1.8" marker-end="url(#arrowHead)"/>
+  <line x1="1027" y1="322" x2="1027" y2="344" stroke="#2f65b9" stroke-width="1.8" marker-end="url(#arrowHead)"/>
+  <rect x="40.0" y="348" width="266" height="188" fill="#fffdf9" stroke="#d6cdc2" stroke-width="1.3"/>
+  <rect x="40.0" y="348" width="266" height="4" fill="#265db0"/>
+  <text x="56.0" y="376" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#2b2825">Orchestration &amp; Workstation</text>
+  <text x="56.0" y="396" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="600" fill="#265db0">ai · conf/ · tmux-*</text>
+  <line x1="56.0" y1="408" x2="290.0" y2="408" stroke="#d5ccc0" stroke-width="1"/>
+  <text x="56.0" y="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#265db0" font-weight="700">·</tspan> Multi-pane layouts (auto / main-left)</text>
+  <text x="56.0" y="452" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#265db0" font-weight="700">·</tspan> Ghostty Cmd chord bridge (opt-in)</text>
+  <text x="56.0" y="474" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#265db0" font-weight="700">·</tspan> Wrapped multi-line window tabs</text>
+  <text x="56.0" y="496" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#265db0" font-weight="700">·</tspan> Per-pane SYNC subset broadcast</text>
+  <text x="56.0" y="518" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#265db0" font-weight="700">·</tspan> Spatial session copy &amp; zoom nav</text>
+  <rect x="324.7" y="348" width="266" height="188" fill="#fffdf9" stroke="#d6cdc2" stroke-width="1.3"/>
+  <rect x="324.7" y="348" width="266" height="4" fill="#b8621b"/>
+  <text x="340.7" y="376" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#2b2825">Crash-Safe Recovery</text>
+  <text x="340.7" y="396" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="600" fill="#b8621b">ai-restart · recovery_plan.py</text>
+  <line x1="340.7" y1="408" x2="574.7" y2="408" stroke="#d5ccc0" stroke-width="1"/>
+  <text x="340.7" y="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#b8621b" font-weight="700">·</tspan> Versioned v2 SHA-256 sealed plan</text>
+  <text x="340.7" y="452" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#b8621b" font-weight="700">·</tspan> Pane &amp; socket identity guards</text>
+  <text x="340.7" y="474" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#b8621b" font-weight="700">·</tspan> Single-writer conflict detection</text>
+  <text x="340.7" y="496" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#b8621b" font-weight="700">·</tspan> Persistent restore-pending ledger</text>
+  <text x="340.7" y="518" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#b8621b" font-weight="700">·</tspan> Atomic aipane-release rollback</text>
+  <rect x="609.3" y="348" width="266" height="188" fill="#fffdf9" stroke="#d6cdc2" stroke-width="1.3"/>
+  <rect x="609.3" y="348" width="266" height="4" fill="#1b7888"/>
+  <text x="625.3" y="376" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#2b2825">Zero-Index Session Lookup</text>
+  <text x="625.3" y="396" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="600" fill="#1b7888">aipane-sessions · Cmd+Opt+P</text>
+  <line x1="625.3" y1="408" x2="859.3" y2="408" stroke="#d5ccc0" stroke-width="1"/>
+  <text x="625.3" y="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#1b7888" font-weight="700">·</tspan> list / find / read / yank CLI</text>
+  <text x="625.3" y="452" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#1b7888" font-weight="700">·</tspan> Time-pruned ripgrep + zstd scan</text>
+  <text x="625.3" y="474" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#1b7888" font-weight="700">·</tspan> Interactive fzf live+disk picker</text>
+  <text x="625.3" y="496" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#1b7888" font-weight="700">·</tspan> Cross-agent timeline &amp; export</text>
+  <text x="625.3" y="518" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#1b7888" font-weight="700">·</tspan> Zero background indexer daemon</text>
+  <rect x="894.0" y="348" width="266" height="188" fill="#fffdf9" stroke="#d6cdc2" stroke-width="1.3"/>
+  <rect x="894.0" y="348" width="266" height="4" fill="#2b7a4b"/>
+  <text x="910.0" y="376" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#2b2825">Hygiene &amp; Agent Skills</text>
+  <text x="910.0" y="396" font-family="ui-monospace, 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="11.2" font-weight="600" fill="#2b7a4b">killmcp · killrod · skills/</text>
+  <line x1="910.0" y1="408" x2="1144.0" y2="408" stroke="#d5ccc0" stroke-width="1"/>
+  <text x="910.0" y="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#2b7a4b" font-weight="700">·</tspan> Dry-run &amp; age-gated MCP cleanup</text>
+  <text x="910.0" y="452" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#2b7a4b" font-weight="700">·</tspan> Rod &amp; Playwright browser cleanup</text>
+  <text x="910.0" y="474" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#2b7a4b" font-weight="700">·</tspan> aipane-doctor wiring drift audit</text>
+  <text x="910.0" y="496" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#2b7a4b" font-weight="700">·</tspan> 8 Chinese aipane-* Agent Skills</text>
+  <text x="910.0" y="518" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e675f"><tspan fill="#2b7a4b" font-weight="700">·</tspan> 7 standalone cross-OS workflows</text>
+</svg>
