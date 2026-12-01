@@ -1661,7 +1661,7 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
 
             def all_rows(target: str) -> str:
                 return "\n".join(
-                    tmux("show-options", "-t", target, "-v", f"@tmux-window-wrap-row-{i}")
+                    tmux("show-options", "-t", target, "-qv", f"@tmux-window-wrap-row-{i}")
                     for i in range(3)
                 )
 

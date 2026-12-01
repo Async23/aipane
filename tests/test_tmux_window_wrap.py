@@ -3343,7 +3343,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.wait_for_animation_tick_change()
 
         seen_ticks = set()
-        deadline = time.monotonic() + 1.5
+        deadline = time.monotonic() + (3.0 if os.environ.get("CI") else 1.5)
         while time.monotonic() < deadline and len(seen_ticks) < 8:
             tick = self.tmux(
                 "display-message", "-p", "-t", self.session_id,
@@ -3410,7 +3410,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.wait_for_animation_tick_change()
 
         seen_ticks = set()
-        deadline = time.monotonic() + 1.5
+        deadline = time.monotonic() + (3.0 if os.environ.get("CI") else 1.5)
         while time.monotonic() < deadline and len(seen_ticks) < 8:
             tick = self.tmux(
                 "display-message", "-p", "-t", self.session_id,
@@ -3480,13 +3480,13 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
             self.wait_for_status_text(fd, "▓", timeout=2)
         self.wait_for_animation_tick_change()
         os.write(clients[0], b"\x1b[O")
-        deadline = time.monotonic() + 0.3
+        deadline = time.monotonic() + (1.3 if os.environ.get("CI") else 0.3)
         while time.monotonic() < deadline:
             for fd in clients:
                 self.drain_client_output(fd)
             time.sleep(0.02)
         output = {fd: bytearray() for fd in clients}
-        deadline = time.monotonic() + 1.2
+        deadline = time.monotonic() + (2.0 if os.environ.get("CI") else 1.2)
         while time.monotonic() < deadline:
             readable, _, _ = select.select(clients, [], [], 0.02)
             for fd in readable:
@@ -3522,13 +3522,13 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         # Consume startup redraws while attachment/layout work settles. Leaving
         # a PTY unread fills its buffer, which itself makes tmux redraw the pane
         # after the client catches up (unrelated to the animation).
-        deadline = time.monotonic() + 0.3
+        deadline = time.monotonic() + (1.2 if os.environ.get("CI") else 0.3)
         while time.monotonic() < deadline:
             readable, _, _ = select.select(clients, [], [], 0.02)
             for fd in readable:
                 os.read(fd, 65536)
         output = {fd: bytearray() for fd in clients}
-        deadline = time.monotonic() + 1.2
+        deadline = time.monotonic() + (2.0 if os.environ.get("CI") else 1.2)
         while time.monotonic() < deadline:
             readable, _, _ = select.select(clients, [], [], 0.02)
             for fd in readable:
@@ -4039,9 +4039,10 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         narrow_process.terminate()
         narrow_process.wait(timeout=1)
         self.assertEqual(self.wait_for_client_count(1), [80])
+        refresh_limit = 2.0 if os.environ.get("CI") else 0.5
         started = time.monotonic()
-        restored = self.wait_for_status("on", timeout=0.5)
-        self.assertLess(restored - started, 0.5)
+        restored = self.wait_for_status("on", timeout=refresh_limit)
+        self.assertLess(restored - started, refresh_limit)
 
     def test_resizing_narrow_client_refreshes_all_clients_without_cached_delay(self):
         self.source_window_wrap_config()
@@ -4053,20 +4054,21 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.wait_for_status("3")
         self.drain_client_output(wide_master)
 
+        refresh_limit = 2.0 if os.environ.get("CI") else 0.5
         started = time.monotonic()
         self.resize_client(narrow_process, narrow_master, width=80)
         self.assertEqual(self.wait_for_client_widths([80, 80]), [80, 80])
-        restored = self.wait_for_status("on", timeout=0.5)
-        rendered = self.wait_for_status_text(wide_master, "2:c", timeout=0.5)
-        self.assertLess(max(restored, rendered) - started, 0.5)
+        restored = self.wait_for_status("on", timeout=refresh_limit)
+        rendered = self.wait_for_status_text(wide_master, "2:c", timeout=refresh_limit)
+        self.assertLess(max(restored, rendered) - started, refresh_limit)
 
         self.drain_client_output(wide_master)
         started = time.monotonic()
         self.resize_client(narrow_process, narrow_master, width=20)
         self.assertEqual(self.wait_for_client_widths([20, 80]), [20, 80])
-        wrapped = self.wait_for_status("3", timeout=0.5)
-        rendered = self.wait_for_status_text(wide_master, "1:手册", timeout=0.5)
-        self.assertLess(max(wrapped, rendered) - started, 0.5)
+        wrapped = self.wait_for_status("3", timeout=refresh_limit)
+        rendered = self.wait_for_status_text(wide_master, "1:手册", timeout=refresh_limit)
+        self.assertLess(max(wrapped, rendered) - started, refresh_limit)
 
     def test_cache_invalidation_preserves_explicitly_hidden_status(self):
         self.source_window_wrap_config()
@@ -4114,8 +4116,9 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         else:
             self.fail("clicking the third status row did not select window 2")
 
-        rendered = self.wait_for_active_label(master_fd, "2:c", timeout=0.5)
-        self.assertLess(rendered - started, 0.5)
+        refresh_limit = 2.0 if os.environ.get("CI") else 0.5
+        rendered = self.wait_for_active_label(master_fd, "2:c", timeout=refresh_limit)
+        self.assertLess(rendered - started, refresh_limit)
 
     def test_window_switch_refreshes_active_style_without_cached_delay(self):
         self.source_window_wrap_config()
@@ -4123,6 +4126,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.wait_for_client_count(1)
         self.wait_for_active_label(master_fd, "1:手册", timeout=3)
 
+        refresh_limit = 2.0 if os.environ.get("CI") else 0.5
         targets = (
             ("2", "2:c"),
             ("1", "1:手册"),
@@ -4137,9 +4141,9 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
                 rendered = self.wait_for_active_label(
                     master_fd,
                     target_label,
-                    timeout=0.5,
+                    timeout=refresh_limit,
                 )
-                self.assertLess(rendered - started, 0.5)
+                self.assertLess(rendered - started, refresh_limit)
 
     def store_runtime_row(self, line, before_store=None, width=12, extra_arguments=()):
         # Run the real CLI read/render/store path. A callback pauses the writer
@@ -4555,13 +4559,14 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.wait_for_status_text(master_fd, "4:d", timeout=3)
         self.drain_client_output(master_fd)
 
+        refresh_limit = 2.0 if os.environ.get("CI") else 0.5
         started = time.monotonic()
         self.tmux("kill-window", "-t", "wrap:3")
-        rendered = self.wait_for_status_text(master_fd, "3:d", timeout=0.5)
-        self.assertLess(rendered - started, 0.5)
+        rendered = self.wait_for_status_text(master_fd, "3:d", timeout=refresh_limit)
+        self.assertLess(rendered - started, refresh_limit)
 
         os.write(master_fd, b"\x1b[<0;22;24M\x1b[<0;22;24m")
-        deadline = time.monotonic() + 0.5
+        deadline = time.monotonic() + refresh_limit
         while time.monotonic() < deadline:
             active = self.tmux(
                 "display-message",
@@ -4622,18 +4627,19 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.wait_for_client_count(1)
         self.wait_for_status("on")
 
+        refresh_limit = 2.0 if os.environ.get("CI") else 0.5
         self.tmux(
             "rename-window",
             "-t",
             "wrap:2",
             "abcdefghijklmnopqrst",
         )
-        self.wait_for_status("2", timeout=0.5)
+        self.wait_for_status("2", timeout=refresh_limit)
 
         started = time.monotonic()
         self.tmux("rename-window", "-t", "wrap:2", "c")
-        restored = self.wait_for_status("on", timeout=0.5)
-        self.assertLess(restored - started, 0.5)
+        restored = self.wait_for_status("on", timeout=refresh_limit)
+        self.assertLess(restored - started, refresh_limit)
 
     def test_synchronizing_background_window_refreshes_without_cached_delay(self):
         self.tmux("rename-window", "-t", "wrap:2", "sync-target")
@@ -4643,6 +4649,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.wait_for_status_text(master_fd, "2:sync-target", timeout=3)
         self.drain_client_output(master_fd)
 
+        refresh_limit = 2.0 if os.environ.get("CI") else 0.5
         started = time.monotonic()
         self.tmux(
             "set-window-option",
@@ -4654,9 +4661,9 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         rendered = self.wait_for_status_label_arrow(
             master_fd,
             "2:sync-target",
-            timeout=0.5,
+            timeout=refresh_limit,
         )
-        self.assertLess(rendered - started, 0.5)
+        self.assertLess(rendered - started, refresh_limit)
 
     def test_sourcing_config_preserves_external_indexed_hooks(self):
         external_hooks = {

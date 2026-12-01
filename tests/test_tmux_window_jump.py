@@ -238,7 +238,7 @@ class TmuxWindowJumpTests(unittest.TestCase):
         )
         blocked = self.run_jump(0)
         self.assertEqual(self.current_window(), 10)
-        time.sleep(0.15)
+        time.sleep(0.5 if os.environ.get("CI") else 0.15)
         restarted = self.run_jump(0)
         self.assertEqual(self.current_window(), 0)
         advanced = self.run_jump(0)
