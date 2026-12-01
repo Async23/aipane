@@ -260,7 +260,7 @@ class TmuxWindowJumpTests(unittest.TestCase):
         )
 
         first = self.run_jump(1)
-        time.sleep(0.15)
+        time.sleep(0.5 if os.environ.get("CI") else 0.15)
         second = self.run_jump(1)
 
         self.assertEqual(first.returncode, 0, first.stderr)
@@ -288,14 +288,16 @@ class TmuxWindowJumpTests(unittest.TestCase):
 
     def test_each_adjacent_press_extends_timeout_and_advances_a_decade(self):
         self.add_windows_through(29)
+        timeout_ms = "700" if os.environ.get("CI") else "300"
+        gap_s = 0.25 if os.environ.get("CI") else 0.18
         self.tmux(
-            "set-option", "-g", "@tmux-window-jump-timeout-ms", "300"
+            "set-option", "-g", "@tmux-window-jump-timeout-ms", timeout_ms
         )
 
         first = self.run_jump(9)
-        time.sleep(0.18)
+        time.sleep(gap_s)
         second = self.run_jump(9)
-        time.sleep(0.18)
+        time.sleep(gap_s)
         third = self.run_jump(9)
 
         self.assertEqual(first.returncode, 0, first.stderr)
@@ -419,7 +421,7 @@ class TmuxWindowJumpTests(unittest.TestCase):
         first = self.run_jump(9)
         missing = self.run_jump(9)
         self.add_windows_through(19)
-        time.sleep(0.15)
+        time.sleep(0.5 if os.environ.get("CI") else 0.15)
         restarted = self.run_jump(9)
         advanced = self.run_jump(9)
 

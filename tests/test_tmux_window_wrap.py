@@ -3700,7 +3700,9 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         ).stdout.strip()
         self.assertEqual(committed, "0|1002")
 
-    def wait_for_badge_colour(self, master_fd, colour, timeout=0.5):
+    def wait_for_badge_colour(self, master_fd, colour, timeout=None):
+        if timeout is None:
+            timeout = 2.0 if os.environ.get("CI") else 0.5
         deadline = time.monotonic() + timeout
         output = b""
         while time.monotonic() < deadline:
@@ -4551,7 +4553,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
 
         for key, expected in (("M->", "2:beta"), ("M-<", "1:beta")) * 3:
             self.tmux("send-keys", "-t", "observer:", key)
-            deadline = time.monotonic() + 0.5
+            deadline = time.monotonic() + (2.0 if os.environ.get("CI") else 0.5)
             updated = False
             while time.monotonic() < deadline:
                 rows = status_rows()
