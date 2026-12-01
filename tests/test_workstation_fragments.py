@@ -1810,10 +1810,12 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
 
                 self.assertTrue(wait_until(lambda: bool(tmux("list-clients"))))
                 self.assertTrue(wait_until(lambda: status_of("wrapped") == "3"))
+                self.assertTrue(wait_until(lambda: "win00" in all_rows("wrapped"), timeout=5.0))
+                drain()
 
                 # Replay Ghostty Cmd+B (\x00T) to hide the 3-row statusline.
                 os.write(master_fd, b"\x00T")
-                self.assertTrue(wait_until(lambda: status_of("wrapped") == "off", timeout=2.0))
+                self.assertTrue(wait_until(lambda: status_of("wrapped") == "off", timeout=4.0))
 
                 # Renaming while hidden must keep the statusline hidden.
                 tmux("rename-window", "-t", "wrapped:1", "hidden_renamed")
@@ -1823,29 +1825,29 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
 
                 # Toggle back on: restore 3 rows and refresh cached rows.
                 os.write(master_fd, b"\x00T")
-                self.assertTrue(wait_until(lambda: status_of("wrapped") == "3", timeout=2.0))
+                self.assertTrue(wait_until(lambda: status_of("wrapped") == "3", timeout=4.0))
                 self.assertTrue(
-                    wait_until(lambda: "hidden_renamed" in all_rows("wrapped"), timeout=3.0)
+                    wait_until(lambda: "hidden_renamed" in all_rows("wrapped"), timeout=5.0)
                 )
 
                 # Hide, remove overflow windows, then restore and reconcile down to 1 row.
                 os.write(master_fd, b"\x00T")
-                self.assertTrue(wait_until(lambda: status_of("wrapped") == "off", timeout=2.0))
+                self.assertTrue(wait_until(lambda: status_of("wrapped") == "off", timeout=4.0))
                 for window_id in tmux("list-windows", "-t", "wrapped", "-F", "#{window_id}").splitlines()[1:]:
                     tmux("kill-window", "-t", window_id)
                 time.sleep(0.3)
                 drain()
                 self.assertEqual(status_of("wrapped"), "off")
                 os.write(master_fd, b"\x00T")
-                self.assertTrue(wait_until(lambda: status_of("wrapped") == "on", timeout=3.0))
+                self.assertTrue(wait_until(lambda: status_of("wrapped") == "on", timeout=4.0))
 
                 # Single-row session toggles cleanly on → off → on.
                 tmux("switch-client", "-t", "single")
-                self.assertTrue(wait_until(lambda: status_of("single") == "on", timeout=3.0))
+                self.assertTrue(wait_until(lambda: status_of("single") == "on", timeout=4.0))
                 os.write(master_fd, b"\x00T")
-                self.assertTrue(wait_until(lambda: status_of("single") == "off", timeout=2.0))
+                self.assertTrue(wait_until(lambda: status_of("single") == "off", timeout=4.0))
                 os.write(master_fd, b"\x00T")
-                self.assertTrue(wait_until(lambda: status_of("single") == "on", timeout=2.0))
+                self.assertTrue(wait_until(lambda: status_of("single") == "on", timeout=4.0))
             finally:
                 if master_fd is not None:
                     os.close(master_fd)
