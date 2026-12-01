@@ -238,6 +238,32 @@ class AntigravityTests(unittest.TestCase):
         self.assertEqual(record["session_id"], SID)
         self.assertEqual(events[0]["event"], "completed")
 
+    def test_first_turn_completion_survives_unbound_status_refreshes(self):
+        self.status(conversation_id="")
+        workspace = {"workspacePaths": [str(self.cwd)]}
+        self.hook("PreInvocation", **workspace)
+        self.hook("Stop", **workspace, fullyIdle=True)
+        self.hook("Stop", **workspace, conversationId=OTHER, error="other conversation",
+                  transcriptPath=str(agy.cli_home(self.env) / "brain" / OTHER / "logs/transcript.jsonl"))
+        for phase in ("working", "idle"):
+            record, events = self.status(conversation_id="", agent_state=phase)
+            self.assertEqual((record["session_id"], events), ("", []))
+
+        # The ID can appear before the status line has settled on idle.
+        self.assertEqual(self.status(agent_state="working")[1], [])
+        _, events = self.status()
+        self.assertEqual([(e["event"], e["session_id"]) for e in events], [("completed", SID)])
+
+    def test_new_invocation_supersedes_a_stop_while_the_id_is_pending(self):
+        self.status(conversation_id="")
+        workspace = {"workspacePaths": [str(self.cwd)]}
+        self.hook("PreInvocation", **workspace)
+        self.hook("Stop", **workspace, fullyIdle=True)
+        self.hook("PreInvocation", **workspace)
+        self.assertEqual(self.status()[1], [])
+        _, events = self.hook("Stop", fullyIdle=True)
+        self.assertEqual([(e["event"], e["session_id"]) for e in events], [("completed", SID)])
+
     def test_live_binding_and_database_work_before_picker_cache_is_refreshed(self):
         home = self.durable_session()
         self.status()

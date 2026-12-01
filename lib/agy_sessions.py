@@ -658,7 +658,8 @@ class AgyIntegration:
             same = same_process and (prior.get("session_id") == sid or (
                 not prior.get("session_id") and sid and (prior.get("active") or sid in prior.get("pending", {}))))
             record = dict(prior) if same else {"generation": uuid.uuid4().hex, "active": False}
-            pending = record.pop("pending", {}).get(sid, {})
+            # Keep provisional hooks until the status line identifies their conversation.
+            pending = record.pop("pending", {}).get(sid, {}) if sid else {}
             if pending.get("started"):
                 record["active"] = True
             if pending.get("stop"):
@@ -679,7 +680,9 @@ class AgyIntegration:
             state = turn_activity(phase, record.get("stop") or {}, active=record.get("active", False))
             if state == "busy" and (not record.get("active") or before_state == "idle"):
                 record.update(active=True, generation=uuid.uuid4().hex)
-                record.pop("stop", None)
+                # A Stop just matched to this ID belongs to this turn, even if the UI still says busy.
+                if not pending.get("stop"):
+                    record.pop("stop", None)
             model = payload.get("model")
             model = {k: v for k,v in model.items() if k in {"id", "effort", "display_name"} and isinstance(v, str)} if isinstance(model, dict) else {}
             env_route = str(self.environment.get("AIPANE_AGY_ROUTE") or "").strip().lower()
@@ -767,6 +770,7 @@ class AgyIntegration:
                 waiting = pending.setdefault(sid, {})
                 if event == "PreInvocation":
                     waiting["started"] = True
+                    waiting.pop("stop", None)
                     record.update(active=True, state="busy")
                 elif event == "Stop":
                     waiting["stop"] = {k: payload[k] for k in ("terminationReason", "error", "fullyIdle", "executionNum", "continuationActive") if k in payload}
