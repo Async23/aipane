@@ -44,6 +44,8 @@ class GhosttyFragmentTests(unittest.TestCase):
         text = GHOSTTY_CONF.read_text(encoding="utf-8")
         self.assertIn("keybind = cmd+s=text:\\x00", text)
         self.assertNotIn("keybind = cmd+s=unbind", text)
+        self.assertIn("keybind = cmd+alt+left_bracket=text:\\x00(", text)
+        self.assertIn("keybind = cmd+alt+right_bracket=text:\\x00)", text)
         self.assertIn("keybind = super+alt+p=text:\\x00Q", text)
         self.assertIn("keybind = super+alt+y=text:\\x00y", text)
         self.assertIn("keybind = super+alt+shift+y=text:\\x00Y", text)
@@ -1020,6 +1022,9 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                     r"prefix\s+P\s+.*display-popup.*tmux-colour-palette"
                 ),
             )
+            self.assertRegex(keys, re.compile(r"prefix\s+\(\s+switch-client -p"))
+            self.assertRegex(keys, re.compile(r"prefix\s+\)\s+switch-client -n"))
+            self.assertRegex(keys, re.compile(r"prefix\s+s\s+choose-tree -Zs"))
             self.assertRegex(keys, re.compile(r"prefix\s+Q\s+.*display-popup"))
             for digit in range(10):
                 self.assertRegex(
@@ -1046,10 +1051,10 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                 text=True,
             ).stdout
             for key_name, cmd_pattern in (
-                (r"M-<", r"swap-window -d -t :-1"),
-                (r"M->", r"swap-window -d -t :\+1"),
-                (r"M-S-<", r"swap-window -d -t :-1"),
-                (r"M-S->", r"swap-window -d -t :\+1"),
+                (r"M-<", r"if-shell -F .*window_start_flag.*move-window -a -t.*swap-window -d -t :-1"),
+                (r"M->", r"if-shell -F .*window_end_flag.*move-window -b -t :\^.*swap-window -d -t :\+1"),
+                (r"M-S-<", r"if-shell -F .*window_start_flag.*move-window -a -t.*swap-window -d -t :-1"),
+                (r"M-S->", r"if-shell -F .*window_end_flag.*move-window -b -t :\^.*swap-window -d -t :\+1"),
                 (r"M-H", r"resize-pane -L 2"),
                 (r"M-J", r"resize-pane -D 2"),
                 (r"M-K", r"resize-pane -U 2"),
@@ -1174,6 +1179,121 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                 check=False,
                 capture_output=True,
             )
+
+    def test_circular_window_reorder_rotates_endpoints_without_swapping_extremes(self):
+        socket = f"ws-rotate-{os.getpid()}-{id(self)}"
+        child_pid = None
+        master_fd = None
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp_home:
+            tmux_environment = os.environ.copy()
+            tmux_environment.pop("TMUX", None)
+            tmux_environment.pop("TMUX_PANE", None)
+            tmux_environment["HOME"] = temp_home
+            tmux_environment["TERM"] = "xterm-256color"
+
+            def tmux(*args: str, check: bool = True):
+                return subprocess.run(
+                    ["tmux", "-L", socket, *args],
+                    check=check,
+                    capture_output=True,
+                    text=True,
+                    env=tmux_environment,
+                )
+
+            def windows(session_name: str) -> list[str]:
+                return [
+                    line.strip()
+                    for line in tmux(
+                        "list-windows",
+                        "-t",
+                        session_name,
+                        "-F",
+                        "#{window_index}:#{window_name}#{?window_active,*,}",
+                    ).stdout.splitlines()
+                    if line.strip()
+                ]
+
+            def wait_windows(session_name: str, expected: list[str]) -> list[str]:
+                deadline = time.monotonic() + 3
+                actual = windows(session_name)
+                while actual != expected and time.monotonic() < deadline:
+                    if master_fd is not None:
+                        while True:
+                            try:
+                                if not os.read(master_fd, 65536):
+                                    break
+                            except BlockingIOError:
+                                break
+                    time.sleep(0.02)
+                    actual = windows(session_name)
+                return actual
+
+            try:
+                tmux(
+                    "-f",
+                    "/dev/null",
+                    "new-session",
+                    "-d",
+                    "-s",
+                    "w",
+                    "-n",
+                    "A",
+                    "sleep 30",
+                )
+                tmux("source-file", str(TMUX_WS))
+                tmux("move-window", "-r", "-t", "w")
+                for name in ("B", "C", "D"):
+                    tmux("new-window", "-d", "-t", "w:", "-n", name, "sleep 30")
+                tmux("select-window", "-t", "w:1")
+                tmux("new-session", "-d", "-s", "solo", "-n", "Solo", "sleep 30")
+
+                child_pid, master_fd = pty.fork()
+                if child_pid == 0:
+                    os.execvpe(
+                        "tmux",
+                        ["tmux", "-L", socket, "attach-session", "-t", "w"],
+                        tmux_environment,
+                    )
+                os.set_blocking(master_fd, False)
+
+                client_line = ""
+                for _ in range(50):
+                    client_line = tmux("list-clients", "-F", "#{client_name}").stdout.strip()
+                    if client_line:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(client_line, "tmux client did not attach")
+
+                os.write(master_fd, b"\x1b<")
+                self.assertEqual(
+                    wait_windows("w", ["1:B", "2:C", "3:D", "4:A*"]),
+                    ["1:B", "2:C", "3:D", "4:A*"],
+                )
+
+                os.write(master_fd, b"\x1b>")
+                self.assertEqual(
+                    wait_windows("w", ["1:A*", "2:B", "3:C", "4:D"]),
+                    ["1:A*", "2:B", "3:C", "4:D"],
+                )
+
+                tmux("switch-client", "-t", "solo")
+                os.write(master_fd, b"\x1b<")
+                os.write(master_fd, b"\x1b>")
+                self.assertEqual(wait_windows("solo", ["1:Solo*"]), ["1:Solo*"])
+            finally:
+                if master_fd is not None:
+                    os.close(master_fd)
+                if child_pid is not None:
+                    try:
+                        os.kill(child_pid, signal.SIGHUP)
+                    except ProcessLookupError:
+                        pass
+                    os.waitpid(child_pid, 0)
+                subprocess.run(
+                    ["tmux", "-L", socket, "kill-server"],
+                    check=False,
+                    capture_output=True,
+                )
 
     def test_digit_binding_passes_literal_session_id_to_window_jump(self):
         socket = f"ws-jump-binding-{os.getpid()}-{id(self)}"
@@ -2949,6 +3069,7 @@ class DocsPointerTests(unittest.TestCase):
 
         cheatsheet = CHEATSHEET.read_text(encoding="utf-8")
         self.assertIn("| `Cmd+S` | prefix only |", cheatsheet)
+        self.assertIn("| `Cmd+Opt+[` / `]` | prev / next session |", cheatsheet)
         self.assertIn("| `Cmd+Opt+P` | interactive session & pane picker popup", cheatsheet)
         self.assertIn("| `Cmd+Opt+Y` | copy current pane's AI session ref (`<agent>:<id>`) to clipboard |", cheatsheet)
         self.assertIn("| `Cmd+Opt+Shift+Y` | in-place spatial multi-pane AI session copy pick", cheatsheet)

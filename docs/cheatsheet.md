@@ -18,6 +18,7 @@ also send complete prefix+key chords.
 | `Cmd+D` / `Cmd+Shift+D` | split L-R / T-B |
 | `Cmd+[` / `Cmd+]` | prev / next pane |
 | `Cmd+Shift+[` / `]` | prev / next window |
+| `Cmd+Opt+[` / `]` | prev / next session |
 | `Cmd+I` | centered popup rename window |
 | `Cmd+Shift+I` | rename session |
 | `Cmd+Shift+Enter` | zoom pane |
@@ -49,7 +50,7 @@ also send complete prefix+key chords.
 | `prefix 0` / `Cmd+0` | select 0 if present, otherwise 10; repeat within 700ms to add 10 |
 | `prefix p` / `n` | prev / next window |
 | `prefix ,` / `Cmd+I` | centered popup rename current window |
-| `Option+Shift+,` / `Option+Shift+.` (`M-</>`) | reorder window left / right |
+| `Option+Shift+,` / `Option+Shift+.` (`M-</>`) | reorder window left / right (circular wrap at ends) |
 | left-drag status window label onto another label | browser-style reorder (left: insert before target; right: insert after target) |
 | `prefix w` | window list (tmux default) |
 
@@ -78,6 +79,7 @@ otherwise `10`, but does not advance on repeats.
 
 | Key | Action |
 |-----|--------|
+| `prefix (` / `)` or `Cmd+Opt+[` / `]` | prev / next session |
 | `prefix N` | new session |
 | `prefix W` | kill session (confirm) |
 | `prefix s` | session tree (tmux default) |
