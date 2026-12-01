@@ -212,6 +212,19 @@ def get_window_option(window_id: str, name: str) -> str:
     return completed.stdout.rstrip("\n")
 
 
+def window_layout_state(window_id: str) -> dict[str, str] | None:
+    fmt = SEP.join((
+        "#{window_width}x#{window_height}", "#{window_layout}",
+        "#{P:#{pane_id} }", "#{window_zoomed_flag}",
+    ))
+    res = run_tmux("display-message", "-p", "-t", window_id, fmt)
+    fields = res.stdout.rstrip("\n").split(SEP)
+    if res.returncode != 0 or len(fields) != 4 or not fields[1]:
+        return None
+    size, layout, panes, zoom = fields
+    return {"size": size, "layout": layout, "panes": panes, "zoom": zoom}
+
+
 def parse_pane_id_list(raw: str, allowed_ids: set[str]) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
@@ -435,6 +448,7 @@ def cmd_enter(window_id: str, client_pid: str, client_name: str) -> int:
         "fmt": "ref",
         "tracked_panes": tracked_panes,
         "valid_panes": valid_panes,
+        "layout": window_layout_state(window_id),
     }
     store["windows"][window_id] = entry
     save_store(store)
@@ -691,6 +705,31 @@ def cmd_cancel(
     return 0
 
 
+def cmd_check_layout(window_id: str) -> int:
+    if not WINDOW_ID_RE.fullmatch(window_id):
+        return 2
+    store = load_store()
+    entry = store["windows"].get(window_id)
+    if not isinstance(entry, dict):
+        return 0
+    previous = entry.get("layout")
+    current = window_layout_state(window_id)
+    if current is not None and isinstance(previous, dict):
+        if current == previous:
+            return 0
+        # Status rows and terminal resizes reflow the existing panes.
+        if (
+            current["size"] != previous.get("size")
+            and current["panes"] == previous.get("panes")
+            and current["zoom"] == previous.get("zoom")
+        ):
+            entry["layout"] = current
+            save_store(store)
+            return 0
+    _teardown_entry(store, entry, restore_zoom=False)
+    return 0
+
+
 def cmd_cancel_window(
     window_id: str,
     *,
@@ -781,6 +820,8 @@ def main(argv: list[str]) -> int:
                 if len(rest) == 1:
                     return cmd_cancel_window(rest[0], quiet=quiet, restore_zoom=restore_zoom)
                 return 2
+            if action == "check-layout" and len(args) == 1:
+                return cmd_check_layout(args[0])
             if action == "prune-clients" and not args:
                 return cmd_prune_clients()
     except Exception:

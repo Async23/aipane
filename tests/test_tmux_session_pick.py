@@ -297,6 +297,28 @@ class TmuxSessionPickTests(unittest.TestCase):
         for pid in panes:
             self.assertEqual(self.pane_opt(pid, "@aipane-session-tag"), "")
 
+    def test_status_bar_reflow_preserves_pick_but_rearranging_panes_cancels(self) -> None:
+        wid, panes, sids, fd = self.start_mixed_window()
+        self.send(fd, b"\x00Y")
+        self.assertTrue(self.wait_until(lambda: self.window_opt(wid, "@aipane-session-valid-count") == "3"))
+        self.send(fd, b"1")
+        self.assertTrue(self.wait_until(lambda: self.window_opt(wid, "@aipane-session-draft-count") == "1"))
+
+        # Auto-hide and window tab wrapping change the height available to every pane.
+        for status in ("off", "2", "on"):
+            self.tmux("set-option", "-t", "pick", "status", status)
+            self.assertFalse(self.wait_until(lambda: self.key_table() == "root", timeout=0.4), status)
+            self.assertEqual(self.window_opt(wid, "@aipane-session-draft").strip(), panes[0])
+        self.send(fd, b"\r")
+        self.assertTrue(self.wait_until(lambda: self.paste_buffer() == f"dsh:{sids[panes[0]]}"))
+
+        # The same panes in a deliberately different layout must still end a pick.
+        self.assertTrue(self.wait_until(lambda: self.key_table() == "root"))
+        self.send(fd, b"\x00Y")
+        self.assertTrue(self.wait_until(lambda: self.window_opt(wid, "@aipane-session-valid-count") == "3"))
+        self.tmux("select-layout", "-t", wid, "even-horizontal")
+        self.assertTrue(self.wait_until(lambda: self.key_table() == "root" and not self.window_opt(wid, "@aipane-session-draft-count")))
+
     def test_commit_aborts_without_clobbering_clipboard_when_selected_session_changes(self) -> None:
         wid, panes, _, fd = self.start_mixed_window()
         p1 = panes[0]
