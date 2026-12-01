@@ -1022,9 +1022,15 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                     r"prefix\s+P\s+.*display-popup.*tmux-colour-palette"
                 ),
             )
-            self.assertRegex(keys, re.compile(r"prefix\s+\(\s+switch-client -p"))
-            self.assertRegex(keys, re.compile(r"prefix\s+\)\s+switch-client -n"))
-            self.assertRegex(keys, re.compile(r"prefix\s+s\s+choose-tree -Zs"))
+            switch_usage = subprocess.check_output(
+                ["tmux", "-L", socket, "list-commands", "switch-client"], text=True
+            )
+            can_sort_sessions = "-O " in switch_usage
+            cycle_order = " -O index" if can_sort_sessions else ""
+            tree_order = "index" if can_sort_sessions else "name"
+            self.assertRegex(keys, rf"(?m)prefix\s+\(\s+switch-client -p{cycle_order}$")
+            self.assertRegex(keys, rf"(?m)prefix\s+\)\s+switch-client -n{cycle_order}$")
+            self.assertRegex(keys, rf"(?m)prefix\s+s\s+choose-tree -Zs -O {tree_order}$")
             self.assertRegex(keys, re.compile(r"prefix\s+Q\s+.*display-popup"))
             for digit in range(10):
                 self.assertRegex(
@@ -3078,7 +3084,7 @@ class DocsPointerTests(unittest.TestCase):
 
         cheatsheet = CHEATSHEET.read_text(encoding="utf-8")
         self.assertIn("| `Cmd+S` | prefix only |", cheatsheet)
-        self.assertIn("| `Cmd+Opt+[` / `]` | prev / next session |", cheatsheet)
+        self.assertIn("| `Cmd+Opt+[` / `]` | prev / next session in the default session list order |", cheatsheet)
         self.assertIn("| `Cmd+Opt+P` | interactive session & pane picker popup", cheatsheet)
         self.assertIn("| `Cmd+Opt+Y` | copy current pane's AI session ref (`<agent>:<id>`) to clipboard |", cheatsheet)
         self.assertIn("| `Cmd+Opt+Shift+Y` | in-place spatial multi-pane AI session copy pick", cheatsheet)

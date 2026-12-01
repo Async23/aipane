@@ -18,7 +18,7 @@ also send complete prefix+key chords.
 | `Cmd+D` / `Cmd+Shift+D` | split L-R / T-B |
 | `Cmd+[` / `Cmd+]` | prev / next pane |
 | `Cmd+Shift+[` / `]` | prev / next window |
-| `Cmd+Opt+[` / `]` | prev / next session |
+| `Cmd+Opt+[` / `]` | prev / next session in the default session list order |
 | `Cmd+I` | centered popup rename window |
 | `Cmd+Shift+I` | rename session |
 | `Cmd+Shift+Enter` | zoom pane |
@@ -79,10 +79,10 @@ otherwise `10`, but does not advance on repeats.
 
 | Key | Action |
 |-----|--------|
-| `prefix (` / `)` or `Cmd+Opt+[` / `]` | prev / next session |
+| `prefix (` / `)` or `Cmd+Opt+[` / `]` | prev / next session in the default session list order |
 | `prefix N` | new session |
 | `prefix W` | kill session (confirm) |
-| `prefix s` | session tree (tmux default) |
+| `prefix s` | session tree, sorted by creation index on tmux 3.7+ and by name on older versions |
 | `prefix d` | detach |
 
 ## Move window / pane
