@@ -3480,11 +3480,23 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
             self.wait_for_status_text(fd, "▓", timeout=2)
         self.wait_for_animation_tick_change()
         os.write(clients[0], b"\x1b[O")
-        deadline = time.monotonic() + (1.3 if os.environ.get("CI") else 0.3)
-        while time.monotonic() < deadline:
-            for fd in clients:
-                self.drain_client_output(fd)
-            time.sleep(0.02)
+        if os.environ.get("CI"):
+            # Wait for the 1Hz focus probe to observe focus-out and let clients[0] go quiet.
+            settle_deadline = time.monotonic() + 3.0
+            quiet_since = time.monotonic()
+            while time.monotonic() < settle_deadline:
+                self.drain_client_output(clients[1])
+                readable, _, _ = select.select([clients[0]], [], [], 0.02)
+                if readable and os.read(clients[0], 65536):
+                    quiet_since = time.monotonic()
+                elif time.monotonic() - quiet_since >= 0.35:
+                    break
+        else:
+            deadline = time.monotonic() + 0.3
+            while time.monotonic() < deadline:
+                for fd in clients:
+                    self.drain_client_output(fd)
+                time.sleep(0.02)
         output = {fd: bytearray() for fd in clients}
         deadline = time.monotonic() + (2.0 if os.environ.get("CI") else 1.2)
         while time.monotonic() < deadline:
