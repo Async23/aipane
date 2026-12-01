@@ -239,6 +239,9 @@ class TmuxWindowJumpTests(unittest.TestCase):
         blocked = self.run_jump(0)
         self.assertEqual(self.current_window(), 10)
         time.sleep(0.5 if os.environ.get("CI") else 0.15)
+        self.tmux(
+            "set-option", "-g", "@tmux-window-jump-timeout-ms", "2000"
+        )
         restarted = self.run_jump(0)
         self.assertEqual(self.current_window(), 0)
         advanced = self.run_jump(0)
@@ -422,6 +425,9 @@ class TmuxWindowJumpTests(unittest.TestCase):
         missing = self.run_jump(9)
         self.add_windows_through(19)
         time.sleep(0.5 if os.environ.get("CI") else 0.15)
+        self.tmux(
+            "set-option", "-g", "@tmux-window-jump-timeout-ms", "2000"
+        )
         restarted = self.run_jump(9)
         advanced = self.run_jump(9)
 

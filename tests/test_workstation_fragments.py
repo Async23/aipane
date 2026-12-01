@@ -1843,7 +1843,14 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
 
                 # Single-row session toggles cleanly on → off → on.
                 tmux("switch-client", "-t", "single")
-                self.assertTrue(wait_until(lambda: status_of("single") == "on", timeout=4.0))
+                self.assertTrue(
+                    wait_until(
+                        lambda: tmux("list-clients", "-F", "#{session_name}") == "single"
+                        and status_of("single") == "on",
+                        timeout=4.0,
+                    )
+                )
+                drain()
                 os.write(master_fd, b"\x00T")
                 self.assertTrue(wait_until(lambda: status_of("single") == "off", timeout=4.0))
                 os.write(master_fd, b"\x00T")
