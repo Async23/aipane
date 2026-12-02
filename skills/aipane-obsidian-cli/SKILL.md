@@ -8,7 +8,8 @@ description: 使用官方 Obsidian CLI 查询、读取和管理本地 Obsidian V
 ## 1. 工具分工与硬边界
 
 - **读写分工**：查询、读取及正文写入以外的 Vault 操作直接调用官方 `obsidian` CLI，不使用 MCP（避免常驻上下文开销）。新建或编辑 Markdown 正文（含写后修正）统一使用宿主原生文件编辑工具做精确局部修改，**严禁调用 `obsidian create`、`obsidian append`、`obsidian prepend` 或 Shell 重定向写入**（CLI 参数易转义破坏多行 Markdown 且缺乏精确局部 diff 保障，误操作易损坏整篇笔记）。
-- **Vault 前置规范**：每条 CLI 命令必须将 `vault=<VaultName>` 置于具体子命令之前（例如 `obsidian vault=<VaultName> search query="MCP"`），不依赖当前目录或活动 Vault。默认 Vault 以用户 `AGENTS.md` 或本次指令为准；未明确且本机存在多个 Vault 时，先用 `obsidian vaults` 枚举确认。Obsidian 未运行时允许 CLI 自动启动应用。
+- 用户本次指定一个或多个**目标笔记库**时，只在这些库内操作。未指定时使用用户配置的默认库（如 `AGENTS.md` 中的约定）。范围仍不明确时先向用户确认，因为查询未打开的库可能弹出窗口。
+  对每个目标库，将 `vault=<VaultName>` 放在 CLI 子命令前。Obsidian 未运行时可由 CLI 启动。
 - **根目录核验与注入防护**：原生写入前，通过 `obsidian vault=<VaultName> vault info=path` 确认目标 Vault 的本地根目录；写入目标必须位于该根目录内、扩展名为 `.md` 且不得位于 `.obsidian/`。所有来自用户或笔记的 Shell 参数须正确引用，禁止用反引号、`$()` 或 `eval` 拼接内容。
 
 ## 2. 查询、成稿与删改契约
