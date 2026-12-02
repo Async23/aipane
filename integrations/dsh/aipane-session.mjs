@@ -6,6 +6,7 @@ import { join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { randomUUID } from "node:crypto"
 import { readFileSync } from "node:fs"
+import { rootAgents } from "./root-agents.mjs"
 
 export const name = "aipane-dsh-session"
 export const inject = ["agents"]
@@ -56,7 +57,7 @@ export async function apply(ctx, config = {}) {
       } catch { return }
     }
     const agent = channel && ctx.agents.get(channel.agentId)
-    if (!agent || !ctx.agents.roots().includes(agent)) {
+    if (!agent || !rootAgents(ctx.agents).includes(agent)) {
       bound = ""
       removeOwned()
       return

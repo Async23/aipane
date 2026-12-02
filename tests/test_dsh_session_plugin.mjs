@@ -22,9 +22,13 @@ test("selected Channel follows switches, ignores background roots, and survives 
       import {apply} from ${JSON.stringify(new URL("../integrations/dsh/aipane-session.mjs", import.meta.url).href)};
       const listeners=new Set(), disposers=[];
       const roots=['old','new','background'].map(id=>({session:{id,header:{cwd:process.env.HOME}}}));
+      roots[1].session.header.parentSession='old';
+      const child={session:{id:'child',header:{origin:'subagent',cwd:process.env.HOME}}};
+      const agents=[...roots,child];
       const channel={agentId:'old',subscribe:fn=>{listeners.add(fn);return()=>listeners.delete(fn)}};
-      const ctx={channel,agents:{get:id=>roots.find(a=>a.session.id===id),roots:()=>roots},
+      const ctx={channel,agents:{get:id=>agents.find(a=>a.session.id===id),list:()=>agents},
         get:()=>undefined,effect:setup=>disposers.push(setup())};
+      if (process.env.AIPANE_TEST_REGISTRY==='legacy') ctx.agents.roots=()=>roots;
       const path=process.env.DSH_HOME+'/aipane/sessions/'+process.pid+'.json';
       const record=()=>JSON.parse(readFileSync(path,'utf8'));
       const emit=()=>{for(const fn of listeners)fn()};
@@ -32,6 +36,7 @@ test("selected Channel follows switches, ignores background roots, and survives 
       assert.equal(record().session_id,'old');
       assert.equal(record().socket,'/tmp/socket,with,commas');
       emit(); assert.equal(record().session_id,'old');
+      channel.agentId='child';emit();assert.equal(existsSync(path),false);
       channel.agentId='new';emit();assert.equal(record().session_id,'new');
       channel.agentId='old';emit();assert.equal(record().session_id,'old');
       const first=record().instance;
@@ -45,10 +50,12 @@ test("selected Channel follows switches, ignores background roots, and survives 
     `
     // Missing aipane-bind exercises asynchronous spawn failure without taking
     // down the host or suppressing its authoritative selected-session record.
-    await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], {
-      env: { ...process.env, HOME: home, DSH_HOME: join(home, ".dsh"),
-        TMUX: "/tmp/socket,with,commas,123,0", TMUX_PANE: "%9" },
-      timeout: 10000,
-    })
+    for (const registryVersion of ["legacy", "current"]) {
+      await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], {
+        env: { ...process.env, HOME: home, DSH_HOME: join(home, ".dsh"),
+          AIPANE_TEST_REGISTRY: registryVersion, TMUX: "/tmp/socket,with,commas,123,0", TMUX_PANE: "%9" },
+        timeout: 10000,
+      })
+    }
   } finally { await rm(home, { recursive: true, force: true }) }
 })

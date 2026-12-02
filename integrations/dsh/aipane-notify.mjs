@@ -3,6 +3,7 @@
 import { spawn } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { join } from "node:path"
+import { rootAgents } from "./root-agents.mjs"
 
 export const name = "aipane-notify"
 export const inject = ["agents"]
@@ -80,9 +81,8 @@ export function apply(ctx) {
 
   function rootFor(session) {
     const agent = ctx.agents.get(session.id)
-    // Runtime ownership is authoritative. A previously delegated session may
-    // be resumed as a human-operated root; durable parentSession is lineage.
-    return agent?.session === session && ctx.agents.roots().includes(agent)
+    // Match the live session object as an id may be reused after disposal.
+    return agent?.session === session && rootAgents(ctx.agents).includes(agent)
       ? agent : undefined
   }
 

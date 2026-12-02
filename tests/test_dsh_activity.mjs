@@ -213,15 +213,17 @@ test("old plugin teardown cannot overwrite or remove a busy hot-loaded replaceme
         assert.fail("helper never acknowledged this plugin instance");
       };
       const setup = () => {
-        const agent = { id: "root", status: "running" };
+        const agent = { id: "root", status: "running", session: { id: "root", header: { cwd: "/tmp/root", parentSession: "prior" } } };
+        const child = { id: "child", status: "idle", session: { id: "child", header: { origin: "subagent", cwd: "/tmp/child" } } };
         let dispose;
         apply({
-          agents: { list: () => [agent], roots: () => [agent] },
+          agents: { list: () => [agent, child] },
           on() {}, effect(fn) { dispose = fn(); },
         });
         return () => dispose();
       };
       const oldDispose = setup();
+      assert.deepEqual((await readRuntime()).roots, [{ id: "root", status: "running", cwd: "/tmp/root" }]);
       const oldInstance = (await readRuntime()).instance;
       await waitForReport(oldInstance);
       const newDispose = setup();

@@ -6,6 +6,7 @@ import { spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
 import { join, resolve } from "node:path"
+import { rootAgents } from "./root-agents.mjs"
 
 export const name = "aipane-activity"
 export const inject = ["agents"]
@@ -50,7 +51,7 @@ export function apply(ctx) {
           if (error.code !== "ENOENT") throw error
         }
       }
-      const roots = new Set(ctx.agents.roots?.() || [])
+      const roots = new Set(rootAgents(ctx.agents))
       const entries = [...agents]
       const snapshot = entries.map(([agent, status]) => ({
         id: agent.session?.id || agent.id || "", status,

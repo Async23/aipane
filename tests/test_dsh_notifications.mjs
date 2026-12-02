@@ -27,6 +27,7 @@ const exercise = `
   const ctx = {
     agents: {
       get: id => [...agents.values()].find(agent => agent.id === id && !agent.removed),
+      list: () => [...agents.values()].filter(agent => !agent.removed),
       roots: () => [...agents.values()].filter(agent => agent.root && !agent.removed),
     },
     logger: { warn: message => diagnostics.push(JSON.parse(message)) },
@@ -34,6 +35,7 @@ const exercise = `
     on: (event, handler) => handlers.set(event, handler),
     effect: setup => disposers.push(setup()),
   };
+  if (scenario.withoutRoots) delete ctx.agents.roots;
   plugin.apply(ctx);
   for (const action of scenario.actions) {
     const agent = agents.get(action.key ?? "main");
@@ -89,7 +91,8 @@ async function run(actions, options = {}) {
         timeout: 15_000,
         env: { ...process.env, HOME: directory,
           AIPANE_TEST_PLUGIN: pluginUrl, AIPANE_TEST_LOG: log,
-          AIPANE_TEST_SCENARIO: JSON.stringify({ actions, agents: options.agents ?? [{ key: "main" }], title: options.title }),
+          AIPANE_TEST_SCENARIO: JSON.stringify({ actions, agents: options.agents ?? [{ key: "main" }],
+            title: options.title, withoutRoots: options.withoutRoots }),
           AIPANE_TEST_HELPER: options.helper ?? "success",
           AIPANE_TEST_DELAY: String(options.delay ?? 0),
         },
@@ -149,6 +152,16 @@ test("live roots notify; owned subagents do not; resumed lineage can be a root",
   ], { agents: [{ key: "main" }, { key: "child", root: false },
     { key: "resumed", header: { cwd: "/tmp/resumed", parentSession: "parent", origin: "subagent" } }] });
   assert.deepEqual(notifications.map(item => item.session_id), ["resumed", "main"]);
+});
+
+test("registries without roots notify for ordinary forks and skip delegated sessions", async () => {
+  const actions = ["fork", "child"].flatMap(key =>
+    [start(0, 1, key), step(1, 1, key), end(2, "completed", 1, key)]);
+  const { notifications } = await run(actions, { withoutRoots: true, agents: [
+    { key: "fork", header: { cwd: "/tmp/fork", parentSession: "parent" } },
+    { key: "child", header: { cwd: "/tmp/child", parentSession: "parent", origin: "subagent" } },
+  ] });
+  assert.deepEqual(notifications.map(item => item.session_id), ["fork"]);
 });
 
 test("failures notify with safe descriptions while user/parent/disposal cancels are silent", async () => {
