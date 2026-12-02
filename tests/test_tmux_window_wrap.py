@@ -4109,6 +4109,87 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
             "off",
         )
 
+    def test_status_height_update_never_clobbers_concurrent_hide_or_stale_store_rows(self):
+        namespace = runpy.run_path(str(SCRIPT))
+        payload = {
+            "width": 80,
+            "left_width": 6,
+            "right_width": 12,
+            "active": "@1",
+            "windows": [
+                {
+                    "id": "@1",
+                    "index": "1",
+                    "name": "solo",
+                    "label": " 1:solo ",
+                    "display_width": 8,
+                    "synchronized": False,
+                    "agent_count": 0,
+                    "busy_activity_count": 0,
+                }
+            ],
+            "pane_count_style": "subscript",
+            "pane_count_text_style": "",
+            "pane_count_active_text_style": "",
+            "color_scheme": "light",
+            "color_scheme_option": None,
+            "client_theme": False,
+            "animation_tick": 0,
+            "animation_variable": None,
+            "activity_palettes": namespace["DEFAULT_ACTIVITY_PALETTES"],
+        }
+        # 1. TOCTOU race: background invalidate reads unset session status ("")
+        # before prefix+T / set-option hides the statusline, then commits late.
+        command = namespace["status_height_command"](
+            payload, self.session_id, self.socket_name
+        )
+        self.assertIsNotNone(command)
+        self.tmux("set-option", "-t", self.session_id, "status", "off")
+        namespace["run_tmux"](self.socket_name, *command)
+        self.assertEqual(
+            self.tmux("show-options", "-t", self.session_id, "-v", "status")
+            .stdout.strip(),
+            "off",
+        )
+
+        # 2. Stale --store-rows request must not mutate status height before
+        # request-id ordering rejects it.
+        self.tmux("set-option", "-t", self.session_id, "status", "on")
+        self.tmux(
+            "set-option",
+            "-t",
+            self.session_id,
+            "@tmux-window-wrap-rendered-request",
+            "50",
+        )
+        subprocess.run(
+            [
+                str(SCRIPT),
+                "render",
+                "--store-rows",
+                "--request-id",
+                "49",
+                "--session-id",
+                self.session_id,
+                "--socket-name",
+                self.socket_name,
+                "--width",
+                "20",
+                "--left-width",
+                "0",
+                "--right-width",
+                "0",
+            ],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertEqual(
+            self.tmux("show-options", "-t", self.session_id, "-v", "status")
+            .stdout.strip(),
+            "on",
+        )
+
     def test_attached_client_executes_status_format_and_clicks_third_row(self):
         self.source_window_wrap_config()
         _, master_fd = self.attach_client(width=20, height=24)

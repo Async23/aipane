@@ -2001,7 +2001,14 @@ def status_height_command(payload, session_id, socket_name):
     ).stdout.strip()
     if current == "off" or current == desired:
         return None
-    return ["set-option", "-t", session_id, "status", desired]
+    return [
+        "if-shell",
+        "-F",
+        "-t",
+        session_id,
+        "#{!=:#{status},off}",
+        shlex.join(["set-option", "-t", session_id, "status", desired]),
+    ]
 
 
 def update_status_height(payload, session_id, socket_name):
@@ -2240,7 +2247,7 @@ def main():
                 "runtime render requires --width, --left-width and --right-width"
             )
         payload = load_tmux_payload(arguments)
-        if arguments.line == 0:
+        if arguments.line == 0 and not arguments.store_rows:
             update_status_height(
                 payload,
                 arguments.session_id,
