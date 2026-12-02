@@ -708,5 +708,242 @@ class CliIntegrationAndPersistenceTests(unittest.TestCase):
             self.assertIsNone(mocked_open.call_args.kwargs.get("timeout"))
 
 
+class UpgradedSyntaxFastCleanupAndScoutTests(unittest.TestCase):
+    def test_split_channel_specs_and_fast_or_typo_tolerance(self):
+        parts = rcc.split_channel_specs(
+            "codex:6.2-astra@max+fast + agy:neon@xhigh + claude:k3@max"
+        )
+        self.assertEqual(parts, ["codex:6.2-astra@max+fast", "agy:neon@xhigh", "claude:k3@max"])
+
+        compact = rcc.split_channel_specs("codex:6.2-astra@max(fast模式)+agy:neon@xhigh;grok@high")
+        self.assertEqual(compact, ["codex:6.2-astra@max(fast模式)", "agy:neon@xhigh", "grok@high"])
+
+        s_fast = rcc.parse_channel_spec("codex:6.2-astra@max+fast")
+        self.assertEqual((s_fast.backend, s_fast.model, s_fast.effort, s_fast.fast), ("codex", "6.2-astra", "max", True))
+        self.assertEqual(s_fast.label, "codex:6.2-astra@max+fast")
+
+        s_at_fast = rcc.parse_channel_spec("codex@6.2-astra@max(fast模式)")
+        self.assertEqual((s_at_fast.backend, s_at_fast.model, s_at_fast.effort, s_at_fast.fast), ("codex", "6.2-astra", "max", True))
+
+        s_zh_paren = rcc.parse_channel_spec("codex:gpt-6.2-astra@xhigh（fast）")
+        self.assertEqual((s_zh_paren.backend, s_zh_paren.model, s_zh_paren.effort, s_zh_paren.fast), ("codex", "gpt-6.2-astra", "xhigh", True))
+
+        s_colon_effort = rcc.parse_channel_spec("codex:6.2-astra:xhigh")
+        self.assertEqual((s_colon_effort.backend, s_colon_effort.model, s_colon_effort.effort), ("codex", "6.2-astra", "xhigh"))
+
+        # Shorthand with `-<effort>` suffix resolves cleanly while existing exact suffixed models keep effort=None
+        codex_models = ["gpt-6.2-astra", "gpt-6.2-sol"]
+        r_dash = rcc.resolve_model_shorthand(rcc.parse_channel_spec("codex:6.2-astra-max"), codex_models)
+        self.assertEqual((r_dash.model, r_dash.effort), ("gpt-6.2-astra", "max"))
+
+        agy_models = ["gemini-4-neon-xhigh", "gemini-4-neon-high"]
+        r_exact = rcc.resolve_model_shorthand(rcc.parse_channel_spec("agy:gemini-4-neon-xhigh"), agy_models)
+        self.assertEqual((r_exact.model, r_exact.effort), ("gemini-4-neon-xhigh", None))
+
+        with self.assertRaisesRegex(ValueError, "仅 'codex' 后端支持 fast"):
+            rcc.parse_channel_spec("claude:k3@max+fast")
+
+    def test_codex_fast_command_cli_flag_and_result_metadata(self):
+        spec = rcc.parse_channel_spec("codex:gpt-6.2-astra@max+fast")
+        cmd = rcc.build_codex_command(spec, "/tmp/out.txt", executable="/mock/bin/codex", disabled_mcp_servers=[])
+        self.assertIn("--enable", cmd)
+        self.assertEqual(cmd[cmd.index("--enable") + 1], "fast_mode")
+        self.assertIn('service_tier="fast"', cmd)
+
+        # --fast CLI flag upgrades codex channels only and dry-run recognizes decision profile
+        fake_stdin = io.StringIO("候选方案对比正文\n")
+        fake_stdin.isatty = lambda: False  # type: ignore[attr-defined]
+        buf = io.StringIO()
+        with mock.patch.object(sys, "stdin", fake_stdin), mock.patch.object(sys, "stdout", buf), mock.patch.object(
+            rcc, "probe_local_timeout_defaults", return_value={}
+        ), mock.patch.object(rcc, "resolve_channel_specs", side_effect=lambda s, **kw: s):
+            rc = rcc.main([
+                "--profile", "decision",
+                "--fast",
+                "-c", "codex:gpt-6.2-astra@max + claude:kimi-k3@max",
+                "--dry-run",
+            ])
+        self.assertEqual(rc, 0)
+        dry = json.loads(buf.getvalue())
+        self.assertEqual(dry["mode"], "critique")
+        self.assertEqual(dry["profile"], "decision")
+        self.assertEqual(dry["channels"], ["codex:gpt-6.2-astra@max+fast", "claude:kimi-k3@max"])
+        self.assertIn("成本更低", dry["preview_head"])
+
+        def fake_codex_run(cmd_arg, **kwargs):
+            out_path = cmd_arg[cmd_arg.index("-o") + 1]
+            pathlib.Path(out_path).write_text("fast codex response", encoding="utf-8")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+
+        with mock.patch("shutil.which", return_value="/mock/bin/codex"), mock.patch(
+            "subprocess.run", side_effect=fake_codex_run
+        ), mock.patch.object(rcc, "list_codex_enabled_mcp_servers", return_value=[]):
+            res = rcc.run_channel(spec, "prompt", 60)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res.get("service_tier"), "fast")
+
+    def test_agy_ephemeral_conversation_auto_cleanup_and_keep_sessions(self):
+        cid = "11111111-2222-3333-4444-555555555555"
+        ndjson_init = "\n".join([
+            json.dumps({"event": "init", "conversation_id": cid, "init": {"model": "gemini-4-neon-xhigh"}}),
+            json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "agy ok", "duration_seconds": 2.1}}),
+        ])
+        self.assertEqual(rcc._extract_agy_conversation_id(ndjson_init), cid)
+        self.assertIsNone(rcc._extract_agy_conversation_id('{"event":"init","conversation_id":"not-a-uuid"}'))
+
+        recorded_cmds: list[list[str]] = []
+
+        def fake_run_ok(cmd, **kwargs):
+            recorded_cmds.append(cmd)
+            if len(cmd) >= 4 and cmd[1:4] == ["conversations", "clean", "--yes"]:
+                return mock.Mock(returncode=0, stdout="deleted", stderr="")
+            return mock.Mock(returncode=0, stdout=ndjson_init, stderr="")
+
+        with mock.patch("shutil.which", return_value="/mock/bin/agy"), mock.patch(
+            "subprocess.run", side_effect=fake_run_ok
+        ):
+            res = rcc.run_channel(rcc.parse_channel_spec("agy:gemini-4-neon-xhigh"), "prompt", 30)
+            self.assertTrue(res["ok"])
+        self.assertEqual(len(recorded_cmds), 2)
+        self.assertEqual(recorded_cmds[1], ["/mock/bin/agy", "conversations", "clean", "--yes", cid])
+
+        # --keep-sessions skips cleanup
+        recorded_cmds.clear()
+        with mock.patch("shutil.which", return_value="/mock/bin/agy"), mock.patch(
+            "subprocess.run", side_effect=fake_run_ok
+        ):
+            res_keep = rcc.run_channel(
+                rcc.parse_channel_spec("agy:gemini-4-neon-xhigh"), "prompt", 30, keep_sessions=True
+            )
+            self.assertTrue(res_keep["ok"])
+        self.assertEqual(len(recorded_cmds), 1)
+
+        # TimeoutExpired with partial stdout containing conversation_id still cleans up
+        recorded_cmds.clear()
+        partial_timeout = rcc.subprocess.TimeoutExpired(
+            cmd=["/mock/bin/agy"],
+            timeout=10,
+            output=json.dumps({"event": "init", "conversation_id": cid}).encode("utf-8"),
+        )
+
+        def fake_run_timeout(cmd, **kwargs):
+            recorded_cmds.append(cmd)
+            if len(cmd) >= 4 and cmd[1:4] == ["conversations", "clean", "--yes"]:
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            raise partial_timeout
+
+        with mock.patch("shutil.which", return_value="/mock/bin/agy"), mock.patch(
+            "subprocess.run", side_effect=fake_run_timeout
+        ):
+            res_to = rcc.run_channel(rcc.parse_channel_spec("agy:gemini-4-neon-xhigh"), "prompt", 10)
+            self.assertFalse(res_to["ok"])
+        self.assertEqual(len(recorded_cmds), 2)
+        self.assertEqual(recorded_cmds[1], ["/mock/bin/agy", "conversations", "clean", "--yes", cid])
+
+    def test_scout_mode_across_all_seven_clis_preserves_urls_and_rejects_openai(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scout_dir = pathlib.Path(tmp)
+            observed: list[tuple[str, list[str], str]] = []
+
+            def fake_scout_run(cmd, **kwargs):
+                exe_name = os.path.basename(cmd[0]).lower()
+                cwd = kwargs["cwd"]
+                observed.append((exe_name, cmd, cwd))
+                if exe_name.startswith("codex"):
+                    out_path = cmd[cmd.index("-o") + 1]
+                    pathlib.Path(out_path).write_text("codex scout", encoding="utf-8")
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+                if exe_name.startswith("claude"):
+                    return mock.Mock(returncode=0, stdout=json.dumps({"result": "claude scout"}), stderr="")
+                if exe_name.startswith("agy"):
+                    return mock.Mock(
+                        returncode=0,
+                        stdout=json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "agy scout"}}),
+                        stderr="",
+                    )
+                if exe_name.startswith("grok"):
+                    return mock.Mock(returncode=0, stdout=json.dumps({"text": "grok scout"}), stderr="")
+                if exe_name.startswith("pi"):
+                    return mock.Mock(returncode=0, stdout="pi scout", stderr="")
+                if exe_name.startswith("kimi"):
+                    return mock.Mock(
+                        returncode=0,
+                        stdout=json.dumps({"role": "assistant", "content": "kimi scout"}),
+                        stderr="",
+                    )
+                if exe_name.startswith("dsh"):
+                    patch_file = cmd[cmd.index("--patch") + 1]
+                    patch_txt = pathlib.Path(patch_file).read_text(encoding="utf-8")
+                    self.assertNotIn("- id: tool-web\n  disabled: true", patch_txt)
+                    self.assertNotIn("- id: tool-fs-search\n  disabled: true", patch_txt)
+                    self.assertIn("- id: tool-bash\n  disabled: true", patch_txt)
+                    return mock.Mock(returncode=0, stdout="dsh scout", stderr="")
+                raise AssertionError(f"unexpected cmd: {cmd}")
+
+            with mock.patch("shutil.which", side_effect=lambda b: f"/mock/bin/{b}"), mock.patch(
+                "subprocess.run", side_effect=fake_scout_run
+            ), mock.patch.object(rcc, "list_codex_enabled_mcp_servers", return_value=["chrome-devtools"]):
+                results = [
+                    rcc.run_channel(
+                        rcc.parse_channel_spec(ch),
+                        "scout prompt",
+                        30,
+                        mode="scout",
+                        scout_cwd=str(scout_dir),
+                    )
+                    for ch in ("codex", "claude", "agy", "grok", "pi", "kimi", "dsh")
+                ]
+
+            self.assertTrue(all(r["ok"] for r in results), results)
+            self.assertEqual(len(observed), 7)
+            for exe_name, cmd, cwd in observed:
+                self.assertEqual(os.path.realpath(cwd), os.path.realpath(scout_dir))
+                if exe_name == "codex":
+                    self.assertIn("-C", cmd)
+                    self.assertNotIn("shell_tool", cmd)
+                    self.assertIn("mcp_servers.chrome-devtools.enabled=false", cmd)
+                elif exe_name == "claude":
+                    self.assertEqual(cmd[cmd.index("--tools") + 1], "Read,Glob,Grep,WebSearch,WebFetch")
+                    self.assertIn("--allowedTools", cmd)
+                elif exe_name == "agy":
+                    self.assertEqual(cmd[cmd.index("--mode") + 1], "plan")
+                    self.assertIn("--dangerously-skip-permissions", cmd)
+                elif exe_name == "grok":
+                    self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "plan")
+                    self.assertNotIn("--disable-web-search", cmd)
+                    self.assertIn("--disallowed-tools", cmd)
+                elif exe_name == "pi":
+                    self.assertEqual(cmd[cmd.index("--tools") + 1], "read,grep,find,ls")
+                elif exe_name == "kimi":
+                    self.assertIn("--plan", cmd)
+                    self.assertNotIn("--yolo", cmd)
+                    self.assertNotIn("--auto", cmd)
+
+            # openai HTTP backend cannot run in scout mode
+            with self.assertRaisesRegex(ValueError, "--mode scout"):
+                rcc.run_channel(rcc.parse_channel_spec("openai:gpt-4.1"), "scout prompt", 30, mode="scout")
+
+            # CLI --mode scout preserves external URLs and sets scout_cwd
+            fake_stdin = io.StringIO("查一下 [openai/plugins](https://github.com/openai/plugins)\n")
+            fake_stdin.isatty = lambda: False  # type: ignore[attr-defined]
+            buf = io.StringIO()
+            with mock.patch.object(sys, "stdin", fake_stdin), mock.patch.object(sys, "stdout", buf), mock.patch.object(
+                rcc, "probe_local_timeout_defaults", return_value={}
+            ):
+                rc = rcc.main([
+                    "--mode", "scout",
+                    "--cwd", str(scout_dir),
+                    "-c", "codex:gpt-6.2-astra@max+fast",
+                    "--dry-run",
+                ])
+            self.assertEqual(rc, 0)
+            dry_scout = json.loads(buf.getvalue())
+            self.assertEqual(dry_scout["mode"], "scout")
+            self.assertEqual(dry_scout["profile"], "scout")
+            self.assertEqual(os.path.realpath(dry_scout["scout_cwd"]), os.path.realpath(scout_dir))
+            self.assertIn("https://github.com/openai/plugins", dry_scout["preview_tail"])
+            self.assertFalse(dry_scout["single_channel_warning"])
+
+
 if __name__ == "__main__":
     unittest.main()

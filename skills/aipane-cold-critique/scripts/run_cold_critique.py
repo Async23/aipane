@@ -39,24 +39,47 @@ PROMPT_PROFILES: dict[str, str] = {
     "summary": (
         "仅基于下方这段文字做纯文本分析（不要调用任何工具、不要查阅本机文件或历史记录）。\n\n"
         "找找这段总结里，哪几个概念合并是硬凑的、哪些因果链条经不起推敲，给出最尖锐的反驳；"
-        "如果某部分经得起推敲就直接说明成立，不要为了挑刺而强行编造缺陷。\n\n"
+        "如果某部分经得起推敲就直接说明成立，不要为了挑刺而强行编造缺陷。"
+        "请直接聚焦具体反例与可核对论据，省去寒暄与原文复述。\n\n"
         "---\n\n"
     ),
     "article": (
         "仅基于下方这篇文章做纯文本分析（不要调用任何工具、不要查阅本机文件或历史记录）。\n\n"
         "找找这篇文章里，哪几个概念合并是硬凑的、哪些因果链条经不起推敲、哪些地方遗漏了关键隐含前提、"
         "哪些跨学科概念借用或类比越过了原理论的适用边界，以及标题或开头结论是否说得比正文证据更满，给出最尖锐的反驳；"
-        "如果某部分经得起推敲就直接说明成立，不要为了挑刺而强行编造缺陷。\n\n"
+        "如果某部分经得起推敲就直接说明成立，不要为了挑刺而强行编造缺陷。"
+        "请直接聚焦具体反例与可核对论据，省去寒暄与原文复述。\n\n"
         "---\n\n"
     ),
     "code": (
         "仅基于下方提供的代码、设计或对照规范做纯文本分析（不要调用任何工具、不要查阅本机文件或历史记录）。\n\n"
         "找找这套实现或方案里，哪些抽象或状态边界耦合过紧、哪些故障路径与并发/数据一致性前提经不起推敲、"
         "哪些重构建议属于过度设计或脱离当前规模边界，给出最尖锐的反驳；"
-        "如果某部分设计经得起推敲或已匹配当前规模就直接说明成立，不要为了挑刺而强行编造缺陷。\n\n"
+        "如果某部分设计经得起推敲或已匹配当前规模就直接说明成立，不要为了挑刺而强行编造缺陷。"
+        "请直接聚焦具体反例与可核对论据，省去寒暄与原文复述。\n\n"
+        "---\n\n"
+    ),
+    "decision": (
+        "仅基于下方提供的背景、已核实约束与候选方案做纯文本分析（不要调用任何工具、不要查阅本机文件或历史记录）。\n\n"
+        "逐项核查：1）推荐方案依赖的哪个关键前提或故障边界经不起推敲；"
+        "2）各候选对比是否存在硬凑维度或双重标准；"
+        "3）在既有约束下是否漏掉了成本更低、改动更小的现成替代解法；"
+        "4）最终在候选间拍板真正取决于哪一个核心代价或实验判据；"
+        "如果某方案在当前约束下经得起推敲就直接说明成立，不要为了挑刺而强行编造缺陷。"
+        "请直接聚焦具体反例与可核对论据，省去寒暄与原文复述。\n\n"
         "---\n\n"
     ),
 }
+SCOUT_PROMPT_PREFIX = (
+    "你正在执行独立只读取证（Scout 阶段）：请针对下方问题独立检索公开资料、官方文档/仓库原文或只读检查当前工作区，"
+    "禁止修改任何本地文件或配置。\n\n"
+    "请直接交付可核对的事实清单：\n"
+    "1. 关键候选、根因线索或现成机制（附具体文件路径、配置项、命令输出或原始 URL）；\n"
+    "2. 每个候选/线索的真实作用方式、前置条件与明确边界（区分源码/实测核验与二手宣传）；\n"
+    "3. 容易混淆、过时或存在陷阱的反例。\n"
+    "只交事实与证据边界，不写空泛综述。\n\n"
+    "---\n\n"
+)
 CALIBRATED_PROMPT_PREFIX = PROMPT_PROFILES["summary"]
 
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
@@ -155,6 +178,9 @@ DSH_DISABLED_PLUGIN_IDS: tuple[str, ...] = (
     "tool-workflow", "tool-working-directory", "tool-todo", "tool-goal",
     "tool-web", "mcp-resources", "agent-instructions", "skill-filesystem",
 )
+DSH_SCOUT_DISABLED_PLUGIN_IDS: tuple[str, ...] = tuple(
+    pid for pid in DSH_DISABLED_PLUGIN_IDS if pid not in ("tool-fs-search", "tool-web")
+)
 
 _TRAILING_SECTION_RE = re.compile(
     r"\n##\s+(?:参考资料|参考文献|发布前检查|References|Further Reading|Checklist|Pre-publish Checklist)\b",
@@ -165,6 +191,16 @@ _MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(https?://[^)]+\)")
 _HOME_PATH_RE = re.compile(r"(?:/Users/[^/\s`'\"<>]+|/home/[^/\s`'\"<>]+|[A-Za-z]:\\Users\\[^\\\s`'\"<>]+)")
 _ENV_PREFIX_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _EFFORT_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
+_FAST_MODIFIER_RE = re.compile(
+    r"(?:\+fast|\(\s*fast(?:\s*模式|\s*mode)?\s*\)|（\s*fast(?:\s*模式|\s*mode)?\s*）)$",
+    re.IGNORECASE,
+)
+_CHANNEL_SPLIT_RE = re.compile(
+    r"\s*(?:[,;]|\s+\+\s+|\+(?=(?:codex|agy|antigravity|claude|grok|dsh|dsh-tui|pi|kimi|openai)\b))\s*",
+    re.IGNORECASE,
+)
+_MODEL_EFFORT_SUFFIX_RE = re.compile(r"^(.+?)-(low|medium|high|xhigh|max)$", re.IGNORECASE)
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
 _TOML_STRING_KV_RE = re.compile(r'^\s*([A-Za-z0-9_.-]+)\s*=\s*"([^"]*)"')
 _TOML_BOOL_KV_RE = re.compile(r"^\s*([A-Za-z0-9_.-]+)\s*=\s*(true|false)\b", re.IGNORECASE)
 _TOML_SECTION_RE = re.compile(r"^\s*\[([^\]]+)\]\s*$")
@@ -179,6 +215,7 @@ class ChannelSpec:
     model: str | None = None
     effort: str | None = None
     env_prefix: str | None = None
+    fast: bool = False
 
     @property
     def label(self) -> str:
@@ -186,6 +223,7 @@ class ChannelSpec:
             self.backend
             + (f":{self.model}" if self.model else "")
             + (f"@{self.effort}" if self.effort else "")
+            + ("+fast" if self.fast else "")
             + (f"#{self.env_prefix}" if self.env_prefix else "")
         )
 
@@ -212,26 +250,40 @@ def strip_markdown_shell(text: str, redact_paths: bool = False) -> str:
     return normalized.strip()
 
 
+def split_channel_specs(raw: str) -> list[str]:
+    """切分多通道字符串，兼容 `,`、`;` 与 ` + `（保留 `+fast` 修饰符不拆开）。"""
+    return [p.strip() for p in _CHANNEL_SPLIT_RE.split(raw.strip()) if p.strip()]
+
+
 def parse_channel_spec(raw: str) -> ChannelSpec:
-    """解析 `<backend>[:<model>][@<effort>][#<ENV_PREFIX>]` 格式的通道声明。"""
+    """解析 `<backend>[:<model>][@<effort>][+fast][#<ENV_PREFIX>]` 格式的通道声明。"""
     spec = raw.strip()
     if not spec:
         raise ValueError("通道不能为空。")
     env_prefix: str | None = None
     effort: str | None = None
+    fast = False
 
     if "#" in spec:
         spec, candidate = spec.rsplit("#", 1)
         if not _ENV_PREFIX_RE.match(candidate):
             raise ValueError(f"无效的环境变量前缀 '{candidate}'（需大写字母、数字或下划线）。")
         env_prefix = candidate
+    if m_fast := _FAST_MODIFIER_RE.search(spec):
+        fast = True
+        spec = spec[: m_fast.start()].strip()
     if "@" in spec:
         spec, candidate = spec.rsplit("@", 1)
         if not _EFFORT_RE.match(candidate):
             raise ValueError(f"无效的推理强度标记 '@{candidate}'。")
         effort = candidate
 
-    backend_raw, model = (spec.split(":", 1) if ":" in spec else (spec, None))
+    if ":" in spec:
+        backend_raw, model = spec.split(":", 1)
+    elif "@" in spec:
+        backend_raw, model = spec.split("@", 1)
+    else:
+        backend_raw, model = spec, None
     model = model.strip() or None if model is not None else None
     backend = normalize_backend_name(backend_raw)
     if backend not in BACKEND_MAP:
@@ -239,11 +291,19 @@ def parse_channel_spec(raw: str) -> ChannelSpec:
         raise ValueError(f"不支持的后端 '{backend_raw.strip()}'，可选：{allowed}（别名：dsh-tui→dsh，antigravity→agy）。")
     if backend != "openai" and env_prefix is not None:
         raise ValueError(f"只有 openai 后端支持 '#{env_prefix}' 环境变量前缀。")
+    if fast and backend != "codex":
+        raise ValueError(f"仅 'codex' 后端支持 fast 服务档位标记（当前后端：'{backend}'）。")
+    if effort is None and model and ":" in model and backend != "openai" and BACKEND_MAP[backend].supports_effort:
+        lhs, rhs = model.rsplit(":", 1)
+        rhs_norm = rhs.strip().lower()
+        if lhs.strip() and rhs_norm in BACKEND_MAP[backend].effort_values:
+            model = lhs.strip()
+            effort = rhs_norm
     if effort is not None and not BACKEND_MAP[backend].supports_effort:
         raise ValueError(
             f"后端 '{backend}' 不支持命令行推理强度参数 '@{effort}'，请去掉 '@{effort}' 后重试（或在该工具自身配置中调整）。"
         )
-    return ChannelSpec(raw=raw, backend=backend, model=model, effort=effort, env_prefix=env_prefix)
+    return ChannelSpec(raw=raw, backend=backend, model=model, effort=effort, env_prefix=env_prefix, fast=fast)
 
 
 def _timeout_from_effort_or_model(effort: str | None, model: str | None) -> int | None:
@@ -308,48 +368,71 @@ def probe_local_timeout_defaults(
     return defaults
 
 
-def resolve_model_shorthand(spec: ChannelSpec, candidates: list[str]) -> ChannelSpec:
-    """基于本地候选模型列表做唯一简写解析；多命中报错，零命中原样放行以兼容新上线模型。"""
-    if not spec.model or spec.backend == "openai" or not candidates:
-        return spec
-    query = spec.model.strip()
+def _match_model_candidate(
+    query: str,
+    effort: str | None,
+    candidates: list[str],
+    *,
+    raw_spec: str,
+    backend: str,
+) -> str | None:
     if query in candidates:
-        return spec
+        return query
     lower_map = {c.lower(): c for c in candidates}
     if query.lower() in lower_map:
-        return dataclasses.replace(spec, model=lower_map[query.lower()])
+        return lower_map[query.lower()]
 
     # 1. If effort is present, prefer candidates ending with <query>-<effort> (e.g., short@high -> vendor-short-high)
-    if spec.effort:
-        eff_q = f"{query}-{spec.effort}".lower()
+    if effort:
+        eff_q = f"{query}-{effort}".lower()
         eff_pat = re.compile(rf"(?:^|[/\-_.]){re.escape(eff_q)}$", re.IGNORECASE)
         eff_hits = [c for c in candidates if eff_pat.search(c)]
         if len(eff_hits) == 1:
-            return dataclasses.replace(spec, model=eff_hits[0])
+            return eff_hits[0]
 
     # 2. Boundary-aligned suffix match (e.g., pro -> vendor-pro, v2 -> org/model-v2)
     suffix_pat = re.compile(rf"(?:^|[/\-_.]){re.escape(query)}$", re.IGNORECASE)
     suffix_hits = [c for c in candidates if suffix_pat.search(c)]
     if len(suffix_hits) == 1:
-        return dataclasses.replace(spec, model=suffix_hits[0])
+        return suffix_hits[0]
 
     # 3. General case-insensitive substring match, optionally narrowed by -<effort>
     sub_hits = [c for c in candidates if query.lower() in c.lower()]
     if len(sub_hits) == 1:
-        return dataclasses.replace(spec, model=sub_hits[0])
-    if len(sub_hits) > 1 and spec.effort:
-        eff_narrow = [c for c in sub_hits if c.lower().endswith(f"-{spec.effort.lower()}")]
+        return sub_hits[0]
+    if len(sub_hits) > 1 and effort:
+        eff_narrow = [c for c in sub_hits if c.lower().endswith(f"-{effort.lower()}")]
         if len(eff_narrow) == 1:
-            return dataclasses.replace(spec, model=eff_narrow[0])
+            return eff_narrow[0]
 
     ambiguous = suffix_hits if len(suffix_hits) > 1 else sub_hits
     if len(ambiguous) > 1:
         preview = ", ".join(ambiguous[:8])
         more = f" 等共 {len(ambiguous)} 个" if len(ambiguous) > 8 else ""
         raise ValueError(
-            f"通道 '{spec.raw}' 中的模型简写 '{query}' 在后端 '{spec.backend}' 匹配到多个候选模型："
-            f"{preview}{more}。请写更精确的模型 ID（或用 --list-models {spec.backend} 查看）。"
+            f"通道 '{raw_spec}' 中的模型简写 '{query}' 在后端 '{backend}' 匹配到多个候选模型："
+            f"{preview}{more}。请写更精确的模型 ID（或用 --list-models {backend} 查看）。"
         )
+    return None
+
+
+def resolve_model_shorthand(spec: ChannelSpec, candidates: list[str]) -> ChannelSpec:
+    """基于本地候选模型列表做唯一简写解析；多命中报错，零命中原样放行以兼容新上线模型。"""
+    if not spec.model or spec.backend == "openai" or not candidates:
+        return spec
+    query = spec.model.strip()
+    if matched := _match_model_candidate(query, spec.effort, candidates, raw_spec=spec.raw, backend=spec.backend):
+        return spec if matched == spec.model else dataclasses.replace(spec, model=matched)
+
+    # Tolerate `-<effort>` glued onto model shorthand (e.g. `codex:6.2-astra-max`)
+    if spec.effort is None and BACKEND_MAP[spec.backend].supports_effort:
+        if m := _MODEL_EFFORT_SUFFIX_RE.match(query):
+            base_q, eff = m.group(1).strip(), m.group(2).lower()
+            if base_q and eff in BACKEND_MAP[spec.backend].effort_values:
+                if matched := _match_model_candidate(
+                    base_q, eff, candidates, raw_spec=spec.raw, backend=spec.backend
+                ):
+                    return dataclasses.replace(spec, model=matched, effort=eff)
     return spec
 
 
@@ -958,7 +1041,7 @@ def parse_env_channels(env: dict[str, str] | None = None) -> list[ChannelSpec]:
     raw = (os.environ if env is None else env).get("COLD_CRITIQUE_CHANNELS", "").strip()
     if not raw:
         return []
-    return [parse_channel_spec(p.strip()) for p in re.split(r"[,;]", raw) if p.strip()]
+    return [parse_channel_spec(p) for p in split_channel_specs(raw)]
 
 
 def auto_select_channels(env: dict[str, str] | None = None) -> list[ChannelSpec]:
@@ -982,10 +1065,21 @@ def build_codex_command(
     out_path: str,
     executable: str | None = None,
     disabled_mcp_servers: list[str] | tuple[str, ...] | None = None,
+    *,
+    mode: str = "critique",
+    scout_cwd: str | None = None,
 ) -> list[str]:
     cmd = [executable or "codex", "exec", "--skip-git-repo-check", "-s", "read-only", "--ephemeral"]
-    for feat in CODEX_DISABLED_FEATURES:
+    if mode == "scout":
+        if scout_cwd:
+            cmd.extend(["-C", scout_cwd])
+        disabled_feats = tuple(f for f in CODEX_DISABLED_FEATURES if f not in ("shell_tool", "skill_search"))
+    else:
+        disabled_feats = CODEX_DISABLED_FEATURES
+    for feat in disabled_feats:
         cmd.extend(["--disable", feat])
+    if mode == "scout":
+        cmd.extend(["-c", 'approval_policy="never"'])
     for override in CODEX_ISOLATION_OVERRIDES:
         cmd.extend(["-c", override])
     for srv in disabled_mcp_servers or ():
@@ -994,13 +1088,16 @@ def build_codex_command(
         cmd.extend(["-m", spec.model])
     if spec.effort:
         cmd.extend(["-c", f'model_reasoning_effort="{spec.effort}"'])
+    if spec.fast:
+        cmd.extend(["--enable", "fast_mode", "-c", 'service_tier="fast"'])
     return [*cmd, "-o", out_path, "-"]
 
 
-def build_claude_command(spec: ChannelSpec, executable: str | None = None) -> list[str]:
+def build_claude_command(spec: ChannelSpec, executable: str | None = None, *, mode: str = "critique") -> list[str]:
     cmd = [
         executable or "claude", "-p",
-        "--tools", "",
+        "--tools", "Read,Glob,Grep,WebSearch,WebFetch" if mode == "scout" else "",
+        *(["--allowedTools", "Read,Glob,Grep,WebSearch,WebFetch"] if mode == "scout" else []),
         "--strict-mcp-config",
         "--disable-slash-commands",
         "--no-session-persistence",
@@ -1018,10 +1115,11 @@ def build_agy_stream_input(full_prompt: str) -> str:
     return json.dumps({"event": "user", "message": {"role": "user", "content": full_prompt}}, ensure_ascii=False) + "\n"
 
 
-def build_agy_command(spec: ChannelSpec, executable: str | None = None) -> list[str]:
+def build_agy_command(spec: ChannelSpec, executable: str | None = None, *, mode: str = "critique") -> list[str]:
     cmd = [
         executable or "agy",
         "--disable-slash-commands",
+        *(["--mode", "plan", "--dangerously-skip-permissions"] if mode == "scout" else []),
         "--sandbox",
         "--input-format", "stream-json",
         "--output-format", "stream-json",
@@ -1033,8 +1131,25 @@ def build_agy_command(spec: ChannelSpec, executable: str | None = None) -> list[
     return cmd
 
 
-def build_grok_command(spec: ChannelSpec, prompt_file: str, executable: str | None = None) -> list[str]:
-    cmd = [executable or "grok", "--prompt-file", prompt_file, "--tools", "", "--no-memory", "--no-subagents", "--disable-web-search", "--output-format", "json"]
+def build_grok_command(
+    spec: ChannelSpec,
+    prompt_file: str,
+    executable: str | None = None,
+    *,
+    mode: str = "critique",
+) -> list[str]:
+    if mode == "scout":
+        tool_flags = ["--permission-mode", "plan", "--disallowed-tools", "write,edit,bash"]
+    else:
+        tool_flags = ["--tools", "", "--disable-web-search"]
+    cmd = [
+        executable or "grok",
+        "--prompt-file", prompt_file,
+        *tool_flags,
+        "--no-memory",
+        "--no-subagents",
+        "--output-format", "json",
+    ]
     if spec.model:
         cmd.extend(["--model", spec.model])
     if spec.effort:
@@ -1042,8 +1157,13 @@ def build_grok_command(spec: ChannelSpec, prompt_file: str, executable: str | No
     return cmd
 
 
-def build_pi_command(spec: ChannelSpec, executable: str | None = None) -> list[str]:
-    cmd = [executable or "pi", "-p", "--no-tools", "--no-mcp", "--no-extensions", "--no-skills", "--no-context-files", "--no-session", "--mode", "text"]
+def build_pi_command(spec: ChannelSpec, executable: str | None = None, *, mode: str = "critique") -> list[str]:
+    tool_flags = ["--tools", "read,grep,find,ls"] if mode == "scout" else ["--no-tools"]
+    cmd = [
+        executable or "pi", "-p",
+        *tool_flags,
+        "--no-mcp", "--no-extensions", "--no-skills", "--no-context-files", "--no-session", "--mode", "text",
+    ]
     if spec.model:
         cmd.extend(["--model", spec.model])
     if spec.effort:
@@ -1051,16 +1171,29 @@ def build_pi_command(spec: ChannelSpec, executable: str | None = None) -> list[s
     return cmd
 
 
-def build_kimi_command(spec: ChannelSpec, full_prompt: str, skills_dir: str, executable: str | None = None) -> list[str]:
-    cmd = [executable or "kimi", "--skills-dir", skills_dir, "--output-format", "stream-json"]
+def build_kimi_command(
+    spec: ChannelSpec,
+    full_prompt: str,
+    skills_dir: str,
+    executable: str | None = None,
+    *,
+    mode: str = "critique",
+) -> list[str]:
+    cmd = [
+        executable or "kimi",
+        "--skills-dir", skills_dir,
+        *(["--plan"] if mode == "scout" else []),
+        "--output-format", "stream-json",
+    ]
     if spec.model:
         cmd.extend(["--model", spec.model])
     return [*cmd, "-p", full_prompt]
 
 
-def build_dsh_patch_yaml(model: str | None = None) -> str:
-    """生成用于 dsh --profile headless 的临时 patch：启用本地凭证、硬禁工具，并可选覆写默认模型。"""
-    entries = ["- id: credentials\n  disabled: false"] + [f"- id: {pid}\n  disabled: true" for pid in DSH_DISABLED_PLUGIN_IDS]
+def build_dsh_patch_yaml(model: str | None = None, *, mode: str = "critique") -> str:
+    """生成用于 dsh --profile headless 的临时 patch：启用本地凭证、按模式控制工具插件，并可选覆写默认模型。"""
+    disabled_ids = DSH_SCOUT_DISABLED_PLUGIN_IDS if mode == "scout" else DSH_DISABLED_PLUGIN_IDS
+    entries = ["- id: credentials\n  disabled: false"] + [f"- id: {pid}\n  disabled: true" for pid in disabled_ids]
     if model:
         if "/" in model:
             provider, model_id = model.split("/", 1)
@@ -1112,6 +1245,47 @@ def _parse_last_json_object(raw_out: str) -> dict[str, Any] | None:
                 except json.JSONDecodeError:
                     continue
     return None
+
+
+def _extract_agy_conversation_id(raw_out: str) -> str | None:
+    """从 agy stream-json 输出的 init/result 事件中提取临时会话 UUID，便于运行后清理。"""
+    for line in raw_out.splitlines():
+        s = line.strip()
+        if not s or not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        candidates = [obj.get("conversation_id")]
+        for key in ("init", "result"):
+            nested = obj.get(key)
+            if isinstance(nested, dict):
+                candidates.append(nested.get("conversation_id"))
+        for cid in candidates:
+            if isinstance(cid, str) and _UUID_RE.match(cid.strip()):
+                return cid.strip()
+    return None
+
+
+def _cleanup_agy_conversation(executable: str, conversation_id: str | None) -> bool:
+    """删除冷审/探路产生的临时 agy 会话，避免污染本地历史检索。"""
+    if not conversation_id or not _UUID_RE.match(conversation_id):
+        return False
+    with contextlib.suppress(Exception):
+        proc = subprocess.run(
+            [executable, "conversations", "clean", "--yes", conversation_id],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        return proc.returncode == 0
+    return False
 
 
 def _extract_agy_stream_json(raw_out: str) -> dict[str, Any] | None:
@@ -1192,13 +1366,15 @@ def _ok_result(
         "chars": len(response),
         "response": response,
     }
+    if spec.backend == "codex" and spec.fast:
+        res["service_tier"] = "fast"
     if isinstance(usage, dict):
         res["usage"] = usage
     return res
 
 
 def _err_result(spec: ChannelSpec, error: str, elapsed: float, *, model: str | None = None) -> dict[str, Any]:
-    return {
+    res: dict[str, Any] = {
         "channel": spec.label,
         "backend": spec.backend,
         "model": model or spec.model or "default",
@@ -1206,6 +1382,9 @@ def _err_result(spec: ChannelSpec, error: str, elapsed: float, *, model: str | N
         "duration_seconds": round(elapsed, 2),
         "error": error,
     }
+    if spec.backend == "codex" and spec.fast:
+        res["service_tier"] = "fast"
+    return res
 
 
 def _format_exec_error(exc: Exception, backend: str) -> str:
@@ -1231,40 +1410,61 @@ def _temp_file(prefix: str, suffix: str, content: str | None = None):
                 os.remove(path)
 
 
-def _run_cli_channel(spec: ChannelSpec, full_prompt: str, timeout_s: int | None) -> dict[str, Any]:
+def _run_cli_channel(
+    spec: ChannelSpec,
+    full_prompt: str,
+    timeout_s: int | None,
+    *,
+    mode: str = "critique",
+    scout_cwd: str | None = None,
+    keep_sessions: bool = False,
+) -> dict[str, Any]:
     t0 = time.time()
     exe = resolve_cli_executable(BACKEND_MAP[spec.backend].binary or spec.backend)
+    agy_conv_id: str | None = None
     try:
         with contextlib.ExitStack() as stack:
-            workdir = stack.enter_context(tempfile.TemporaryDirectory(prefix="cold_critique_work_"))
+            if mode == "scout":
+                run_cwd = str(pathlib.Path(scout_cwd).resolve()) if scout_cwd else os.getcwd()
+            else:
+                run_cwd = stack.enter_context(tempfile.TemporaryDirectory(prefix="cold_critique_work_"))
             stdin_text: str | None = None
             out_path: str | None = None
 
             if spec.backend == "codex":
                 out_path = stack.enter_context(_temp_file("cold_critique_codex_", ".txt"))
                 mcp_servers = list_codex_enabled_mcp_servers()
-                cmd = build_codex_command(spec, out_path, executable=exe, disabled_mcp_servers=mcp_servers)
+                cmd = build_codex_command(
+                    spec,
+                    out_path,
+                    executable=exe,
+                    disabled_mcp_servers=mcp_servers,
+                    mode=mode,
+                    scout_cwd=run_cwd if mode == "scout" else None,
+                )
                 stdin_text = full_prompt
             elif spec.backend == "claude":
-                cmd, stdin_text = build_claude_command(spec, executable=exe), full_prompt
+                cmd, stdin_text = build_claude_command(spec, executable=exe, mode=mode), full_prompt
             elif spec.backend == "agy":
-                cmd, stdin_text = build_agy_command(spec, executable=exe), build_agy_stream_input(full_prompt)
+                cmd, stdin_text = build_agy_command(spec, executable=exe, mode=mode), build_agy_stream_input(full_prompt)
             elif spec.backend == "grok":
                 pf = stack.enter_context(_temp_file("cold_critique_grok_", ".txt", full_prompt))
-                cmd = build_grok_command(spec, pf, executable=exe)
+                cmd = build_grok_command(spec, pf, executable=exe, mode=mode)
             elif spec.backend == "pi":
-                cmd, stdin_text = build_pi_command(spec, executable=exe), full_prompt
+                cmd, stdin_text = build_pi_command(spec, executable=exe, mode=mode), full_prompt
             elif spec.backend == "kimi":
                 sk = stack.enter_context(tempfile.TemporaryDirectory(prefix="cold_critique_kimi_skills_"))
-                cmd = build_kimi_command(spec, full_prompt, skills_dir=sk, executable=exe)
+                cmd = build_kimi_command(spec, full_prompt, skills_dir=sk, executable=exe, mode=mode)
             elif spec.backend == "dsh":
-                patch = stack.enter_context(_temp_file("cold_critique_dsh_patch_", ".yml", build_dsh_patch_yaml(spec.model)))
+                patch = stack.enter_context(
+                    _temp_file("cold_critique_dsh_patch_", ".yml", build_dsh_patch_yaml(spec.model, mode=mode))
+                )
                 cmd, stdin_text = build_dsh_command(spec, patch, executable=exe), full_prompt
             else:
                 raise ValueError(f"未知 CLI 后端：{spec.backend}")
 
             kwargs: dict[str, Any] = {
-                "cwd": workdir,
+                "cwd": run_cwd,
                 "capture_output": True,
                 "text": True,
                 "encoding": "utf-8",
@@ -1279,6 +1479,8 @@ def _run_cli_channel(spec: ChannelSpec, full_prompt: str, timeout_s: int | None)
 
             elapsed = time.time() - t0
             raw_out = proc.stdout.strip()
+            if spec.backend == "agy" and raw_out:
+                agy_conv_id = _extract_agy_conversation_id(raw_out)
             if proc.returncode == 0:
                 if spec.backend == "codex" and out_path and os.path.exists(out_path):
                     resp = pathlib.Path(out_path).read_text(encoding="utf-8", errors="replace").strip()
@@ -1313,8 +1515,18 @@ def _run_cli_channel(spec: ChannelSpec, full_prompt: str, timeout_s: int | None)
 
             err = f"rc={proc.returncode} stderr={proc.stderr.strip()[:400]} stdout={raw_out[:400]}"
             return _err_result(spec, err, elapsed)
+    except subprocess.TimeoutExpired as exc:
+        if spec.backend == "agy" and exc.stdout:
+            partial_out = (
+                exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else str(exc.stdout)
+            )
+            agy_conv_id = _extract_agy_conversation_id(partial_out)
+        return _err_result(spec, _format_exec_error(exc, spec.backend), time.time() - t0)
     except Exception as exc:
         return _err_result(spec, _format_exec_error(exc, spec.backend), time.time() - t0)
+    finally:
+        if spec.backend == "agy" and agy_conv_id and not keep_sessions:
+            _cleanup_agy_conversation(exe, agy_conv_id)
 
 
 def _run_openai(spec: ChannelSpec, full_prompt: str, timeout_s: int | None) -> dict[str, Any]:
@@ -1347,11 +1559,31 @@ def _run_openai(spec: ChannelSpec, full_prompt: str, timeout_s: int | None) -> d
         return _err_result(spec, str(exc), time.time() - t0, model=model)
 
 
-def run_channel(spec: ChannelSpec, full_prompt: str, timeout_s: int | None) -> dict[str, Any]:
+def run_channel(
+    spec: ChannelSpec,
+    full_prompt: str,
+    timeout_s: int | None,
+    *,
+    mode: str = "critique",
+    scout_cwd: str | None = None,
+    keep_sessions: bool = False,
+) -> dict[str, Any]:
     if spec.backend == "openai":
+        if mode == "scout":
+            raise ValueError(
+                "后端 'openai' 为纯文本 HTTP 接口，无网页检索或只读文件能力；"
+                "--mode scout 请选用具备只读检索能力的 CLI 通道（如 codex、agy、claude、grok、pi、dsh、kimi）。"
+            )
         return _run_openai(spec, full_prompt, timeout_s)
     if spec.backend in BACKEND_MAP:
-        return _run_cli_channel(spec, full_prompt, timeout_s)
+        return _run_cli_channel(
+            spec,
+            full_prompt,
+            timeout_s,
+            mode=mode,
+            scout_cwd=scout_cwd,
+            keep_sessions=keep_sessions,
+        )
     raise ValueError(f"未知后端：{spec.backend}")
 
 
@@ -1375,7 +1607,13 @@ def build_channel_result_paths(specs: list[ChannelSpec], out_dir: pathlib.Path) 
     return paths
 
 
-def _load_resumable_result(path: pathlib.Path, spec: ChannelSpec, prompt_sha256: str) -> dict[str, Any] | None:
+def _load_resumable_result(
+    path: pathlib.Path,
+    spec: ChannelSpec,
+    prompt_sha256: str,
+    *,
+    mode: str = "critique",
+) -> dict[str, Any] | None:
     data = _read_json(path)
     if not isinstance(data, dict):
         return None
@@ -1384,6 +1622,7 @@ def _load_resumable_result(path: pathlib.Path, spec: ChannelSpec, prompt_sha256:
         and bool(str(data.get("response") or "").strip())
         and data.get("channel") == spec.label
         and data.get("prompt_sha256") == prompt_sha256
+        and data.get("mode", "critique") == mode
     ):
         reused = dict(data)
         reused["resumed"] = True
@@ -1401,6 +1640,9 @@ def execute_channels(
     resume: bool = False,
     clean_text: str | None = None,
     prefix: str | None = None,
+    mode: str = "critique",
+    scout_cwd: str | None = None,
+    keep_sessions: bool = False,
 ) -> tuple[list[dict[str, Any]], str]:
     """并发执行全部通道；指定 out_dir 时每路完成即原子落盘，支持 --resume 仅重跑未成功通道。"""
     if explicit_timeout is not None and explicit_timeout < 0:
@@ -1424,7 +1666,7 @@ def execute_channels(
         spec = specs[idx]
         rpath = result_paths[idx]
         if resume and rpath is not None:
-            if cached := _load_resumable_result(rpath, spec, prompt_sha256):
+            if cached := _load_resumable_result(rpath, spec, prompt_sha256, mode=mode):
                 cached["result_file"] = str(rpath)
                 return cached
         def_model, def_effort = defaults_map.get((spec.backend, spec.env_prefix), (None, None))
@@ -1434,10 +1676,17 @@ def execute_channels(
             default_model=def_model,
             default_effort=def_effort,
         )
-        res = run_channel(spec, full_prompt, timeout_s)
+        extra_kwargs: dict[str, Any] = {}
+        if mode != "critique":
+            extra_kwargs["mode"] = mode
+        if scout_cwd is not None:
+            extra_kwargs["scout_cwd"] = scout_cwd
+        if keep_sessions:
+            extra_kwargs["keep_sessions"] = keep_sessions
+        res = run_channel(spec, full_prompt, timeout_s, **extra_kwargs)
         res["timeout_seconds"] = timeout_s
         if rpath is not None:
-            persisted = {**res, "prompt_sha256": prompt_sha256}
+            persisted = {**res, "mode": mode, "prompt_sha256": prompt_sha256}
             _atomic_write_json(rpath, persisted)
             res["result_file"] = str(rpath)
         return res
@@ -1459,13 +1708,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--file", "-f", help="待审 Markdown/文本文件路径（省略时从 stdin 读取）")
     parser.add_argument(
         "--channel", "-c", action="append", dest="channels",
-        help="指定评审通道，可重复传入并发执行（支持同后端多开与本地唯一模型简写）。格式：<backend>[:<model>][@<effort>][#<ENV_PREFIX>]。",
+        help="指定评审通道，可重复传入并发执行（支持逗号/分号/` + `串接、同后端多开与本地唯一模型简写）。格式：<backend>[:<model>][@<effort>][+fast][#<ENV_PREFIX>]。",
+    )
+    parser.add_argument(
+        "--mode", choices=("critique", "scout"), default="critique",
+        help="执行模式：critique（默认，零前情禁工具纯文本对抗冷审）或 scout（开放问题独立只读探路取证）",
+    )
+    parser.add_argument(
+        "--cwd",
+        help="仅 --mode scout 生效：指定只读取证的工作目录（默认当前目录；critique 模式始终使用新建空临时目录）",
     )
     parser.add_argument(
         "--profile", choices=tuple(PROMPT_PROFILES.keys()), default="summary",
-        help="内置评审前缀模板：summary（默认对话/方案总结）、article（公开长文）、code（代码/架构对照）",
+        help="内置评审前缀模板：summary（默认对话/观点总结）、decision（方案选型/排障会诊）、article（公开长文）、code（代码/架构对照）",
     )
     parser.add_argument("--prompt-file", help="可选自定义评审前缀提示词文件路径（优先级高于 --profile）")
+    parser.add_argument("--fast", action="store_true", help="对本次运行中的所有 codex 通道启用 fast 服务档位（等价于通道后缀 +fast）")
+    parser.add_argument("--keep-sessions", action="store_true", help="保留 agy 等后端产生的临时会话记录（默认运行后自动清理孤儿会话）")
     parser.add_argument("--raw", action="store_true", help="跳过剥壳，保留原始 frontmatter、参考资料与外链")
     parser.add_argument("--redact-paths", action="store_true", help="将文本中的本机用户目录路径替换为 <HOME>")
     parser.add_argument(
@@ -1564,8 +1823,24 @@ def main(argv: list[str] | None = None) -> int:
     if args.resume and not args.out_dir:
         parser.error("--resume 需要同时指定 --out-dir。")
 
+    scout_cwd: str | None = None
+    if args.mode == "scout":
+        target_cwd = pathlib.Path(args.cwd) if args.cwd else pathlib.Path(os.getcwd())
+        if not target_cwd.is_dir():
+            parser.error(f"--cwd 指定的目录不存在或不是目录：{target_cwd}")
+        scout_cwd = str(target_cwd.resolve())
+
     try:
-        raw_specs = [parse_channel_spec(c) for c in args.channels] if args.channels else (parse_env_channels() or auto_select_channels())
+        if args.channels:
+            raw_tokens = [tok for item in args.channels for tok in split_channel_specs(item)]
+            raw_specs = [parse_channel_spec(tok) for tok in raw_tokens]
+        else:
+            raw_specs = parse_env_channels() or auto_select_channels()
+        if args.fast:
+            raw_specs = [
+                dataclasses.replace(s, fast=True) if (s.backend == "codex" and not s.fast) else s
+                for s in raw_specs
+            ]
         specs = resolve_channel_specs(raw_specs, allow_live_probe=False)
     except ValueError as exc:
         parser.error(str(exc))
@@ -1573,6 +1848,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(
             "未自动探测到可用后端。请安装任一受支持 CLI（claude/codex/dsh/grok/pi/kimi/agy），"
             "配置 COLD_CRITIQUE_CHANNELS，或配置 OPENAI_API_KEY 后显式传入 -c openai:<model>。"
+        )
+    if args.mode == "scout" and any(s.backend == "openai" for s in specs):
+        parser.error(
+            "后端 'openai' 为纯文本 HTTP 接口，无网页检索或只读文件能力；"
+            "--mode scout 请选用具备只读检索能力的 CLI 通道（如 codex、agy、claude、grok、pi、dsh、kimi）。"
         )
 
     if args.file:
@@ -1582,12 +1862,17 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("请通过 --file <路径> 指定待审文件，或通过标准输入传入文本。")
         raw_text = sys.stdin.read()
 
-    prefix = (
-        pathlib.Path(args.prompt_file).read_text(encoding="utf-8").rstrip() + "\n\n---\n\n"
-        if args.prompt_file
-        else PROMPT_PROFILES[args.profile]
-    )
-    clean_text = (_HOME_PATH_RE.sub("<HOME>", raw_text.strip()) if args.redact_paths else raw_text.strip()) if args.raw else strip_markdown_shell(raw_text, redact_paths=args.redact_paths)
+    if args.prompt_file:
+        prefix = pathlib.Path(args.prompt_file).read_text(encoding="utf-8").rstrip() + "\n\n---\n\n"
+    elif args.mode == "scout":
+        prefix = SCOUT_PROMPT_PREFIX
+    else:
+        prefix = PROMPT_PROFILES[args.profile]
+
+    if args.mode == "scout" or args.raw:
+        clean_text = _HOME_PATH_RE.sub("<HOME>", raw_text.strip()) if args.redact_paths else raw_text.strip()
+    else:
+        clean_text = strip_markdown_shell(raw_text, redact_paths=args.redact_paths)
     if not clean_text:
         parser.error("剥壳后的待审正文为空。")
 
@@ -1603,21 +1888,26 @@ def main(argv: list[str] | None = None) -> int:
         )
         for s in specs
     }
+    profile_label = "custom" if args.prompt_file else ("scout" if args.mode == "scout" else args.profile)
 
     if args.dry_run:
-        print(json.dumps({
-            "profile": "custom" if args.prompt_file else args.profile,
+        dry_payload: dict[str, Any] = {
+            "mode": args.mode,
+            "profile": profile_label,
             "raw_chars": len(raw_text),
             "clean_chars": len(clean_text),
             "prompt_chars": len(full_prompt),
             "prompt_bytes": len(full_prompt.encode("utf-8")),
             "channels": [s.label for s in specs],
             "timeouts": timeouts,
-            "single_channel_warning": len(specs) == 1,
+            "single_channel_warning": args.mode == "critique" and len(specs) == 1,
             "warnings": argv_warnings,
             "preview_head": full_prompt[:280],
             "preview_tail": full_prompt[-200:],
-        }, ensure_ascii=False, indent=2))
+        }
+        if args.mode == "scout" and scout_cwd is not None:
+            dry_payload["scout_cwd"] = scout_cwd
+        print(json.dumps(dry_payload, ensure_ascii=False, indent=2))
         return 0
 
     out_dir_path = pathlib.Path(args.out_dir) if args.out_dir else None
@@ -1630,16 +1920,22 @@ def main(argv: list[str] | None = None) -> int:
         resume=args.resume,
         clean_text=clean_text,
         prefix=prefix,
+        mode=args.mode,
+        scout_cwd=scout_cwd,
+        keep_sessions=args.keep_sessions,
     )
     any_ok = any(r.get("ok") for r in results)
 
     summary_payload: dict[str, Any] = {
-        "profile": "custom" if args.prompt_file else args.profile,
+        "mode": args.mode,
+        "profile": profile_label,
         "input_chars": len(clean_text),
         "channels_count": len(specs),
         "prompt_sha256": prompt_sha256,
         "results": results,
     }
+    if args.mode == "scout" and scout_cwd is not None:
+        summary_payload["scout_cwd"] = scout_cwd
     if out_dir_path is not None:
         summary_payload["out_dir"] = str(out_dir_path)
         summary_payload["input_file"] = str(out_dir_path / "input.md")
@@ -1653,7 +1949,7 @@ def main(argv: list[str] | None = None) -> int:
 
     for warn in argv_warnings:
         print(f"警告：{warn}\n", file=sys.stderr)
-    if len(specs) == 1:
+    if args.mode == "critique" and len(specs) == 1:
         print("提示：当前仅运行了单通道冷审；若需异构交叉校验，请再追加一个不同模型通道（-c）。\n")
     for res in results:
         print("=" * 70)
