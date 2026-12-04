@@ -977,7 +977,7 @@ class PickerAndTmuxIntegrationTests(unittest.TestCase):
         rows = live_mod.list_live_panes(only_agents=False, environment=self.env)
         for item in rows:
             border = self.tmux("display-message", "-p", "-t", item.pane_id, "#{E:pane-border-format}").stdout
-            for state, label in (("waiting", " 等 "), ("busy", " 忙 ")):
+            for state, label in (("waiting", " ? "), ("busy", " * ")):
                 self.assertEqual(label in border, item.activity == state)
         from dataclasses import replace
         import io
@@ -991,8 +991,10 @@ class PickerAndTmuxIntegrationTests(unittest.TestCase):
                                       env=self.env, include_disk=False)
         emitted = [line.split("\t") for line in stream.getvalue().splitlines()]
         self.assertEqual([row[1] for row in emitted], [other, local, self.p1])
-        self.assertIn(" 等 ", emitted[0][-1])
-        self.assertIn(" 忙 ", emitted[1][-1])
+        self.assertIn(f" ? {picker.RESET} Needs input ", emitted[0][-1])
+        self.assertIn(f" * {picker.RESET} Running ", emitted[1][-1])
+        for badge in picker.ACTIVITY_BADGES.values():
+            self.assertNotIn(badge, emitted[2][-1])
         self.tmux("set-option", "-p", "-t", other, "@tmux-window-wrap-activity", "old-owner")
         self.assertEqual(self.tmux("display-message", "-p", "-t", other, "#{E:@aipane-pane-state}").stdout, "\n")
 

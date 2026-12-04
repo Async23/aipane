@@ -45,8 +45,8 @@ GREEN = "\033[32m"
 YELLOW = "\033[33m"
 MAGENTA = "\033[35m"
 ACTIVITY_BADGES = {
-    "waiting": "\033[1;38;5;232;41m 等 \033[0m ",
-    "busy": "\033[1;38;5;232;43m 忙 \033[0m ",
+    "waiting": f"\033[1;38;5;232;41m ? {RESET} {'Needs input':<11} ",
+    "busy": f"\033[1;38;5;232;43m * {RESET} {'Running':<11} ",
 }
 
 AGENT_COLOURS = {

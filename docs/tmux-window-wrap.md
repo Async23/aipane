@@ -129,17 +129,19 @@ columns, and the window's text style is restored after the count.
 
 ## Agent activity indicators
 
-In the workstation, a gold **忙** beside a pane number means the turn is
-running. A rose **等** means it needs a human response. The blue pane number
-indicates keyboard focus. The session picker shows the same badges, with
-waiting panes first across sessions, then running panes, then the remaining
-live sessions. Within each group it prefers the current window.
+In the workstation, a gold `*` beside a pane number marks a running turn.
+A rose `?` means the agent needs your answer or approval. Idle panes have no
+activity badge. The blue pane number indicates keyboard focus.
+
+The session picker displays `? Needs input` and `* Running`. Across sessions,
+it lists waiting panes first, then running panes, then the remaining live
+sessions. Within each group it prefers the current window.
 
 The existing activity probe projects waiting only on changes. It reads
 Antigravity's approval flag and matched `ask_question` hook IDs, Claude's
 foreground session registry, Codex's unanswered Plan-mode calls, and dsh's
 live root-session approvals and questions. Codex async questions keep the
-running badge. Other integrations show **忙** for a running turn. A waiting
+running badge. Other integrations show `*` for a running turn. A waiting
 turn still counts as busy in the window list and restart checks.
 
 Each busy agent pane adds one fixed dark-shade cell before the window index:
