@@ -168,6 +168,30 @@ def final_reply_predates_process(transcript: Path, started_at: float) -> bool:
             and not step.get("tool_calls") and not step.get("truncated_fields"))
 
 
+def question_key(payload: dict) -> str:
+    tool = payload.get("toolCall")
+    if not isinstance(tool, dict) or tool.get("name") != "ask_question":
+        return ""
+    key = tool.get("id") or payload.get("stepId")
+    if not key and type(payload.get("stepIdx")) is int:
+        key = str(payload["stepIdx"])
+    return key if isinstance(key, str) else ""
+
+
+def update_question_wait(record: dict, event: str, key: str) -> None:
+    if not key:
+        return
+    pending = set(record.get("waiting_questions", ()))
+    if event == "PreToolUse":
+        pending.add(key)
+    elif event == "PostToolUse":
+        pending.discard(key)
+    if pending:
+        record["waiting_questions"] = sorted(pending)
+    else:
+        record.pop("waiting_questions", None)
+
+
 def completion_ready(record: dict) -> bool:
     stop = record.get("stop")
     return (record.get("state") == "idle" and not record.get("has_background_tasks")
@@ -664,6 +688,8 @@ class AgyIntegration:
                 record["active"] = True
             if pending.get("stop"):
                 record["stop"] = pending["stop"]
+            if pending.get("waiting_questions"):
+                record["waiting_questions"] = pending["waiting_questions"]
             before_state = record.get("state")
             # v1.5.9 can report the desktop brain path. Use the selected CLI conversation.
             transcript = (cli_home(self.environment) / "brain" / sid / ".system_generated/logs/transcript.jsonl"
@@ -678,6 +704,8 @@ class AgyIntegration:
                 record["active"] = False
             record["status_phase"] = phase
             state = turn_activity(phase, record.get("stop") or {}, active=record.get("active", False))
+            if state == "idle":
+                record.pop("waiting_questions", None)
             if state == "busy" and (not record.get("active") or before_state == "idle"):
                 record.update(active=True, generation=uuid.uuid4().hex)
                 # A Stop just matched to this ID belongs to this turn, even if the UI still says busy.
@@ -733,7 +761,7 @@ class AgyIntegration:
                     pass
             return record, events
 
-    def hook(self, event: str, payload: dict) -> tuple[dict | None, list[dict]]:
+    def hook(self, event: str, payload: dict, *, paired_questions: bool = True) -> tuple[dict | None, list[dict]]:
         if not self.pane:
             process = self.producer()
             if not process:
@@ -774,30 +802,35 @@ class AgyIntegration:
                     record.update(active=True, state="busy")
                 elif event == "Stop":
                     waiting["stop"] = {k: payload[k] for k in ("terminationReason", "error", "fullyIdle", "executionNum", "continuationActive") if k in payload}
+                    waiting.pop("waiting_questions", None)
+                elif paired_questions and event in {"PreToolUse", "PostToolUse"}:
+                    update_question_wait(waiting, event, question_key(payload))
                 _write(self.path, record)
                 return record, []
             events = []
             if event == "PreInvocation":
                 if not record.get("active") or record.get("state") == "idle":
                     record.update(active=True, generation=uuid.uuid4().hex)
+                    record.pop("waiting_questions", None)
                 record["state"] = "busy"
                 record.pop("stop", None)
                 record.pop("status_phase", None)
             elif event == "Stop":
+                record.pop("waiting_questions", None)
                 record["stop"] = {k: payload[k] for k in ("terminationReason", "error", "fullyIdle", "executionNum", "continuationActive") if k in payload}
                 if "status_phase" in record:
                     record["state"] = turn_activity(record["status_phase"], record["stop"], active=record.get("active", False))
                 events.extend(self._complete(record))
-            elif event == "PreToolUse":
+            elif event in {"PreToolUse", "PostToolUse"}:
+                step = question_key(payload)
+                if paired_questions:
+                    update_question_wait(record, event, step)
                 tool = payload.get("toolCall") or {}
-                if isinstance(tool, dict) and tool.get("name") == "ask_question":
+                if event == "PreToolUse" and isinstance(tool, dict) and tool.get("name") == "ask_question":
                     arguments = tool.get("args") or {}
                     questions = arguments.get("questions", []) if isinstance(arguments, dict) else []
                     questions = questions if isinstance(questions, list) else []
                     question = questions[0].get("question", "") if questions and isinstance(questions[0], dict) else ""
-                    step = tool.get("id") or payload.get("stepId")
-                    if not step and type(payload.get("stepIdx")) is int:
-                        step = str(payload["stepIdx"])
                     events.append(self._candidate(record, "question", "question:" + str(step or uuid.uuid4().hex), question=question))
             record.update(updated_at=time.time(), sequence=int(record.get("sequence", 0)) + 1)
             _write(self.path, record)

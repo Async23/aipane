@@ -321,6 +321,21 @@ class AntigravityTests(unittest.TestCase):
         self.assertEqual(event["question"], "Which one?")
         self.assertEqual(event["token"], "question:step1")
 
+    def test_parallel_questions_close_individually_and_stop_clears_the_turn(self):
+        self.status(agent_state="working")
+        def question(event, key, **extra):
+            return self.hook(event, toolCall={"name": "ask_question", "id": key}, **extra)[0]
+        question("PreToolUse", "a")
+        question("PreToolUse", "b")
+        self.assertEqual(question("PostToolUse", "b", error="cancelled")["waiting_questions"], ["a"])
+        record, _ = self.status(agent_state="tool_use", tool_confirmation_pending=True)
+        self.assertTrue(record["approval"])
+        self.assertNotIn("waiting_questions", question("PostToolUse", "a"))
+        self.assertTrue(self.current()["approval"])
+        question("PreToolUse", "c")
+        self.assertNotIn("waiting_questions", self.hook("Stop", fullyIdle=True)[0])
+        self.assertFalse(self.status()[0]["approval"])
+
     def test_runtime_rejects_untrusted_file_permissions(self):
         self.status()
         self.integration.path.chmod(0o666)

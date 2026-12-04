@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Interactive fzf session & pane picker for tmux display-popup.
 
-Streams live tmux AI panes first (current window siblings -> other windows)
+Streams live tmux AI panes first (waiting, busy, then other panes)
 for sub-100ms time-to-interactive, then appends recent Antigravity IDE and
 closed disk sessions without blocking initial input.
 
@@ -44,6 +44,10 @@ CYAN = "\033[36m"
 GREEN = "\033[32m"
 YELLOW = "\033[33m"
 MAGENTA = "\033[35m"
+ACTIVITY_BADGES = {
+    "waiting": "\033[1;38;5;232;41m 等 \033[0m ",
+    "busy": "\033[1;38;5;232;43m 忙 \033[0m ",
+}
 
 AGENT_COLOURS = {
     "agy": CYAN,
@@ -92,11 +96,7 @@ def _pane_sort_key(p: live_sessions.LivePaneSession) -> tuple[str, int, int, int
         win_num = int(p.window_index)
     except ValueError:
         win_num = 99999
-    try:
-        pane_num = int(p.pane_index)
-    except ValueError:
-        pane_num = 99999
-    return (p.session_name, win_num, p.pane_top, p.pane_left, pane_num, p.pane_id)
+    return (p.session_name, win_num, *_spatial_sort_key(p))
 
 
 def format_live_row(
@@ -122,7 +122,8 @@ def format_live_row(
         tail = Path(item.cwd).name if item.cwd else ""
         title = f"{DIM}({tail or 'untitled'}){RESET}"
     short_sid = item.session_id[:8] if item.session_id else "no-sid"
-    display = f"{marker} {loc_col}  {colour}{tag:<6}{RESET}  {title}  {DIM}{short_sid}{RESET}"
+    badge = ACTIVITY_BADGES.get(item.activity, "")
+    display = f"{marker} {badge}{loc_col}  {colour}{tag:<6}{RESET}  {title}  {DIM}{short_sid}{RESET}"
     return "\t".join(("live", item.pane_id, tag, item.session_id, item.coord, display))
 
 
@@ -253,26 +254,17 @@ def _stream_candidates(
     seen_live: set[tuple[str, str]] = set()
     try:
         live = live_sessions.list_live_panes(only_agents=True, environment=env)
-        in_win: list[live_sessions.LivePaneSession] = []
-        other_win: list[live_sessions.LivePaneSession] = []
-
-        for item in live:
-            if not item.session_id:
-                continue
-            seen_live.add((item.agent, item.session_id))
-            if origin_window and item.window_id == origin_window:
-                in_win.append(item)
-            else:
-                other_win.append(item)
-
-        in_win.sort(key=_spatial_sort_key)
-        other_win.sort(key=_pane_sort_key)
-
-        for item in in_win:
-            is_self = bool(origin_pane and item.pane_id == origin_pane)
-            stream.write(format_live_row(item, in_origin_window=True, is_origin_pane=is_self) + "\n")
-        for item in other_win:
-            stream.write(format_live_row(item, in_origin_window=False, is_origin_pane=False) + "\n")
+        visible = [item for item in live if item.session_id or item.activity]
+        visible.sort(key=lambda p: (
+            {"waiting": 0, "busy": 1}.get(p.activity, 2),
+            p.window_id != origin_window,
+            _pane_sort_key(p),
+        ))
+        for item in visible:
+            if item.session_id:
+                seen_live.add((item.agent, item.session_id))
+            stream.write(format_live_row(item, in_origin_window=item.window_id == origin_window,
+                                         is_origin_pane=item.pane_id == origin_pane) + "\n")
         stream.flush()
 
         if include_disk:
@@ -348,6 +340,7 @@ def main() -> int:
         fzf_args = [
             fzf_bin,
             "--ansi",
+            "--no-sort",
             "--multi",
             "--layout=reverse",
             "--border=none",

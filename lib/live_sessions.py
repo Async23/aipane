@@ -84,6 +84,7 @@ class RawPane:
     pane_in_mode: bool = False
     pane_top: int = 0
     pane_left: int = 0
+    activity: str = ""
 
     @property
     def coord(self) -> str:
@@ -124,6 +125,7 @@ class LivePaneSession:
     storage_root: str = ""
     pane_top: int = 0
     pane_left: int = 0
+    activity: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -150,6 +152,8 @@ class LivePaneSession:
             out["active_path"] = self.active_path
         if self.storage_root:
             out["storage_root"] = self.storage_root
+        if self.activity:
+            out["activity"] = self.activity
         return out
 
 
@@ -241,6 +245,7 @@ def _pane_format() -> str:
             "#{pane_in_mode}",
             "#{pane_top}",
             "#{pane_left}",
+            "#{E:@aipane-pane-state}",
             # Keep #{pane_current_path} last: on tmux 3.8+, slow FUSE/cloud-mount
             # cwd lookups exceeding FORMAT_TIME_LIMIT (100ms) truncate trailing tokens.
             "#{pane_current_path}",
@@ -256,11 +261,14 @@ def _safe_int(raw: str, default: int = 0) -> int:
 
 
 def _parse_raw_pane(line: str) -> RawPane | None:
-    fields = line.split(FIELD_SEP, 18)
-    if len(fields) == 19 and fields[0]:
+    fields = line.split(FIELD_SEP, 19)
+    activity = ""
+    if len(fields) in {19, 20} and fields[0]:
         pane_top = _safe_int(fields[16])
         pane_left = _safe_int(fields[17])
-        cwd = fields[18]
+        if len(fields) == 20 and fields[18] in {"busy", "waiting"}:
+            activity = fields[18]
+        cwd = fields[-1]
     elif len(fields) == 17 and fields[0]:
         pane_top = 0
         pane_left = 0
@@ -287,6 +295,7 @@ def _parse_raw_pane(line: str) -> RawPane | None:
         pane_in_mode=fields[15] == "1",
         pane_top=pane_top,
         pane_left=pane_left,
+        activity=activity,
     )
 
 
@@ -1065,6 +1074,7 @@ def _resolve_single_raw_pane(
         storage_root=storage_root,
         pane_top=pane.pane_top,
         pane_left=pane.pane_left,
+        activity=pane.activity,
     )
 
 

@@ -9,6 +9,55 @@ import test from "node:test";
 const execFileAsync = promisify(execFile);
 const pluginUrl = new URL("../integrations/dsh/aipane-activity.mjs", import.meta.url).href;
 
+test("native waits survive unrelated completions and clear on answer or cancellation", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "aipane-dsh-waits-"));
+  const exercise = async () => {
+    const { apply } = await import(process.env.AIPANE_TEST_PLUGIN);
+    const session = { id: "root", header: {}, firstLiveSeq: 1 };
+    const agent = { session, status: "running" };
+    const handlers = new Map();
+    let dispose;
+    apply({
+      agents: { list: () => [agent] },
+      on(event, handler) { handlers.set(event, handler); },
+      effect(setup) { dispose = setup(); },
+    });
+    const path = join(process.env.DSH_HOME, "aipane/activity", process.pid + ".json");
+    const waiting = async () => JSON.parse(await readFile(path, "utf8")).waiting;
+    let seq = 0;
+    const approval = (type, id) => handlers.get("session/event")(session, { type, seq: ++seq, data: { id } });
+    try {
+      approval("approval/asked", "first");
+      approval("approval/asked", "second");
+      approval("approval/decided", "second");
+      assert.equal(await waiting(), true);
+      const signal = new AbortController();
+      let answer;
+      const pending = handlers.get("user-questions/request")({ agent, signal: signal.signal },
+        () => new Promise(resolve => { answer = resolve; }));
+      approval("approval/decided", "first");
+      assert.equal(await waiting(), true);
+      answer("chosen");
+      assert.equal(await pending, "chosen");
+      assert.equal(await waiting(), false);
+      const cancelled = handlers.get("user-questions/request")({ agent, signal: signal.signal },
+        () => new Promise(resolve => { answer = resolve; }));
+      signal.abort();
+      assert.equal(await waiting(), false);
+      answer();
+      await cancelled;
+    } finally { await dispose(); }
+  };
+  try {
+    await execFileAsync(process.execPath, ["--input-type=module", "--eval",
+      `import assert from "node:assert/strict"; import { readFile } from "node:fs/promises";
+       import { join } from "node:path"; await (${exercise.toString()})();`], {
+      env: { ...process.env, HOME: directory, DSH_HOME: directory, TMUX_PANE: "%1",
+        TMUX: "/tmp/dsh-waits,1,0", AIPANE_TEST_PLUGIN: pluginUrl },
+    });
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 // Run the real plugin in a child so HOME and TMUX_PANE cannot affect the workstation.
 const exercisePlugin = `
   import assert from "node:assert/strict";

@@ -38,6 +38,7 @@ from agent_activity_contract import (
     ACTIVITY_RECORD_OPTION,
     ACTIVITY_REPORTER_OPTION,
     ACTIVITY_UPDATED_AT_OPTION,
+    ACTIVITY_WAITING_OPTION,
     PANE_AGENT_OPTION,
     ActivityError,
 )
@@ -131,6 +132,7 @@ class PaneActivity:
     reporter: str = ""
     marker_updated_at: str = ""
     record: str = ""
+    waiting_marker: str = ""
 
 
 @dataclass(frozen=True)
@@ -141,6 +143,7 @@ class ActivityView:
     revision: str = ""
     evidence_turn_id: str = ""
     repair_record: str = ""
+    waiting: bool = False
 
     @property
     def repairable(self) -> bool:
@@ -215,6 +218,7 @@ class ActivityInspection:
     current_command: str = ""
     session: ActivitySession | None = None
     guard: ActivityGuard | None = None
+    waiting: bool = False
 
 
 @dataclass(frozen=True)
@@ -372,13 +376,14 @@ class TmuxActivityAdapter:
             "-p",
             "-t",
             target,
-            self.pane_format(),
+            self.pane_format() + ACTIVITY_FIELD_SEPARATOR + f"#{{{ACTIVITY_WAITING_OPTION}}}",
         )
-        fields = completed.stdout.rstrip("\n").split(
-            ACTIVITY_FIELD_SEPARATOR,
-            10,
-        )
-        pane = self._pane(fields)
+        fields = completed.stdout.rstrip("\n").split(ACTIVITY_FIELD_SEPARATOR)
+        pane = self._pane(fields[:11])
+        if len(fields) == 12:
+            pane = replace(pane, waiting_marker=fields[11])
+        elif len(fields) != 11:
+            raise ActivityReadError("tmux returned an invalid activity projection")
         if not pane.pane_id or not pane.current_command:
             raise ActivityReadError(f"pane {target} has no live identity")
         return pane
@@ -390,6 +395,7 @@ class TmuxActivityAdapter:
                 "#{session_attached}",
                 self.pane_format(),
                 f"#{{{PANE_AGENT_OPTION}}}",
+                f"#{{{ACTIVITY_WAITING_OPTION}}}",
             )
         )
         client_format = (
@@ -417,14 +423,16 @@ class TmuxActivityAdapter:
                 if len(meta) == 2:
                     client_rows.append((meta[0] == "1", meta[1] == "1"))
                 continue
-            fields = line.split(ACTIVITY_FIELD_SEPARATOR, 13)
-            if len(fields) not in {13, 14}:
+            fields = line.split(ACTIVITY_FIELD_SEPARATOR)
+            if len(fields) not in {13, 14, 15}:
                 invalid_projection = True
                 continue
             if owner is None:
                 owner = fields[0]
             try:
                 pane = self._pane(fields[2:13])
+                if len(fields) == 15:
+                    pane = replace(pane, waiting_marker=fields[14])
             except ActivityReadError:
                 invalid_projection = True
                 continue
@@ -435,7 +443,7 @@ class TmuxActivityAdapter:
                 ListedPaneActivity(
                     attached=fields[1] != "0",
                     pane=pane,
-                    agent_marker=fields[13] if len(fields) == 14 else None,
+                    agent_marker=fields[13] if len(fields) >= 14 else None,
                 )
             )
         if invalid_projection:
@@ -509,6 +517,7 @@ class InMemoryActivityAdapter:
     """Deterministic projection adapter for interface-level tests."""
 
     _OPTION_FIELDS = {
+        ACTIVITY_WAITING_OPTION: "waiting_marker",
         ACTIVITY_MARKER_OPTION: "marker",
         ACTIVITY_REPORTER_OPTION: "reporter",
         ACTIVITY_UPDATED_AT_OPTION: "marker_updated_at",
@@ -1870,6 +1879,8 @@ class AgentActivity:
                 )
             )
             changes.append((ACTIVITY_REPORTER_OPTION, pane.current_command))
+            if decision.state == "idle" or pane.marker != desired_marker:
+                changes.append((ACTIVITY_WAITING_OPTION, None))
             changes.append(
                 (ACTIVITY_MARKER_OPTION, desired_marker or None)
             )
@@ -2036,7 +2047,8 @@ class AgentActivity:
         candidate_panes = [
             listed
             for listed in listed_panes
-            if listed.attached
+            if (listed.attached or listed.pane.waiting_marker
+                or listed.pane.marker == listed.pane.current_command)
             and (
                 listed.pane.marker
                 or listed.pane.reporter
@@ -2060,6 +2072,11 @@ class AgentActivity:
             if not listed.attached:
                 self._repair_candidates.pop(pane.pane_id, None)
                 self._idle_resolve_cache.pop(pane.pane_id, None)
+                if pane.waiting_marker or (marked_busy and self._can_wait(pane)):
+                    try:
+                        self._sync_waiting(pane, self._resolve(pane, process_snapshot=process_snapshot))
+                    except ActivityError as error:
+                        errors.append(f"{pane.pane_id}: {error}")
                 continue
             if not (pane.marker or pane.reporter or pane.record):
                 self._repair_candidates.pop(pane.pane_id, None)
@@ -2108,6 +2125,10 @@ class AgentActivity:
                         self._idle_resolve_cache.pop(pane.pane_id, None)
                 else:
                     self._idle_resolve_cache.pop(pane.pane_id, None)
+            try:
+                self._sync_waiting(pane, view)
+            except ActivityError as error:
+                errors.append(f"{pane.pane_id}: {error}")
             stable_repair = (
                 bool((_record_object(pane.record) or {}).get("dsh_runtime"))
                 or
@@ -2210,10 +2231,31 @@ class AgentActivity:
                 [(option, None) for option in ACTIVITY_OPTIONS],
             )
 
+    @staticmethod
+    def _can_wait(pane: PaneActivity) -> bool:
+        return (pane.current_command == "agy" or _is_codex_command(pane.current_command)
+                or _agent_commands_compatible("claude", pane.current_command)
+                or '"dsh_runtime"' in pane.record)
+
+    def _sync_waiting(self, pane: PaneActivity, view: ActivityView) -> None:
+        """Publish only transitions, rechecking live evidence under the pane lock."""
+        def marker(current: PaneActivity, evidence: ActivityView) -> str:
+            if evidence.waiting and evidence.state == "busy" and current.marker == current.current_command:
+                return current.current_command
+            return ""
+
+        if marker(pane, view) == pane.waiting_marker:
+            return
+        with pane_activity_lock(self.adapter.lock_identity, pane.pane_id, self.environment):
+            fresh = self.adapter.read(pane.pane_id)
+            if self._same_live_identity(fresh, pane):
+                self._apply_changes(fresh, [(ACTIVITY_WAITING_OPTION, marker(fresh, self._resolve(fresh)))])
+
     def _inspection(self, pane: PaneActivity) -> ActivityInspection:
         view = self._resolve(pane)
         return ActivityInspection(
             state=view.state,
+            waiting=view.waiting and view.state == "busy",
             reported=view.reported,
             reason=view.reason,
             repairable=view.repairable,
@@ -2308,6 +2350,7 @@ class AgentActivity:
     ) -> bool:
         adapter = self.adapter
         current = {
+            ACTIVITY_WAITING_OPTION: pane.waiting_marker,
             ACTIVITY_MARKER_OPTION: pane.marker,
             ACTIVITY_REPORTER_OPTION: pane.reporter,
             ACTIVITY_UPDATED_AT_OPTION: pane.marker_updated_at,
@@ -2366,6 +2409,7 @@ class AgentActivity:
             if fresh_view.state == "idle":
                 changes.extend(
                     (
+                        (ACTIVITY_WAITING_OPTION, None),
                         (ACTIVITY_MARKER_OPTION, None),
                         (ACTIVITY_UPDATED_AT_OPTION, None),
                     )
@@ -2405,6 +2449,7 @@ class AgentActivity:
             return self._apply_changes(
                 fresh,
                 (
+                    (ACTIVITY_WAITING_OPTION, None),
                     (ACTIVITY_MARKER_OPTION, None),
                     (ACTIVITY_UPDATED_AT_OPTION, None),
                 ),
@@ -2801,6 +2846,8 @@ class AgentActivity:
             session = current_session(**kwargs)
             return ActivityView(state=session["state"] if session else "unknown",
                                 reported=session is not None,
+                                waiting=bool(session and session["state"] == "busy" and
+                                             (session.get("approval") or session.get("waiting_questions"))),
                                 reason="agy_runtime" if session else "agy_runtime_unavailable")
         record = _record_object(pane.record)
         if record is None:
@@ -2918,7 +2965,15 @@ class AgentActivity:
             revision=revision,
             evidence_turn_id=turn_id,
             repair_record=repair_record,
+            waiting=self._codex_waiting(root, reason, turn_id),
         )
+
+    @staticmethod
+    def _codex_waiting(root, reason: str, turn_id: str) -> bool:
+        if not turn_id or reason not in {"codex_turn_in_progress", "codex_rollout_turn_in_progress"}:
+            return False
+        import codex_sessions
+        return codex_sessions.waiting_for_plan_input(Path(root["transcript_path"]), turn_id)
 
     def _dsh_runtime(self, pane, record, reference):
         process = record.get("process")
@@ -2951,6 +3006,7 @@ class AgentActivity:
             repair = json.dumps(repaired, separators=(",", ":"))
         return ActivityView(state=state, reported=True, reason="dsh_runtime",
                             revision=revision, evidence_turn_id=evidence,
+                            waiting=state == "busy" and runtime.get("waiting") is True,
                             repair_record=repair)
 
     def _external_idle_view(
@@ -3015,6 +3071,15 @@ class AgentActivity:
                 tty_lookup,
             )
             state = states.get(pane.target)
+            process = (record or {}).get("process") or {}
+            if (state and state["status"] == "waiting"
+                    and pane.current_command in {"claude", state["version"]}
+                    and pane.pane_tty.removeprefix("/dev/") == state["tty"]
+                    and (process.get("pid") == state["pid"] or (
+                        not process.get("pid") and pane.marker_updated_at.isdigit()
+                        and state["updated_at"] >= int(pane.marker_updated_at)))):
+                return ActivityView(state="busy", reported=True, reason="claude_registry_waiting",
+                                    revision=revision, waiting=True)
             if claude_idle_supersedes_marker(
                 state,
                 pane.current_command,
@@ -3208,6 +3273,7 @@ class AgentActivity:
             reason=reason,
             evidence_turn_id=evidence_turn_id,
             repair_record=repair_record,
+            waiting=self._codex_waiting(root, reason, evidence_turn_id),
         )
 
     def _legacy_binding(

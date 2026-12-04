@@ -236,6 +236,52 @@ class AgentActivityTests(unittest.TestCase):
         self.assertFalse(reconcile.available)
         self.assertTrue(reconcile.errors)
 
+    def test_waiting_registry_projects_in_detached_session_and_never_changes_busy(self):
+        pane = PaneActivity("%7", "2.1.336", target="work:@1.%7", pane_tty="/dev/ttys007",
+                            marker="2.1.336", reporter="2.1.336", marker_updated_at="100")
+        activity, adapter = self.activity_for(pane)
+        adapter.attached[pane.pane_id] = False
+        native = {"pid": 41, "status": "waiting", "version": "2.1.336", "tty": "ttys007", "updated_at": 101}
+        with mock.patch("agent_activity.load_claude_session_states", return_value={pane.target: native}):
+            activity.reconcile()
+            self.assertEqual(adapter.read(pane.pane_id).waiting_marker, pane.current_command)
+            self.assertTrue(activity.inspect(pane.pane_id).waiting)
+            writes = list(adapter.writes)
+            activity.reconcile()
+            self.assertEqual(adapter.writes, writes)
+            native["status"] = "busy"
+            activity.reconcile()
+            self.assertFalse(adapter.read(pane.pane_id).waiting_marker)
+            self.assertEqual(adapter.read(pane.pane_id).marker, pane.current_command)
+
+    def test_plan_input_pairs_calls_across_appends_cancellation_and_reopen(self):
+        from codex_sessions import waiting_for_plan_input
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "rollout.jsonl"
+            def append(kind, **payload):
+                with log.open("a") as f:
+                    f.write(json.dumps({"type": kind, "payload": payload}) + "\n")
+            def ask(key, name="request_user_input"):
+                append("response_item", type="function_call", name=name, call_id=key)
+            append("event_msg", type="task_started", turn_id="t", collaboration_mode_kind="plan")
+            ask("background", "request_user_input_async")
+            self.assertFalse(waiting_for_plan_input(log, "t"))
+            ask("one")
+            ask("two")
+            append("response_item", type="function_call_output", call_id="other")
+            self.assertTrue(waiting_for_plan_input(log, "t"))
+            append("response_item", type="function_call_output", call_id="two")
+            self.assertTrue(waiting_for_plan_input(log, "t"))
+            append("response_item", type="function_call_output", call_id="one")
+            self.assertFalse(waiting_for_plan_input(log, "t"))
+            ask("cancelled")
+            append("event_msg", type="turn_aborted", turn_id="t")
+            self.assertFalse(waiting_for_plan_input(log, "t"))
+            log.unlink()
+            append("event_msg", type="task_started", turn_id="fresh", collaboration_mode_kind="default")
+            ask("normal")
+            self.assertFalse(waiting_for_plan_input(log, "fresh"))
+
     def test_failed_projection_change_rolls_back_prior_writes(self):
         pane = PaneActivity(
             pane_id="%7",

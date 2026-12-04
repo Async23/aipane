@@ -52,7 +52,10 @@ def main():
     if mode == "status":
         record, events = integration.status(payload)
     else:
-        record, events = integration.hook(mode, payload)
+        # Older running hosts registered only the notification half of ask_question.
+        # Only the paired registration can guarantee a corresponding close.
+        record, events = integration.hook(mode, payload, paired_questions=(
+            mode == "PostToolUse" or "--paired" in sys.argv[2:]))
     if record and record.get("pane") and record["state"] in {"busy", "idle"}:
         activity = AgentActivity(adapter=TmuxActivityAdapter(environment=environment), environment=environment)
         activity.report(

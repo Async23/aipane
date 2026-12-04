@@ -17,6 +17,7 @@ import sys
 import time
 from collections import deque
 from contextlib import closing
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
@@ -576,6 +577,98 @@ def iter_rollout_records_reverse(
                     pass
     except OSError:
         return
+
+
+def _plan_input_event(record: object) -> tuple[str, str] | None:
+    """Keep only lifecycle and call IDs, never question or response text."""
+    if not isinstance(record, dict) or not isinstance(payload := record.get("payload"), dict):
+        return None
+    kind = payload.get("type")
+    if record.get("type") == "event_msg":
+        turn = payload.get("turn_id")
+        if isinstance(turn, str):
+            if kind == "task_started":
+                return ("plan" if payload.get("collaboration_mode_kind") == "plan" else "default", turn)
+            if kind in ("task_complete", "turn_aborted"):
+                return ("end", turn)
+    if record.get("type") == "response_item":
+        call_id = payload.get("call_id")
+        if isinstance(call_id, str) and call_id:
+            if kind == "function_call_output":
+                return ("answer", call_id)
+            if (kind == "function_call" and payload.get("namespace") in (None, "functions")
+                    and payload.get("name") in ("request_user_input", "functions.request_user_input")):
+                return ("ask", call_id)
+    return None
+
+
+@dataclass
+class _PlanInputCursor:
+    offset: int = -1
+    modified: int = 0
+    mode: str = ""
+    pending: set[str] = field(default_factory=set)
+
+    def apply(self, event: tuple[str, str], turn: str) -> None:
+        kind, key = event
+        if kind in ("plan", "default", "end"):
+            self.pending.clear()
+            self.mode = kind if key == turn else ""
+        elif self.mode == "plan":
+            if kind == "ask":
+                self.pending.add(key)
+            else:
+                self.pending.discard(key)
+
+
+@functools.lru_cache(maxsize=64)
+def _plan_input_cursor(path: Path, device: int, inode: int, turn: str) -> _PlanInputCursor:
+    return _PlanInputCursor()
+
+
+def waiting_for_plan_input(path: Path, turn: str) -> bool:
+    """Match calls in this live Plan turn. Further probes consume only complete appended records."""
+    if is_compressed_rollout(path):
+        return False
+    try:
+        with path.open("rb") as handle:
+            info = os.fstat(handle.fileno())
+            end = info.st_size
+            cursor = _plan_input_cursor(path, info.st_dev, info.st_ino, turn)
+            if (cursor.offset, cursor.modified) == (end, info.st_mtime_ns):
+                return bool(cursor.pending)
+            if not end:
+                cursor.offset, cursor.mode = -1, ""
+                cursor.pending.clear()
+                return False
+            handle.seek(end - 1)
+            if handle.read(1) != b"\n":
+                return bool(cursor.pending) if end > cursor.offset else False
+            if cursor.offset < 0 or end <= cursor.offset:
+                recent = []
+                for record in iter_rollout_records_reverse(path, max_bytes=end):
+                    event = _plan_input_event(record)
+                    if event:
+                        recent.append(event)
+                        if event[0] in ("plan", "default", "end"):
+                            break
+                cursor.mode = ""
+                cursor.pending.clear()
+                for event in reversed(recent):
+                    cursor.apply(event, turn)
+            elif cursor.mode not in ("default", "end"):
+                handle.seek(cursor.offset)
+                while handle.tell() < end:
+                    line = handle.readline(end - handle.tell())
+                    if any(token in line for token in (b'"task_started"', b'"task_complete"', b'"turn_aborted"',
+                                                       b'request_user_input', b'"function_call_output"')):
+                        event = _plan_input_event(json.loads(line))
+                        if event:
+                            cursor.apply(event, turn)
+            cursor.offset, cursor.modified = end, info.st_mtime_ns
+            return bool(cursor.pending)
+    except (OSError, ValueError):
+        return False
 
 
 def read_rollout_meta_detailed(

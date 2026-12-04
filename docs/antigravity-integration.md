@@ -96,6 +96,10 @@ including on bad input, and delegates approval to agy's existing policy. It does
 not auto-approve tools. Native question tool-call IDs provide the deduplication
 key; `stepIdx` is the fallback for older payloads.
 
+Register both question hooks. The pane badge uses the matching
+`PostToolUse` to retire an answered, dismissed or failed question, including
+when several tool calls overlap. The status callback owns the approval flag.
+
 | No. | Trigger | Behavior |
 | ---: | --- | --- |
 | 1 | Terminal Stop plus idle status, no running tasks | One completion, failure or interruption notification |

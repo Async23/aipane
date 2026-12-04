@@ -19,6 +19,8 @@ export function apply(ctx) {
   const command = join(home, ".local/bin/aipane-activity")
   const running = new Set()
   const agents = new Map()
+  const waits = new Map()
+  const lastWaitEvent = new WeakMap()
   const instance = randomUUID()
   const runtimeDirectory = join(resolve(process.env.DSH_HOME || join(home, ".dsh")), "aipane/activity")
   const runtimePath = join(runtimeDirectory, `${process.pid}.json`)
@@ -61,6 +63,7 @@ export function apply(ctx) {
         version: 1, instance, pid: process.pid, sequence, updated_at: Date.now(),
         pane_id: pane, socket, server_pid: serverPid,
         state: running.size > 0 ? "busy" : "idle",
+        waiting: [...running].some(agent => roots.has(agent) && waits.get(agent.session)?.size > 0),
         agents: snapshot,
         roots: snapshot.filter((_, index) => roots.has(entries[index][0])),
       }
@@ -123,15 +126,61 @@ export function apply(ctx) {
     if (status !== "running" && status !== "idle") return
     agents.set(agent, status)
     if (status === "running") running.add(agent)
-    else if (status === "idle") running.delete(agent)
+    else {
+      running.delete(agent)
+      waits.delete(agent.session)
+    }
     publish()
   }
+
+  // Track each live request separately. Finishing one parallel tool must
+  // not dismiss another root session's question or approval.
+  function setWait(session, key, open) {
+    if (disposed || !session || key == null) return
+    let requests = waits.get(session)
+    if (open) {
+      if (requests?.has(key) || !rootAgents(ctx.agents).some(agent => agent.session === session)) return
+      if (!requests) {
+        requests = new Set()
+        waits.set(session, requests)
+      }
+      requests.add(key)
+    } else {
+      if (!requests?.delete(key)) return
+      if (!requests.size) waits.delete(session)
+    }
+    publish()
+  }
+
+  ctx.on("session/event", (session, event) => {
+    if (!Number.isSafeInteger(event.seq) || event.seq < (session.firstLiveSeq ?? 0)
+        || event.seq <= (lastWaitEvent.get(session) ?? -1)) return
+    lastWaitEvent.set(session, event.seq)
+    if (event.type === "approval/asked") setWait(session, event.data.id, true)
+    else if (event.type === "approval/decided") setWait(session, event.data.id, false)
+    else if ((event.type === "turn/end" || event.type === "turn/start") && waits.delete(session)) publish()
+  })
+  ctx.on("user-questions/request", async (request, next) => {
+    const session = request.agent?.session
+    const clear = () => setWait(session, request, false)
+    if (!request.signal?.aborted) {
+      setWait(session, request, true)
+      request.signal?.addEventListener("abort", clear, { once: true })
+    }
+    try {
+      return await next()
+    } finally {
+      request.signal?.removeEventListener("abort", clear)
+      clear()
+    }
+  }, { prepend: true })
 
   ctx.on("agent/status", ({ agent, status }) => update(agent, status))
   ctx.on("agent/created", ({ agent }) => update(agent))
   ctx.on("agent/disposed", ({ agent }) => {
     if (disposed) return
     running.delete(agent)
+    waits.delete(agent.session)
     agents.delete(agent)
     publish()
   })
@@ -157,6 +206,7 @@ export function apply(ctx) {
     disposed = true
     clearInterval(heartbeat)
     running.clear()
+    waits.clear()
     agents.clear()
     publish()
     await pending

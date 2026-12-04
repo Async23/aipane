@@ -312,7 +312,7 @@ def inspect_agy_registrations(audit: Audit, root: Path, home: Path) -> set[str]:
         if not isinstance(statusline, dict) or "aipane-agy status" not in statusline.get("command", "") or statusline.get("enabled") is False:
             audit.fail("Antigravity CLI: aipane statusLine is not enabled")
         hooks = json.loads((home / ".gemini/config/hooks.json").read_text()).get("aipane-antigravity", {})
-        for event in ("SessionStart", "PreInvocation", "PreToolUse", "Stop"):
+        for event in ("SessionStart", "PreInvocation", "PreToolUse", "PostToolUse", "Stop"):
             handlers = hooks.get(event, [])
             commands = [h.get("command", "") for group in handlers for h in group.get("hooks", [group])]
             if sum(f"aipane-agy {event}" in cmd for cmd in commands) != 1:

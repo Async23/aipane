@@ -96,9 +96,8 @@ class LiveSessionsUnitTests(unittest.TestCase):
     def test_pane_format_queries_pane_current_path_last(self) -> None:
         fmt = live_mod._pane_format()
         fields = fmt.split(live_mod.FIELD_SEP)
-        self.assertEqual(len(fields), 19)
-        self.assertEqual(fields[-3], "#{pane_top}")
-        self.assertEqual(fields[-2], "#{pane_left}")
+        self.assertEqual(len(fields), 20)
+        self.assertEqual(fields[-4:-1], ["#{pane_top}", "#{pane_left}", "#{E:@aipane-pane-state}"])
         self.assertEqual(fields[-1], "#{pane_current_path}")
         # Legacy 17-field lines stay parseable for existing unit mocks.
         raw_legacy = _make_raw_line("%42", cwd="/Users/demo/CloudDrives/BaiduPan/sub dir", in_mode="1")
@@ -109,7 +108,7 @@ class LiveSessionsUnitTests(unittest.TestCase):
         self.assertEqual(parsed_legacy.cwd, "/Users/demo/CloudDrives/BaiduPan/sub dir")
         self.assertTrue(parsed_legacy.pane_in_mode)
         self.assertEqual((parsed_legacy.pane_top, parsed_legacy.pane_left), (0, 0))
-        # Current 19-field format preserves spatial coordinates and trailing cwd.
+        # The previous 19-field format also preserves coordinates and the trailing cwd.
         parts = raw_legacy.split(live_mod.FIELD_SEP)
         raw_19 = live_mod.FIELD_SEP.join((*parts[:-1], "12", "48", parts[-1]))
         parsed_19 = live_mod._parse_raw_pane(raw_19)
@@ -965,6 +964,37 @@ class PickerAndTmuxIntegrationTests(unittest.TestCase):
         )
         ordered = sorted([p_br, p_tr, p_tl_self], key=picker._spatial_sort_key)
         self.assertEqual([p.pane_id for p in ordered], ["%1", "%2", "%4"])
+
+    def test_global_waits_come_before_local_work_with_matching_border_badges(self) -> None:
+        from unittest import mock
+        picker = _load_picker_module()
+        self.tmux("source-file", str(ROOT / "conf/tmux-workstation.conf"))
+        other = self.tmux("new-window", "-dP", "-F", "#{pane_id}", "cat").stdout.strip()
+        local = self.tmux("split-window", "-dP", "-t", self.p1, "-F", "#{pane_id}", "cat").stdout.strip()
+        for pane in (local, other):
+            self.tmux("set-option", "-p", "-t", pane, "@tmux-window-wrap-activity", "cat")
+        self.tmux("set-option", "-p", "-t", other, "@tmux-window-wrap-waiting", "cat")
+        rows = live_mod.list_live_panes(only_agents=False, environment=self.env)
+        for item in rows:
+            border = self.tmux("display-message", "-p", "-t", item.pane_id, "#{E:pane-border-format}").stdout
+            for state, label in (("waiting", " 等 "), ("busy", " 忙 ")):
+                self.assertEqual(label in border, item.activity == state)
+        from dataclasses import replace
+        import io
+        class Buffer(io.StringIO):
+            def close(self): pass
+        stream = Buffer()
+        with mock.patch.object(picker.live_sessions, "list_live_panes", return_value=[
+            replace(item, agent="codex", session_id="session-" + item.pane_id) for item in rows
+        ]):
+            picker._stream_candidates(stream, origin_pane=self.p1, origin_window=self.w1,
+                                      env=self.env, include_disk=False)
+        emitted = [line.split("\t") for line in stream.getvalue().splitlines()]
+        self.assertEqual([row[1] for row in emitted], [other, local, self.p1])
+        self.assertIn(" 等 ", emitted[0][-1])
+        self.assertIn(" 忙 ", emitted[1][-1])
+        self.tmux("set-option", "-p", "-t", other, "@tmux-window-wrap-activity", "old-owner")
+        self.assertEqual(self.tmux("display-message", "-p", "-t", other, "#{E:@aipane-pane-state}").stdout, "\n")
 
     def test_picker_enter_injects_without_clobbering_default_buffer_and_ctrl_y_copies_ref(self) -> None:
         node_bin = shutil.which("node")
