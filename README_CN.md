@@ -155,6 +155,11 @@ ai --new cxdg
 ai cc                                     # 重复的键会启动重复的工具
 ```
 
+加载 `init.zsh` 后，运行一次 `ln -s "$AIPANE_ROOT/bin/aipane-resume" ~/.local/bin/air` 即可启用
+可选命令 `air`。用 `air x` 挑选 Codex 会话，用 `air d <会话ID>` 直接恢复指定的 dsh 会话。
+七个工具代号都支持这两种用法，并沿用 `ai` 的启动配置。dsh、Grok 和 Antigravity 列出当前目录的本地
+CLI 会话，另外四家打开各自的原生会话列表。
+
 可用布局：
 
 - `auto`：按窗格宽高比自适应网格，并跳过三窗格提示

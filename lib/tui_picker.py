@@ -42,6 +42,7 @@ class PickerPage:
     border_label: str = " 选择模型 "
     subtitle: str = "本次启动使用所选模型"
     ghost: str = "输入名称筛选"
+    item_name: str = "模型"
 
 
 @dataclass(frozen=True)
@@ -131,7 +132,7 @@ def _sh_quote(value: object) -> str:
     return shlex.quote(str(value))
 
 
-def _preview_script(bindings: DynamicBindings | None) -> str:
+def _preview_script(bindings: DynamicBindings | None, item_name: str) -> str:
     if bindings is not None:
         active_w = bindings.active_query_hint_wide
         active_n1, active_n2 = bindings.active_query_hint_narrow
@@ -145,7 +146,7 @@ def _preview_script(bindings: DynamicBindings | None) -> str:
 
     return (
         "if [ -n {1} ]; then printf '%s\\n' {4}; "
-        "else printf '%s\\n' '没有匹配的模型' '按 Esc 或 Ctrl+U 清空筛选。' ''; fi; "
+        f"else printf '%s\\n' {_sh_quote('没有匹配的' + item_name)} '按 Esc 或 Ctrl+U 清空筛选。' ''; fi; "
         'if [ -n "$FZF_QUERY" ]; then '
         'if [ "$FZF_PREVIEW_COLUMNS" -ge 72 ]; then '
         f"printf '\\n%s' {_sh_quote(active_w)}; "
@@ -326,7 +327,7 @@ def select_with_fzf(
         "--highlight-line",
         "--pointer=›",
         "--gutter= ",
-        "--preview=" + _preview_script(bindings),
+        "--preview=" + _preview_script(bindings, page.item_name),
         f"--preview-window=down,{preview_lines},wrap,border-top",
         "--sync",
         "--no-tty-default",
@@ -361,10 +362,11 @@ def select_with_fzf(
     if result.returncode in (1, 130, -2):
         raise KeyboardInterrupt
     if result.returncode != 0:
-        raise ValueError(f"模型选择器退出（状态 {result.returncode}）；可通过 --model 指定模型")
+        hint = "；可通过 --model 指定模型" if page.item_name == "模型" else ""
+        raise ValueError(f"{page.item_name}选择器退出（状态 {result.returncode}）{hint}")
     selected = result.stdout.rstrip("\0\n")
     if not selected:
-        raise ValueError("模型选择器没有返回有效选项")
+        raise ValueError(f"{page.item_name}选择器没有返回有效选项")
     return selected
 
 
@@ -420,8 +422,8 @@ def select_with_text(
             if len(matches) == 1:
                 return matches[0].key
             print(
-                "匹配到多个模型，请输入更完整的名称或序号。" if matches
-                else "没有匹配的模型，请重新输入。",
+                f"匹配到多个{current.item_name}，请输入更完整的名称或序号。" if matches
+                else f"没有匹配的{current.item_name}，请重新输入。",
                 file=sys.stderr,
             )
 
@@ -434,7 +436,7 @@ def select(
     extra_text_prompt: str = "",
 ) -> str:
     if not page.rows:
-        raise ValueError("没有找到可选择的模型")
+        raise ValueError(f"没有找到可选择的{page.item_name}")
     executable = shutil.which("fzf")
     columns, lines = shutil.get_terminal_size()
     if (

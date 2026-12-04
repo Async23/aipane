@@ -401,7 +401,7 @@ def quarantine_shadowed_db(sid: str, home: Path, environment=None) -> dict | Non
     }
 
 
-def _uses_agy_launcher(args: list[str]) -> bool:
+def uses_agy_launcher(args: list[str]) -> bool:
     if not args:
         return False
     executable = args[0]
@@ -425,34 +425,50 @@ def _uses_agy_launcher(args: list[str]) -> bool:
     return False
 
 
-def session_exists(sid: str, cwd: str, home: Path, *, allow_shadowed: bool = False) -> bool:
+def conversation_index(home: Path) -> dict:
+    """Read the native picker cache once when checking several local trajectories."""
+    try:
+        data = json.loads((home / "cache/conversation_metadata.json").read_text())
+        entries = data.get("conversations") if isinstance(data, dict) else None
+        return entries if isinstance(entries, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def session_exists(sid: str, cwd: str, home: Path, *, allow_shadowed: bool = False,
+                   conversations: dict | None = None) -> bool:
     if not SID.fullmatch(sid) or not os.path.isabs(cwd):
         return False
     try:
         # The picker merges desktop, cloud and CLI entries. Require local CLI
         # trajectory storage (.db or fallback .pb) plus workspace ownership.
-        storage = inspect_conversation_storage(sid, home)
-        allowed = {"sqlite", "proto", "shadowed_proto"} if allow_shadowed else {"sqlite", "proto"}
-        if storage["kind"] not in allowed:
-            return False
         # Fresh conversations do not appear in the CLI's picker cache until a
         # later cache refresh. Keep the process-verified workspace binding too.
         binding = _read(session_path(sid, home))
         if binding and binding.get("version") == 1 and binding.get("home") == str(home.resolve()):
-            return str(Path(binding.get("cwd", "")).resolve()) == str(Path(cwd).resolve())
-        metadata = json.loads((home / "cache/conversation_metadata.json").read_text())
-        item = metadata["conversations"][sid]
-        summary = item["summary"]
-        paths = summary.get("WorkspaceURIs") or summary.get("workspaces") or summary.get("workspacePaths") or []
-        if isinstance(paths, list):
+            bound_cwd = binding.get("cwd")
+            if not bound_cwd or Path(bound_cwd).resolve() != Path(cwd).resolve():
+                return False
+        else:
+            if conversations is None:
+                conversations = conversation_index(home)
+            item = conversations[sid]
+            summary = item["summary"]
+            if (not isinstance(summary, dict) or item.get("is_internal") is True
+                    or summary.get("Internal") is True or summary.get("AppDataDir") != "antigravity-cli"):
+                return False
+            paths = summary.get("WorkspaceURIs") or summary.get("workspaces") or summary.get("workspacePaths") or []
+            if not isinstance(paths, list):
+                return False
             paths = [p.get("workspaceFolderAbsoluteUri") or p.get("workspacePath") or p.get("path")
                      if isinstance(p, dict) else p for p in paths]
-        normalized = {str(Path(unquote(urlparse(p).path) if p.startswith("file://") else p).resolve()) for p in paths if isinstance(p, str)}
-        if (item.get("is_internal") is True or summary.get("Internal") is True
-                or summary.get("AppDataDir") != "antigravity-cli"
-                or str(Path(cwd).resolve()) not in normalized):
-            return False
-        return True
+            normalized = {Path(unquote(urlparse(p).path) if p.startswith("file://") else p).resolve()
+                          for p in paths if isinstance(p, str) and p}
+            if Path(cwd).resolve() not in normalized:
+                return False
+        storage = inspect_conversation_storage(sid, home)
+        allowed = {"sqlite", "proto", "shadowed_proto"} if allow_shadowed else {"sqlite", "proto"}
+        return storage["kind"] in allowed
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
         return False
 
@@ -460,7 +476,7 @@ def session_exists(sid: str, cwd: str, home: Path, *, allow_shadowed: bool = Fal
 def resume_command(sid: str, cwd: str, metadata: dict, base="agy") -> str:
     home = Path(metadata.get("agy_home") or cli_home())
     args = shlex.split(base)
-    if not session_exists(sid, cwd, home, allow_shadowed=_uses_agy_launcher(args)):
+    if not session_exists(sid, cwd, home, allow_shadowed=uses_agy_launcher(args)):
         raise ValueError("Antigravity session is missing, internal, or belongs to another workspace")
     for flag, key, allowed in [("--effort", "agy_effort", EFFORTS), ("--mode", "agy_mode", MODES)]:
         value = metadata.get(key)

@@ -159,6 +159,12 @@ ai --new cxdg
 ai cc                                     # duplicate keys launch duplicate tools
 ```
 
+To enable the optional `air` command, run `ln -s "$AIPANE_ROOT/bin/aipane-resume" ~/.local/bin/air`
+after loading `init.zsh`. Use `air x` to choose a Codex session or `air d <session-id>` to
+resume a specific dsh session. All seven tool keys use the same syntax and launcher settings.
+dsh, Grok and Antigravity list local CLI sessions for the current directory. The other
+four tools open their native session pickers.
+
 Available layouts:
 
 - `auto`: aspect-aware grid; skips the 3-pane prompt

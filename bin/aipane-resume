@@ -1,0 +1,53 @@
+#!/usr/bin/env zsh
+# Optionally link this command as "air".
+
+usage() {
+  cat <<'EOF'
+Usage: air <tool> [session-id]
+
+  x Codex       c Claude Code   d dsh-TUI   g Grok
+  p Pi          k Kimi Code     a Antigravity
+
+Omit the ID to choose a session. Supply an ID to resume it directly.
+EOF
+}
+
+if (( $# == 1 )) && [[ "$1" == -h || "$1" == --help ]]; then
+  usage
+  exit 0
+fi
+if (( $# < 1 || $# > 2 )) || [[ "$1" != [xcdgpka] ]]; then
+  usage >&2
+  exit 2
+fi
+
+# Give the agent the foreground process group, as when running the ai function
+# interactively. tmux uses that group to identify the program in the pane.
+if [[ ! -o interactive && -t 0 && -t 1 ]]; then
+  exec zsh -fi "${0:A}" "$@"
+fi
+
+tool="$1"
+shift
+if (( $# )) && [[ -z "${1//[[:space:]]/}" || "$1" == -* || "$1" == *[[:cntrl:]]* ]]; then
+  print -u2 'air: expected a session ID'
+  exit 2
+fi
+
+source "${0:A:h:h}/init.zsh" || exit 1
+case "$tool" in
+  x) option=resume ;;
+  c|d|g) option=--resume ;;
+  p)
+    option=--resume
+    (( $# )) && option=--session
+    ;;
+  k) option=--session ;;
+  a) option=--conversation ;;
+esac
+
+if (( $# == 0 )) && [[ "$tool" == [dga] ]]; then
+  selected=$(command python3 "$AIPANE_ROOT/lib/resume_picker.py" "$tool") || exit $?
+  set -- "$selected"
+fi
+ai "$tool" -- "$option" "$@"

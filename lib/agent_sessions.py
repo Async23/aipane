@@ -292,7 +292,8 @@ def agent_roots(
         ]
     if agent == "dsh":
         base = Path(env.get("DSH_HOME") or (h / ".dsh"))
-        return [(base / "sessions", {})]
+        root = env.get("DSH_TUI_SESSION_ROOT") or env.get("DSH_SESSION_ROOT")
+        return [(Path(root).expanduser() if root else base / "sessions", {})]
     if agent == "grok":
         base = Path(env.get("GROK_HOME") or (h / ".grok"))
         return [(base / "sessions", {})]
