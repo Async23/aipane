@@ -57,6 +57,22 @@ case "$name" in
             ;;
         esac
         ;;
+      mcp_under_pi)
+        case "$*" in
+          '-axo pid=,ppid=,tty=,etime=,command=')
+            printf '%s\n' '999990 1 ?? 8:00:00 /opt/homebrew/bin/node /opt/homebrew/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js'
+            printf '%s\n' '999991 999990 ?? 8:00:00 /opt/homebrew/bin/chrome-devtools-mcp --stdio'
+            ;;
+        esac
+        ;;
+      mcp_under_pip_not_protected)
+        case "$*" in
+          '-axo pid=,ppid=,tty=,etime=,command=')
+            printf '%s\n' '999990 1 ?? 8:00:00 /usr/bin/python3 -m pip install foo'
+            printf '%s\n' '999991 999990 ?? 8:00:00 /opt/homebrew/bin/chrome-devtools-mcp --stdio'
+            ;;
+        esac
+        ;;
       rod_false_positive)
         case "$*" in
           '-axo pid=,command=')
@@ -150,6 +166,18 @@ assert_eq \
   'killmcp: mcp: would kill 1 stale MCP helper process(es): 999991' \
   "$output" \
   'MCP cleanup must still match an MCP helper launched through its Node package script'
+
+output=$(run_cleanup mcp_under_pi mcp --dry-run --verbose)
+assert_eq \
+  'killmcp: no stale MCP helper processes found' \
+  "$output" \
+  'MCP cleanup must protect MCP helpers whose parent is a live Pi process'
+
+output=$(run_cleanup mcp_under_pip_not_protected mcp --dry-run --verbose)
+assert_eq \
+  'killmcp: mcp: would kill 1 stale MCP helper process(es): 999991' \
+  "$output" \
+  'MCP cleanup must not confuse unrelated pip processes with Pi'
 
 output=$(run_cleanup rod_false_positive rod --force --dry-run --verbose)
 assert_eq \

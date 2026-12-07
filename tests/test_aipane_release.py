@@ -24,7 +24,7 @@ class AipaneReleaseTests(unittest.TestCase):
         (self.source / "bin").mkdir()
         (self.source / "tests").mkdir()
         shutil.copy2(RELEASE, self.source / "bin/aipane-release")
-        for name in ("ai-restart", "ai-restore", "aipane-bind", "aipane-snapshot", "aipane-restore-executor", "aipane-agy", "aipane-agy-focus", "aipane-agy-launch"):
+        for name in ("ai-restart", "ai-restore", "aipane-bind", "aipane-snapshot", "aipane-restore-executor", "aipane-agy", "aipane-agy-focus", "aipane-agy-launch", "aipane-pi-launch"):
             script = self.source / "bin" / name
             script.write_text("#!/bin/sh\nprintf 'one\\n'\n")
             script.chmod(0o755)
@@ -85,11 +85,11 @@ class AipaneReleaseTests(unittest.TestCase):
         self.assertTrue((self.bin / "aipane-release").is_file())
 
     def test_rollback_to_pre_antigravity_revision_removes_owned_extra_links(self):
-        for name in ("aipane-agy", "aipane-agy-focus", "aipane-agy-launch"):
+        for name in ("aipane-agy", "aipane-agy-focus", "aipane-agy-launch", "aipane-pi-launch"):
             (self.source / "bin" / name).unlink()
         self.commit()
         self.assertEqual(self.run_release("install").returncode, 0)
-        for name in ("aipane-agy", "aipane-agy-focus", "aipane-agy-launch"):
+        for name in ("aipane-agy", "aipane-agy-focus", "aipane-agy-launch", "aipane-pi-launch"):
             path = self.source / "bin" / name
             path.write_text("#!/bin/sh\nexit 0\n")
             path.chmod(0o755)
@@ -97,9 +97,11 @@ class AipaneReleaseTests(unittest.TestCase):
         self.assertEqual(self.run_release("install").returncode, 0)
         self.assertTrue((self.bin / "aipane-agy").is_file())
         self.assertTrue((self.bin / "aipane-agy-launch").is_file())
+        self.assertTrue((self.bin / "aipane-pi-launch").is_file())
         self.assertEqual(self.run_release("rollback").returncode, 0)
         self.assertFalse((self.bin / "aipane-agy").is_symlink())
         self.assertFalse((self.bin / "aipane-agy-launch").is_symlink())
+        self.assertFalse((self.bin / "aipane-pi-launch").is_symlink())
         self.assertEqual(self.installed_output(), "one")
 
 

@@ -123,7 +123,7 @@ export AIPANE_KIMI_LAUNCH_CMD="kimi --auto"
 export AIPANE_AGY_LAUNCH_CMD="agy"
 ```
 
-加载这些覆盖值后，`ai --help` 会显示实际生效的启动命令。自定义 Codex 启动命令时建议保留 `-c check_for_update_on_startup=false`，原因见 [Codex 活动状态上报说明](docs/tmux-window-wrap.md#codex-launcher-and-activity)。可选的 Claude Code 模型菜单及安装方式见 [Claude Code 模型菜单](docs/claude-model-picker.md)。
+加载这些覆盖值后，`ai --help` 会显示实际生效的启动命令。自定义 Codex 启动命令时建议保留 `-c check_for_update_on_startup=false`，原因见 [Codex 活动状态上报说明](docs/tmux-window-wrap.md#codex-launcher-and-activity)。可选的启动前模型菜单及安装方式见 [Claude Code 模型菜单](docs/claude-model-picker.md)、[Antigravity CLI](docs/antigravity-integration.md) 与 [Pi 模型与思考档位菜单](docs/pi-model-picker.md)。
 
 ## `ai` 启动器
 
@@ -241,7 +241,7 @@ source-file ~/.aipane/conf/tmux-window-wrap.conf
 
 - **原地安全重启（`ai-restart`）**：完整预览、失败记录处理与只读运行副本发布回滚（`bin/aipane-release`）统一见 [`docs/recovery-runtime.md`](docs/recovery-runtime.md)。
 - **macOS 完成通知**：各 Agent 专属通知 App、点击跳回目标 tmux 窗格与提示音覆盖入口记录在 [`docs/agent-notifications.md`](docs/agent-notifications.md)。
-- **dsh-TUI 与 Antigravity 集成**：活动态上报、精确会话恢复与通知配置分别见 [`docs/dsh-integration.md`](docs/dsh-integration.md) 与 [`docs/antigravity-integration.md`](docs/antigravity-integration.md)。
+- **dsh-TUI、Antigravity 与 Pi 集成**：活动态上报、精确会话恢复、启动前模型菜单与通知配置分别见 [`docs/dsh-integration.md`](docs/dsh-integration.md)、[`docs/antigravity-integration.md`](docs/antigravity-integration.md) 与 [`docs/pi-model-picker.md`](docs/pi-model-picker.md)。
 
 ## 进程清理
 

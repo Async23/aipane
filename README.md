@@ -126,8 +126,10 @@ export AIPANE_AGY_LAUNCH_CMD="agy"
 `ai --help` displays the effective launcher commands after these overrides are loaded.
 Keep `-c check_for_update_on_startup=false` on Codex when customizing its launcher; see
 [Codex activity reporting](docs/tmux-window-wrap.md#codex-launcher-and-activity).
-For the optional Claude Code model menu, see
-[Claude Code model picker](docs/claude-model-picker.md).
+For optional pre-launch model pickers, see
+[Claude Code model picker](docs/claude-model-picker.md),
+[Antigravity CLI](docs/antigravity-integration.md), and
+[Pi model & thinking picker](docs/pi-model-picker.md).
 
 ## `ai` Launcher
 
@@ -246,7 +248,7 @@ If Ghostty is already running, reload config with **Cmd+Shift+,** (`reload_confi
 
 - **In-place crash-safe restart (`ai-restart`)**: preview, recovery records, and immutable runtime snapshots (`bin/aipane-release`) are documented in [`docs/recovery-runtime.md`](docs/recovery-runtime.md).
 - **macOS completion notifications**: native per-agent notifier bundles, click-to-focus tmux pane routing, and sound overrides are indexed in [`docs/agent-notifications.md`](docs/agent-notifications.md).
-- **dsh-TUI & Antigravity adapters**: activity, exact session recovery, and notification setup are documented in [`docs/dsh-integration.md`](docs/dsh-integration.md) and [`docs/antigravity-integration.md`](docs/antigravity-integration.md).
+- **dsh-TUI, Antigravity & Pi adapters**: activity, exact session recovery, pre-launch model pickers, and notification setup are documented in [`docs/dsh-integration.md`](docs/dsh-integration.md), [`docs/antigravity-integration.md`](docs/antigravity-integration.md), and [`docs/pi-model-picker.md`](docs/pi-model-picker.md).
 
 ## Process Cleanup
 

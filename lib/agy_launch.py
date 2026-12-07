@@ -9,11 +9,9 @@ import os
 from pathlib import Path
 import re
 import shlex
-import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 from typing import Any
 
@@ -41,10 +39,12 @@ from tui_picker import (
     DynamicBindings,
     PickerPage,
     PickerRow,
+    PickerServer,
     cell,
     display_text,
     format_records,
     select,
+    socket_client_binary,
 )
 
 
@@ -763,13 +763,8 @@ def _save_ui_state(state_file: Path, ui_state: dict[str, Any]) -> None:
     atomic_write_json(state_file, ui_state)
 
 
-def _socket_client_binary(env: dict[str, str] | None = None) -> str | None:
-    environ = os.environ if env is None else env
-    if environ.get("AIPANE_PICKER_NO_SOCKET") == "1":
-        return None
-    if sys.platform == "darwin" and os.access("/usr/bin/nc", os.X_OK):
-        return "/usr/bin/nc"
-    return None
+_socket_client_binary = socket_client_binary
+_PickerServer = PickerServer
 
 
 class _PickerSession:
@@ -1005,98 +1000,6 @@ class _PickerSession:
         if action == "refresh":
             return self.refresh()
         return ""
-
-
-class _PickerServer:
-    """In-process AF_UNIX callback server eliminating per-keystroke Python cold starts."""
-
-    def __init__(self, session: _PickerSession, sock_path: Path, *, env: dict[str, str]) -> None:
-        self._session = session
-        self._requested_path = sock_path
-        self._env = env
-        self.socket_path: Path | None = None
-        self.nc_executable: str | None = None
-        self._sock: socket.socket | None = None
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-
-    def __enter__(self) -> _PickerServer:
-        nc = _socket_client_binary(self._env)
-        if not nc or len(str(self._requested_path).encode("utf-8")) >= 100:
-            return self
-        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            srv.bind(str(self._requested_path))
-            os.chmod(self._requested_path, 0o600)
-            srv.listen(16)
-            srv.settimeout(0.2)
-        except OSError:
-            srv.close()
-            self._requested_path.unlink(missing_ok=True)
-            return self
-        self._sock = srv
-        self.socket_path = self._requested_path
-        self.nc_executable = nc
-        self._thread = threading.Thread(target=self._serve, daemon=True)
-        self._thread.start()
-        return self
-
-    def _serve(self) -> None:
-        assert self._sock is not None
-        while not self._stop.is_set():
-            try:
-                conn, _ = self._sock.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                break
-            with conn:
-                conn.settimeout(1.0)
-                chunks: list[bytes] = []
-                total = 0
-                try:
-                    while total < 16384:
-                        chunk = conn.recv(4096)
-                        if not chunk:
-                            break
-                        chunks.append(chunk)
-                        total += len(chunk)
-                        if b"\n" in chunk:
-                            break
-                except OSError:
-                    continue
-                if not chunks:
-                    continue
-                request = b"".join(chunks).decode("utf-8", errors="replace")
-                try:
-                    response = self._session.dispatch(request)
-                except Exception:
-                    response = ""
-                if response:
-                    try:
-                        conn.sendall(response.encode("utf-8"))
-                    except OSError:
-                        pass
-
-    def __exit__(self, exc_type, exc, tb) -> None:
-        self._stop.set()
-        if self._sock is not None:
-            if self.socket_path is not None:
-                try:
-                    wakeup = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    wakeup.settimeout(0.1)
-                    wakeup.connect(str(self.socket_path))
-                    wakeup.close()
-                except OSError:
-                    pass
-            try:
-                self._sock.close()
-            except OSError:
-                pass
-        if self._thread is not None:
-            self._thread.join(timeout=1.0)
-        if self.socket_path is not None:
-            self.socket_path.unlink(missing_ok=True)
 
 
 def handle_helper_command(argv: list[str]) -> int:

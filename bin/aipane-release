@@ -18,7 +18,7 @@ import uuid
 
 
 COMMANDS = ("ai-restart", "ai-restore", "aipane-snapshot", "aipane-bind", "aipane-restore-executor")
-EXTRA_COMMANDS = ("aipane-agy", "aipane-agy-focus", "aipane-agy-launch")
+EXTRA_COMMANDS = ("aipane-agy", "aipane-agy-focus", "aipane-agy-launch", "aipane-pi-launch")
 AGY_CORE_EXTRA = ("aipane-agy", "aipane-agy-focus")
 
 

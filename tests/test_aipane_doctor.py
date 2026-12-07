@@ -601,6 +601,32 @@ class AipaneDoctorTests(unittest.TestCase):
         self.assertTrue((conv / f"{sid_shadow}.db").is_file())
         self.assertTrue((conv / f"{sid_orphan}.db").is_file())
 
+    def test_pi_registrations_verify_bind_extension_and_launcher(self) -> None:
+        self.configure_core()
+        self.link("aipane-bind")
+        self.link("aipane-pi-launch")
+        pi_ext_src = self.root / "integrations/pi/aipane-bind.ts"
+        pi_ext_src.parent.mkdir(parents=True, exist_ok=True)
+        pi_ext_src.write_text("export default function() {}\n", encoding="utf-8")
+
+        pi_dir = self.home / ".pi/agent"
+        ext_link = pi_dir / "extensions/aipane-bind.ts"
+        ext_link.parent.mkdir(parents=True, exist_ok=True)
+        ext_link.symlink_to(pi_ext_src)
+
+        ok = self.run_doctor(PI_CODING_AGENT_DIR=str(pi_dir))
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertIn("aipane-bind.ts ->", ok.stdout)
+        self.assertIn("aipane-pi-launch ->", ok.stdout)
+
+        wrong = self.home / "wrong-bind.ts"
+        wrong.write_text("// wrong\n", encoding="utf-8")
+        ext_link.unlink()
+        ext_link.symlink_to(wrong)
+        bad = self.run_doctor(PI_CODING_AGENT_DIR=str(pi_dir))
+        self.assertEqual(bad.returncode, 1)
+        self.assertIn("registration does not point to this checkout", bad.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

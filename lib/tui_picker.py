@@ -12,9 +12,11 @@ import os
 from pathlib import Path
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
-from typing import Callable
+import threading
+from typing import Any, Callable
 import unicodedata
 
 
@@ -250,7 +252,7 @@ def _build_dynamic_binds(bindings: DynamicBindings, subtitle: str) -> list[str]:
             'want_flat=0; '
             'case "$q" in '
             '*" "*) want_flat=1 ;; '
-            'low|med|medium|high|xh|xhigh|extra|max) want_flat=1 ;; '
+            'off|min|minimal|low|med|medium|high|xh|xhigh|extra|max) want_flat=1 ;; '
             'esac; '
             'if [ "$want_flat" = "1" ]; then '
             f'if [ ! -f {auto_flag} ]; then '
@@ -279,6 +281,114 @@ def _build_dynamic_binds(bindings: DynamicBindings, subtitle: str) -> list[str]:
         )
 
     return binds
+
+
+def socket_client_binary(env: dict[str, str] | None = None) -> str | None:
+    """Return a local AF_UNIX socket client (macOS /usr/bin/nc) unless disabled."""
+    environ = os.environ if env is None else env
+    if environ.get("AIPANE_PICKER_NO_SOCKET") == "1":
+        return None
+    if sys.platform == "darwin" and os.access("/usr/bin/nc", os.X_OK):
+        return "/usr/bin/nc"
+    return None
+
+
+class PickerServer:
+    """In-process AF_UNIX callback server eliminating per-keystroke Python cold starts."""
+
+    def __init__(self, handler: Any, sock_path: Path, *, env: dict[str, str] | None = None) -> None:
+        self._handler = handler
+        self._requested_path = sock_path
+        self._env = os.environ if env is None else env
+        self.socket_path: Path | None = None
+        self.nc_executable: str | None = None
+        self._sock: socket.socket | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> PickerServer:
+        nc = socket_client_binary(self._env)
+        if not nc or len(str(self._requested_path).encode("utf-8")) >= 100:
+            return self
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(str(self._requested_path))
+            os.chmod(self._requested_path, 0o600)
+            srv.listen(16)
+            srv.settimeout(0.2)
+        except OSError:
+            srv.close()
+            self._requested_path.unlink(missing_ok=True)
+            return self
+        self._sock = srv
+        self.socket_path = self._requested_path
+        self.nc_executable = nc
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+        return self
+
+    def _dispatch(self, request: str) -> str:
+        dispatch = getattr(self._handler, "dispatch", None)
+        if callable(dispatch):
+            return str(dispatch(request) or "")
+        return str(self._handler(request) or "")
+
+    def _serve(self) -> None:
+        assert self._sock is not None
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(1.0)
+                chunks: list[bytes] = []
+                total = 0
+                try:
+                    while total < 16384:
+                        chunk = conn.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        total += len(chunk)
+                        if b"\n" in chunk:
+                            break
+                except OSError:
+                    continue
+                if not chunks:
+                    continue
+                request = b"".join(chunks).decode("utf-8", errors="replace")
+                try:
+                    response = self._dispatch(request)
+                except Exception:
+                    response = ""
+                if response:
+                    try:
+                        conn.sendall(response.encode("utf-8"))
+                    except OSError:
+                        pass
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            if self.socket_path is not None:
+                try:
+                    wakeup = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    wakeup.settimeout(0.1)
+                    wakeup.connect(str(self.socket_path))
+                    wakeup.close()
+                except OSError:
+                    pass
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        if self.socket_path is not None:
+            self.socket_path.unlink(missing_ok=True)
 
 
 def select_with_fzf(

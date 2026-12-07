@@ -663,19 +663,19 @@ build_resume() {
           pi_mode="${pi_resolved%%$'\t'*}"
           pi_path="${pi_resolved#*$'\t'}"
           if [[ "$pi_mode" == path && -n "$pi_path" ]]; then
-            REPLY="$PI_BASE --session ${(q)pi_path}"
+            REPLY="AIPANE_AUTO_RESUME=1 $PI_BASE --session ${(q)pi_path}"
           else
-            REPLY="$PI_BASE --session-id $id"
+            REPLY="AIPANE_AUTO_RESUME=1 $PI_BASE --session-id $id"
           fi
           REPLY_KIND=resume
         elif pi_session_id_exists "$id" "$cwd" "$full"; then
-          REPLY="$PI_BASE --session-id $id"
+          REPLY="AIPANE_AUTO_RESUME=1 $PI_BASE --session-id $id"
           REPLY_KIND=invalid
         else
-          REPLY="$PI_BASE --session-id $id"
+          REPLY="AIPANE_AUTO_RESUME=1 $PI_BASE --session-id $id"
           REPLY_KIND=recreated
         fi
-      else REPLY="$PI_BASE"; REPLY_KIND=fresh; fi ;;
+      else REPLY="AIPANE_AUTO_RESUME=1 $PI_BASE"; REPLY_KIND=fresh; fi ;;
     grok)
       if [[ -n "$id" ]]; then
         REPLY="$GROK_BASE --resume $id"

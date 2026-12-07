@@ -510,7 +510,7 @@ class SessionRestoreTests(unittest.TestCase):
             self.assertEqual(plan["tool"], "pi")
             self.assertEqual(plan["kind"], "recreated")
             self.assertTrue(plan["restorable"])
-            self.assertEqual(plan["command"], f"pi --session-id {VALID_PI_SID}")
+            self.assertEqual(plan["command"], f"AIPANE_AUTO_RESUME=1 pi --session-id {VALID_PI_SID}")
 
     def test_restore_prefers_current_pi_binding_over_stale_launch_id(self):
         with tempfile.TemporaryDirectory() as raw_tmp:
@@ -533,7 +533,7 @@ class SessionRestoreTests(unittest.TestCase):
             plan = json.loads(result.stdout)
             self.assertEqual(plan["kind"], "resume")
             self.assertTrue(plan["restorable"])
-            self.assertEqual(plan["command"], f"pi --session-id {VALID_PI_SID}")
+            self.assertEqual(plan["command"], f"AIPANE_AUTO_RESUME=1 pi --session-id {VALID_PI_SID}")
 
     def test_restore_prefers_current_grok_binding_over_stale_argv(self):
         for flag in ("--session-id", "--resume"):
@@ -621,7 +621,7 @@ class SessionRestoreTests(unittest.TestCase):
             plan = json.loads(result.stdout)
             self.assertEqual(plan["kind"], "recreated")
             self.assertTrue(plan["restorable"])
-            self.assertEqual(plan["command"], f"pi --session-id {VALID_PI_SID}")
+            self.assertEqual(plan["command"], f"AIPANE_AUTO_RESUME=1 pi --session-id {VALID_PI_SID}")
 
     def test_restore_rejects_pi_session_from_a_different_project(self):
         with tempfile.TemporaryDirectory() as raw_tmp:
@@ -841,7 +841,7 @@ class SessionRestoreTests(unittest.TestCase):
             self.assertEqual(ok.returncode, 0, ok.stderr)
             plan = json.loads(ok.stdout.strip().splitlines()[-1])
             self.assertEqual(plan["kind"], "resume")
-            self.assertEqual(plan["command"], f"pi --session-id {pi_sid}")
+            self.assertEqual(plan["command"], f"AIPANE_AUTO_RESUME=1 pi --session-id {pi_sid}")
 
             # 2. Non-default/renamed project dir with matching header id & cwd -> `pi --session <path>`
             pi_sid2 = "88888888-8888-7888-8888-888888888888"
@@ -881,7 +881,7 @@ class SessionRestoreTests(unittest.TestCase):
                     (tmp_native, plan["command"], b"PI_NATIVE_MARKER"),
                     (tmp_renamed, plan2["command"], b"PI_RENAMED_MARKER"),
                 ):
-                    cmd_parts = shlex.split(planned_cmd)
+                    cmd_parts = [p for p in shlex.split(planned_cmd) if not p.startswith("AIPANE_AUTO_RESUME=")]
                     rpc_cmd = [str(pi_bin), "--mode", "rpc", "--offline", "--no-extensions", "--no-skills", *cmd_parts[1:]]
                     rpc_env = {
                         "HOME": str(tmp),
@@ -1390,7 +1390,7 @@ class SessionRestoreTests(unittest.TestCase):
                 self.assertIn(str(good.resolve()), plan["command"], layout)
 
                 if pi_bin.is_file():
-                    rpc_args = shlex.split(plan["command"])[1:]
+                    rpc_args = [p for p in shlex.split(plan["command"]) if not p.startswith("AIPANE_AUTO_RESUME=")][1:]
                     # Drop planner-only PI_CODING_AGENT_SESSION_DIR to verify target shell independence
                     target_env = {k: v for k, v in extra_env.items() if k != "PI_CODING_AGENT_SESSION_DIR"}
                     target_env["PATH"] = os.environ["PATH"]
@@ -1593,7 +1593,7 @@ class SessionRestoreTests(unittest.TestCase):
 
             pi_bin = Path("/opt/homebrew/bin/pi")
             if pi_bin.is_file():
-                rpc_args = shlex.split(plan_proj["command"])[1:]
+                rpc_args = [p for p in shlex.split(plan_proj["command"]) if not p.startswith("AIPANE_AUTO_RESUME=")][1:]
                 proc = subprocess.Popen(
                     [str(pi_bin), "--mode", "rpc", "--offline", "--no-extensions", "--no-skills", *rpc_args],
                     cwd=project,

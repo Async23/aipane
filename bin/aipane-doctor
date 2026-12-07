@@ -23,7 +23,7 @@ CORE_ENTRYPOINTS = (
 RUNTIME_ENTRYPOINTS = {
     "ai-restart", "ai-restore", "aipane-snapshot", "aipane-bind",
     "aipane-restore-executor", "aipane-agy", "aipane-agy-focus",
-    "aipane-agy-launch",
+    "aipane-agy-launch", "aipane-pi-launch",
 }
 LOCAL_BIN_ENTRYPOINT = re.compile(r"\.local/bin/(aipane-[a-z0-9-]+)")
 CONFIG_PATHS = (
@@ -333,6 +333,46 @@ def inspect_agy_registrations(audit: Audit, root: Path, home: Path) -> set[str]:
     return helpers
 
 
+def inspect_pi_registrations(audit: Audit, root: Path, home: Path) -> set[str]:
+    pi_dir = Path(os.environ.get("PI_CODING_AGENT_DIR") or (home / ".pi/agent")).expanduser()
+    bind_ext = pi_dir / "extensions/aipane-bind.ts"
+    launcher_link = home / ".local/bin/aipane-pi-launch"
+    helpers: set[str] = set()
+
+    if is_present(bind_ext):
+        shown = display_path(bind_ext, home)
+        expected_source = root / "integrations/pi/aipane-bind.ts"
+        if not bind_ext.is_symlink():
+            audit.fail(f"{shown}: not a symlink to this checkout")
+        else:
+            try:
+                actual = bind_ext.resolve(strict=True)
+                expected = expected_source.resolve(strict=True)
+            except OSError as error:
+                audit.fail(f"{shown}: broken registration symlink ({error})")
+            else:
+                if actual != expected:
+                    audit.fail(
+                        f"{shown}: registration does not point to this checkout "
+                        f"(actual {actual}, expected {expected})"
+                    )
+                else:
+                    audit.ok(f"{shown} -> {expected}")
+        if (root / "bin/aipane-bind").is_file():
+            helpers.add("aipane-bind")
+        if (root / "bin/aipane-pi-launch").is_file() and is_present(launcher_link):
+            helpers.add("aipane-pi-launch")
+    elif (pi_dir / "settings.json").is_file():
+        audit.warn(
+            f"{display_path(bind_ext, home)}: missing Pi session-binding symlink "
+            f"(ln -sf {root / 'integrations/pi/aipane-bind.ts'} {bind_ext})"
+        )
+
+    if is_present(launcher_link) and (root / "bin/aipane-pi-launch").is_file():
+        helpers.add("aipane-pi-launch")
+    return helpers
+
+
 def inspect_session_storage_drift(
     audit: Audit,
     home: Path,
@@ -491,6 +531,7 @@ def main() -> int:
     checked.update(referenced)
     checked.update(inspect_dsh_registrations(audit, root, home))
     checked.update(inspect_agy_registrations(audit, root, home))
+    checked.update(inspect_pi_registrations(audit, root, home))
     for name in sorted(checked):
         check_entrypoint(audit, root, home, name)
     inspect_session_storage_drift(
