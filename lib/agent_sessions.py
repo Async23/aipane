@@ -29,7 +29,7 @@ from collections import deque
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Iterator, Mapping, Sequence
 
 _LIB_DIR = str(Path(__file__).resolve().parent)
 if _LIB_DIR not in sys.path:
@@ -4804,6 +4804,278 @@ def _read_bounded_tail_turns(
     return rev_turns[-limit:], (truncated_by_budget and len(rev_turns) < limit)
 
 
+def _shorten_home(path_str: str, home: Path) -> str:
+    if not path_str:
+        return ""
+    home_str = str(home)
+    if path_str == home_str:
+        return "~"
+    if path_str.startswith(home_str + os.sep):
+        return "~" + path_str[len(home_str):]
+    return path_str
+
+
+def _valid_abs_cwd(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if s.startswith("file://"):
+        s = urllib.parse.unquote(urllib.parse.urlparse(s).path)
+    if s and os.path.isabs(s):
+        return s
+    return None
+
+
+def resolve_session_cwd(
+    agent: str,
+    session_id: str,
+    *,
+    path: Path | str | None = None,
+    home: Path | None = None,
+    environment: dict[str, str] | None = None,
+) -> str | None:
+    """Resolve a closed CLI session's workspace cwd lazily on demand."""
+    env = dict(os.environ if environment is None else environment)
+    resolved_home = (home or Path(env.get("HOME", str(Path.home())))).expanduser()
+    try:
+        sid_clean, norm_hint = parse_session_ref(session_id, agent or None)
+    except ValueError:
+        return None
+    if not sid_clean or sid_clean.startswith("ide/"):
+        return None
+    try:
+        norm_agent = normalize_agents([norm_hint])[0] if norm_hint else ""
+    except ValueError:
+        return None
+    if not norm_agent:
+        return None
+
+    direct_path: Path | None = None
+    if path:
+        cand = Path(path).expanduser()
+        if cand.is_file():
+            direct_path = cand
+
+    if norm_agent == "antigravity":
+        try:
+            import agy_sessions
+        except ImportError:
+            return None
+        agy_home = (
+            (resolved_home / ".gemini" / "antigravity-cli")
+            if home is not None
+            else agy_sessions.cli_home(env)
+        )
+        try:
+            binding = agy_sessions._read(agy_sessions.session_path(sid_clean, agy_home))
+            if isinstance(binding, dict):
+                cwd = _valid_abs_cwd(binding.get("cwd"))
+                if cwd:
+                    return cwd
+        except Exception:
+            pass
+        try:
+            index = agy_sessions.conversation_index(agy_home)
+            item = index.get(sid_clean)
+            summary = item.get("summary") if isinstance(item, dict) else None
+            if isinstance(summary, dict):
+                raw_paths = (
+                    summary.get("WorkspaceURIs")
+                    or summary.get("workspaces")
+                    or summary.get("workspacePaths")
+                    or []
+                )
+                if isinstance(raw_paths, list):
+                    cands: list[str] = []
+                    for entry in raw_paths:
+                        raw_val = (
+                            entry.get("workspaceFolderAbsoluteUri")
+                            or entry.get("workspacePath")
+                            or entry.get("path")
+                            if isinstance(entry, dict)
+                            else entry
+                        )
+                        parsed = _valid_abs_cwd(raw_val)
+                        if parsed:
+                            cands.append(parsed)
+                    for c in cands:
+                        if Path(c).is_dir():
+                            return c
+                    if cands:
+                        return cands[0]
+        except Exception:
+            pass
+        return None
+
+    if norm_agent == "mcode":
+        data_root = (
+            (_mcode_data_root_from_path(direct_path) if direct_path else None)
+            or _mcode_home(resolved_home, environment=env)
+        )
+        rows = _load_mcode_sqlite_sessions(data_root)
+        row = rows.get(sid_clean)
+        if isinstance(row, dict):
+            for key in ("workspace_dir", "project_workspace_dir"):
+                cwd = _valid_abs_cwd(row.get(key))
+                if cwd:
+                    return cwd
+        if direct_path is not None:
+            manifest = direct_path.parent / "manifest.json"
+            if manifest.is_file():
+                try:
+                    obj = json.loads(manifest.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(obj, dict):
+                        for key in ("workspaceDir", "workspace_dir", "cwd"):
+                            cwd = _valid_abs_cwd(obj.get(key))
+                            if cwd:
+                                return cwd
+                except (OSError, ValueError):
+                    pass
+        return None
+
+    if norm_agent == "kimi":
+        if direct_path is not None:
+            state_cands: list[Path] = []
+            if len(direct_path.parts) >= 3 and direct_path.parents[1].name == "agents":
+                state_cands.append(direct_path.parents[2] / "state.json")
+            state_cands.append(direct_path.parent / "state.json")
+            for sp in state_cands:
+                if sp.is_file():
+                    try:
+                        obj = json.loads(sp.read_text(encoding="utf-8", errors="replace"))
+                        if isinstance(obj, dict):
+                            for key in ("cwd", "workDir", "work_dir"):
+                                cwd = _valid_abs_cwd(obj.get(key))
+                                if cwd:
+                                    return cwd
+                    except (OSError, ValueError):
+                        pass
+        roots: list[Path] = []
+        for env_key in ("KIMI_CODE_HOME", "KIMI_HOME"):
+            val = env.get(env_key)
+            if val:
+                roots.append(Path(val).expanduser())
+        if not roots:
+            roots = [resolved_home / ".kimi-code", resolved_home / ".kimi"]
+        for root in roots:
+            index_path = root / "session_index.jsonl"
+            if not index_path.is_file():
+                continue
+            try:
+                raw_lines = index_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+            except OSError:
+                continue
+            for raw in reversed(raw_lines):
+                if sid_clean not in raw:
+                    continue
+                try:
+                    entry = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict) or entry.get("deleted") is True:
+                    continue
+                if not _kimi_id_matches(str(entry.get("sessionId") or ""), sid_clean):
+                    continue
+                for key in ("cwd", "workDir", "work_dir"):
+                    cwd = _valid_abs_cwd(entry.get(key))
+                    if cwd:
+                        return cwd
+                sdir = entry.get("sessionDir")
+                if isinstance(sdir, str) and sdir:
+                    sp = Path(sdir).expanduser() / "state.json"
+                    if sp.is_file():
+                        try:
+                            obj = json.loads(sp.read_text(encoding="utf-8", errors="replace"))
+                            if isinstance(obj, dict):
+                                for key in ("cwd", "workDir", "work_dir"):
+                                    cwd = _valid_abs_cwd(obj.get(key))
+                                    if cwd:
+                                        return cwd
+                        except (OSError, ValueError):
+                            pass
+                break
+        return None
+
+    # File-backed agents: codex, claude, dsh, grok, pi
+    if direct_path is None:
+        if norm_agent == "codex":
+            chome = _codex_home(resolved_home, environment=env)
+            try:
+                sqlite_rows, _ = codex_sessions.query_sqlite_rollout_paths_detailed(sid_clean, chome)
+                for _, cand in sqlite_rows:
+                    if cand.is_file():
+                        direct_path = cand
+                        break
+            except Exception:
+                pass
+        if direct_path is None:
+            try:
+                sources = resolve_session_sources(
+                    session_id=sid_clean,
+                    agent=norm_agent,
+                    include_children=False,
+                    home=resolved_home,
+                    environment=env,
+                )
+                if sources and sources[0].path.is_file():
+                    direct_path = sources[0].path
+            except Exception:
+                return None
+
+    if direct_path is None or not direct_path.is_file():
+        return None
+
+    if norm_agent == "codex":
+        try:
+            meta, _ = codex_sessions.read_rollout_meta_detailed(direct_path, max_lines=5)
+            if isinstance(meta, dict):
+                return _valid_abs_cwd(meta.get("cwd"))
+        except Exception:
+            pass
+        return None
+
+    if norm_agent in ("dsh", "pi"):
+        hdr = read_first_json(direct_path)
+        if isinstance(hdr, dict):
+            return _valid_abs_cwd(hdr.get("cwd"))
+        return None
+
+    if norm_agent == "grok":
+        summary_path = direct_path.parent / "summary.json"
+        if summary_path.is_file():
+            try:
+                summary = json.loads(summary_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(summary, dict):
+                    info = summary.get("info")
+                    if isinstance(info, dict):
+                        cwd = _valid_abs_cwd(info.get("cwd"))
+                        if cwd:
+                            return cwd
+                    cwd = _valid_abs_cwd(summary.get("cwd"))
+                    if cwd:
+                        return cwd
+            except (OSError, ValueError):
+                pass
+        return _valid_abs_cwd(urllib.parse.unquote(direct_path.parent.parent.name))
+
+    if norm_agent == "claude":
+        for line in iter_head_lines(direct_path, max_lines=40, max_bytes=524288):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                cwd = _valid_abs_cwd(obj.get("cwd"))
+                if cwd:
+                    return cwd
+        return None
+
+    return None
+
+
 def render_preview(
     *,
     kind: str,
@@ -4813,17 +5085,25 @@ def render_preview(
     lines: int = 38,
     home: Path | None = None,
     environment: dict[str, str] | None = None,
+    columns: int | None = None,
+    session_path: Path | str | None = None,
+    session_paths: Sequence[Path | str] | None = None,
+    subtitle: str | None = None,
 ) -> str:
     """Render ANSI-friendly human preview text for the fzf session picker."""
     import live_sessions
 
     env = dict(os.environ if environment is None else environment)
-    dim = "\033[2m"
-    bold = "\033[1m"
-    cyan = "\033[36m"
-    green = "\033[32m"
-    yellow = "\033[33m"
-    reset = "\033[0m"
+    resolved_home = (home or Path(env.get("HOME", str(Path.home())))).expanduser()
+    use_color = "NO_COLOR" not in env
+    dim = "\033[2m" if use_color else ""
+    bold = "\033[1m" if use_color else ""
+    cyan = "\033[36m" if use_color else ""
+    green = "\033[32m" if use_color else ""
+    yellow = "\033[33m" if use_color else ""
+    red = "\033[31m" if use_color else ""
+    reset = "\033[0m" if use_color else ""
+    rule_width = max(16, columns) if (columns is not None and columns > 0) else 56
 
     header_parts: list[str] = []
     if kind == "live" and pane_id and pane_id != "-":
@@ -4831,16 +5111,38 @@ def render_preview(
         p = panes[0] if panes else None
         if p:
             tag = p.agent_alias or p.agent or p.current_command
-            header_parts.append(f"{bold}{cyan}{tag}{reset}  {bold}{p.coord}{reset} [{p.window_name}]")
-            if p.title:
-                header_parts.append(f"{bold}Title:{reset} {p.title}")
-            header_parts.append(f"{dim}SID:   {p.session_id or '(none)'}  ({p.authority or 'n/a'}){reset}")
-            header_parts.append(f"{dim}CWD:   {p.cwd}{reset}")
+            status_suffix = ""
+            if p.activity == "waiting":
+                status_suffix = f"  {bold}{red}? Needs input{reset}"
+            elif p.activity == "busy":
+                status_suffix = f"  {bold}{yellow}* Running{reset}"
+            header_line1 = f"{bold}{cyan}{tag}{reset}  {bold}{p.coord}{reset} [{p.window_name}]{status_suffix}"
+            if columns is not None and columns > 0:
+                import tui_picker
+
+                header_line1 = tui_picker.cell(header_line1, max(20, columns - 7)).rstrip()
+            header_parts.append(header_line1)
+            if p.agent or p.session_id:
+                if p.title:
+                    header_parts.append(f"{bold}Title:{reset} {p.title}")
+                if p.session_id:
+                    sid_base = f"SID: {p.session_id}"
+                    auth_part = f"  ({p.authority})" if p.authority else ""
+                    if columns is not None and columns > 0 and len(sid_base) + len(auth_part) > columns:
+                        sid_line = sid_base
+                    else:
+                        sid_line = sid_base + auth_part
+                else:
+                    sid_line = "SID: (pending)"
+                header_parts.append(f"{dim}{sid_line}{reset}")
+            else:
+                header_parts.append(f"{dim}CMD: {p.current_command or tag}{reset}")
+            header_parts.append(f"{dim}CWD: {_shorten_home(p.cwd, resolved_home)}{reset}")
         else:
             header_parts.append(f"{bold}{cyan}{agent}{reset}  {pane_id}")
             if session_id:
-                header_parts.append(f"{dim}SID:   {session_id}{reset}")
-        header_parts.append(f"{dim}{'─' * 56}{reset}")
+                header_parts.append(f"{dim}SID: {session_id}{reset}")
+        header_parts.append(f"{dim}{'─' * rule_width}{reset}")
 
         cap_cmd = [*live_sessions._tmux_command(env), "capture-pane", "-ep", "-t", pane_id]
         try:
@@ -4858,62 +5160,91 @@ def render_preview(
 
     # Disk / IDE session preview
     sid_clean, norm_agent = parse_session_ref(session_id, agent or None)
-    label = f"{agent or norm_agent or 'session'}  {sid_clean}"
-    header_parts.append(f"{bold}{cyan}{label}{reset}")
-    header_parts.append(f"{dim}{'─' * 56}{reset}")
+    if subtitle:
+        header_line1 = f"{bold}{cyan}{agent or norm_agent or 'session'}{reset}  {dim}{subtitle}{reset}"
+        if columns is not None and columns > 0:
+            import tui_picker
+
+            header_line1 = tui_picker.cell(header_line1, max(20, columns - 7)).rstrip()
+        header_parts.append(header_line1)
+        header_parts.append(f"{dim}SID: {sid_clean}{reset}")
+    else:
+        label = f"{agent or norm_agent or 'session'}  {sid_clean}"
+        header_parts.append(f"{bold}{cyan}{label}{reset}")
+    header_parts.append(f"{dim}{'─' * rule_width}{reset}")
     try:
-        meta_cache: dict[Any, dict[str, Any] | None] = {}
-        rollout_index: dict[str, Path] = {}
-        try:
-            primary_sources = resolve_session_sources(
-                session_id=sid_clean,
-                agent=norm_agent,
-                include_children=False,
+        plans: list[_SourcePlan] = []
+        direct_candidates: list[Path] = []
+        if session_paths:
+            direct_candidates = [Path(p).expanduser() for p in session_paths if p]
+        elif session_path:
+            direct_candidates = [Path(session_path).expanduser()]
+
+        target_agent_fast = normalize_agents([norm_agent])[0] if norm_agent else ""
+        if direct_candidates and target_agent_fast:
+            for sp in direct_candidates:
+                try:
+                    if not sp.is_file():
+                        continue
+                    st = sp.stat()
+                except OSError:
+                    continue
+                sf = SessionFile(target_agent_fast, sid_clean, sp, st.st_mtime, st.st_size)
+                plans.append(_SourcePlan(sf=sf, expected_inode=(st.st_dev, st.st_ino)))
+
+        if not plans:
+            meta_cache: dict[Any, dict[str, Any] | None] = {}
+            rollout_index: dict[str, Path] = {}
+            try:
+                primary_sources = resolve_session_sources(
+                    session_id=sid_clean,
+                    agent=norm_agent,
+                    include_children=False,
+                    home=home,
+                    environment=env,
+                    meta_cache=meta_cache,
+                    rollout_index=rollout_index,
+                )
+                target_agent = primary_sources[0].agent
+            except FileNotFoundError:
+                fallback_agent = normalize_agents([norm_agent])[0] if norm_agent else None
+                if fallback_agent in (None, "codex"):
+                    chome = _codex_home(home, environment=env)
+                    alt, _ = codex_sessions.resolve_committed_head_detailed(
+                        sid_clean,
+                        chome,
+                        verify_header=True,
+                        rollout_index=rollout_index,
+                        meta_cache=meta_cache,
+                        sqlite_only=True,
+                    )
+                    if alt is None:
+                        sqlite_rows, _ = codex_sessions.query_sqlite_rollout_paths_detailed(
+                            sid_clean, chome
+                        )
+                        for _, sqlite_cand in sqlite_rows:
+                            alt = codex_sessions.resolve_alternate_rollout_path(
+                                sqlite_cand, chome, rollout_index=rollout_index, expected_sid=sid_clean
+                            )
+                            if alt is not None:
+                                break
+                    if alt is not None:
+                        primary_sources = []
+                        target_agent = "codex"
+                    else:
+                        raise
+                else:
+                    raise
+            _, _, plans = _plan_session_sources(
+                sid_clean,
+                target_agent,
+                primary_sources,
                 home=home,
                 environment=env,
+                include_superseded=False,
                 meta_cache=meta_cache,
                 rollout_index=rollout_index,
             )
-            target_agent = primary_sources[0].agent
-        except FileNotFoundError:
-            fallback_agent = normalize_agents([norm_agent])[0] if norm_agent else None
-            if fallback_agent in (None, "codex"):
-                chome = _codex_home(home, environment=env)
-                alt, _ = codex_sessions.resolve_committed_head_detailed(
-                    sid_clean,
-                    chome,
-                    verify_header=True,
-                    rollout_index=rollout_index,
-                    meta_cache=meta_cache,
-                    sqlite_only=True,
-                )
-                if alt is None:
-                    sqlite_rows, _ = codex_sessions.query_sqlite_rollout_paths_detailed(
-                        sid_clean, chome
-                    )
-                    for _, sqlite_cand in sqlite_rows:
-                        alt = codex_sessions.resolve_alternate_rollout_path(
-                            sqlite_cand, chome, rollout_index=rollout_index, expected_sid=sid_clean
-                        )
-                        if alt is not None:
-                            break
-                if alt is not None:
-                    primary_sources = []
-                    target_agent = "codex"
-                else:
-                    raise
-            else:
-                raise
-        _, _, plans = _plan_session_sources(
-            sid_clean,
-            target_agent,
-            primary_sources,
-            home=home,
-            environment=env,
-            include_superseded=False,
-            meta_cache=meta_cache,
-            rollout_index=rollout_index,
-        )
         body_lines: list[str] = []
         shown: list[dict[str, Any]] = []
         tail_truncated = False
@@ -5322,7 +5653,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_preview.add_argument("--pane", default="")
     p_preview.add_argument("--agent", default="")
     p_preview.add_argument("--sid", default="")
-    p_preview.add_argument("--lines", type=int, default=38)
+    p_preview.add_argument("--lines", type=int, default=None)
+    p_preview.add_argument("--columns", type=int, default=None)
+    p_preview.add_argument("--path", default="")
 
     return p
 
@@ -5362,13 +5695,27 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False))
             return code
         elif args.subcmd == "preview":
+            env_cols_raw = os.environ.get("FZF_PREVIEW_COLUMNS", "")
+            env_lines_raw = os.environ.get("FZF_PREVIEW_LINES", "")
+            preview_cols = args.columns
+            if preview_cols is None and env_cols_raw.isdigit():
+                preview_cols = int(env_cols_raw)
+            preview_lines = args.lines
+            if preview_lines is None:
+                if env_lines_raw.isdigit() and int(env_lines_raw) > 0:
+                    raw_pl = int(env_lines_raw)
+                    preview_lines = max(8, raw_pl - 6) if args.kind == "live" else raw_pl
+                else:
+                    preview_lines = 38
             print(
                 render_preview(
                     kind=args.kind,
                     pane_id=args.pane,
                     agent=args.agent,
                     session_id=args.sid,
-                    lines=args.lines,
+                    lines=preview_lines,
+                    columns=preview_cols,
+                    session_path=args.path or None,
                 )
             )
             return 0

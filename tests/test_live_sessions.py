@@ -1311,10 +1311,10 @@ class PickerAndTmuxIntegrationTests(unittest.TestCase):
                                       env=self.env, include_disk=False)
         emitted = [line.split("\t") for line in stream.getvalue().splitlines()]
         self.assertEqual([row[1] for row in emitted], [other, local, self.p1])
-        self.assertIn(f" ? {picker.RESET} Needs input ", emitted[0][-1])
-        self.assertIn(f" * {picker.RESET} Running ", emitted[1][-1])
+        self.assertIn(picker.ACTIVITY_BADGES["waiting"], emitted[0][5])
+        self.assertIn(picker.ACTIVITY_BADGES["busy"], emitted[1][5])
         for badge in picker.ACTIVITY_BADGES.values():
-            self.assertNotIn(badge, emitted[2][-1])
+            self.assertNotIn(badge, emitted[2][5])
         self.tmux("set-option", "-p", "-t", other, "@tmux-window-wrap-activity", "old-owner")
         self.assertEqual(self.tmux("display-message", "-p", "-t", other, "#{E:@aipane-pane-state}").stdout, "\n")
 
@@ -1323,7 +1323,7 @@ class PickerAndTmuxIntegrationTests(unittest.TestCase):
         if not node_bin:
             self.skipTest("node is required for live pane integration test")
 
-        # Pre-seed default tmux paste buffer to verify Enter injection leaves it untouched.
+        # Pre-seed default tmux paste buffer to verify Inject leaves it untouched.
         self.tmux("set-buffer", "PRESERVED_CLIPBOARD")
 
         # Seed a second pane running node + a valid dsh runtime session file.
@@ -1351,14 +1351,14 @@ class PickerAndTmuxIntegrationTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        # Fake fzf #1: Enter selects first streamed candidate (the sibling dsh).
-        fake_fzf_enter = self.home / "fzf-enter"
-        fake_fzf_enter.write_text("#!/bin/sh\nline=$(head -n 1)\nprintf '\\n%s\\n' \"$line\"\n", encoding="utf-8")
-        fake_fzf_enter.chmod(0o755)
+        # Fake fzf #1: Inject (Ctrl+O / Tab+Enter) selects first data row (line 2 after header row).
+        fake_fzf_inject = self.home / "fzf-inject"
+        fake_fzf_inject.write_text("#!/bin/sh\nline=$(sed -n '2p')\nprintf 'inject\\n%s\\n' \"$line\"\n", encoding="utf-8")
+        fake_fzf_inject.chmod(0o755)
 
         run_env = {
             **self.env,
-            "AIPANE_FZF_BIN": str(fake_fzf_enter),
+            "AIPANE_FZF_BIN": str(fake_fzf_inject),
             "AIPANE_PICKER_ORIGIN_PANE": self.p1,
             "AIPANE_PICKER_ORIGIN_WINDOW": self.w1,
             "AIPANE_PICKER_SKIP_DISK": "1",
@@ -1375,7 +1375,7 @@ class PickerAndTmuxIntegrationTests(unittest.TestCase):
                 break
             time.sleep(0.05)
         self.assertIn(f"dsh:{dsh_sid}", captured)
-        # Default tmux paste buffer must NOT have been overwritten by Enter injection.
+        # Default tmux paste buffer must NOT have been overwritten by Inject.
         self.assertEqual(self.tmux("show-buffer").stdout, "PRESERVED_CLIPBOARD")
         # Transient buffer must be cleaned up.
         bufs = self.tmux("list-buffers", "-F", "#{buffer_name}", check=False).stdout
@@ -1383,7 +1383,7 @@ class PickerAndTmuxIntegrationTests(unittest.TestCase):
 
         # Fake fzf #2: Ctrl+Y copies '<agent>:<sid>' ref to clipboard + tmux buffer.
         fake_fzf_yank = self.home / "fzf-yank"
-        fake_fzf_yank.write_text("#!/bin/sh\nline=$(head -n 1)\nprintf 'ctrl-y\\n%s\\n' \"$line\"\n", encoding="utf-8")
+        fake_fzf_yank.write_text("#!/bin/sh\nline=$(sed -n '2p')\nprintf 'ctrl-y\\n%s\\n' \"$line\"\n", encoding="utf-8")
         fake_fzf_yank.chmod(0o755)
         run_env["AIPANE_FZF_BIN"] = str(fake_fzf_yank)
         res2 = subprocess.run([str(PICKER_BIN)], env=run_env, capture_output=True, text=True, check=False)
@@ -1407,7 +1407,7 @@ class PickerAndTmuxIntegrationTests(unittest.TestCase):
         self.assertFalse(out_fail["ok"])
         self.assertEqual(self.tmux("show-buffer").stdout, dsh_sid)
 
-        # Real fzf end-to-end test: Ctrl+F toggles [RAW] prompt & copies/injects bare sid.
+        # Real fzf end-to-end test: Ctrl+F toggles [RAW] prompt & copies/injects bare sid (Ctrl+Y / Ctrl+O).
         real_fzf = shutil.which("fzf")
         if real_fzf:
             fzf_env = {
@@ -1417,7 +1417,7 @@ class PickerAndTmuxIntegrationTests(unittest.TestCase):
             }
             for mode_key, expect_buf, expect_pane in (
                 (b"\x19", dsh_sid, None),        # Ctrl+F then Ctrl+Y -> raw copy
-                (b"\r", None, dsh_sid),          # Ctrl+F then Enter -> raw inject
+                (b"\x0f", None, dsh_sid),        # Ctrl+F then Ctrl+O -> raw inject
             ):
                 if expect_buf is not None:
                     self.tmux("set-buffer", "BEFORE_RAW_FZF")

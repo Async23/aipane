@@ -10,7 +10,7 @@ also send complete prefix+key chords.
 | Key | Action |
 |-----|--------|
 | `Cmd+S` | prefix only |
-| `Cmd+Opt+P` | interactive session & pane picker popup (`Enter` inject, `Tab` multi, `^Y` copy, `^F` toggle `agent:sid`/`sid`, `^G` jump) |
+| `Cmd+Opt+P` | interactive session & pane picker popup (`Enter` jump / resume / copy IDE, `Tab`+`Enter` or `^O`/`Alt+Enter` inject, `^Y` copy, `^F` raw `sid`, `Alt+1..4`/`^T` tabs, `^X` 2-step close, `^/` preview, `^R` refresh) |
 | `Cmd+Opt+Y` | copy current pane's AI session ref (`<agent>:<id>`) to clipboard |
 | `Cmd+Opt+Shift+Y` | in-place spatial multi-pane AI session copy pick in current window (`1-9`/click/`Space`, `o` others, `a` all, `c` clear, `f` toggle cyan `agent:sid` / magenta raw `sid`, `Enter` copy) |
 | `Cmd+T` | new window |
@@ -160,7 +160,7 @@ unchanged; numbers beyond the buffer select its final line.
 |-----|--------|
 | `prefix P` | indexed colour palette (`0–255`; `q`/`Esc` closes) |
 | `prefix T` / `Cmd+B` | toggle current session statusline |
-| `prefix Q` / `Cmd+Opt+P` | interactive session & pane picker popup |
+| `prefix Q` / `Cmd+Opt+P` | interactive session & pane picker popup (`Live`/`Active`/`History`/`All`; `Enter` jump or resume, `^O` inject, `^Y` copy, `^X` close) |
 | `prefix y` / `Cmd+Opt+Y` | copy current pane's AI session ref (`<agent>:<id>`) to clipboard |
 | `prefix Y` / `Cmd+Opt+Shift+Y` | in-place spatial multi-pane AI session copy pick (`1-9`/click/`Space`, `o` others, `a` all, `c` clear, `f` toggle cyan `agent:sid` / magenta raw `sid`, `Enter` copy, `Esc`/`q` cancel) |
 | double-click pane top bar | zoom / unzoom that pane |

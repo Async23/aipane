@@ -3294,6 +3294,145 @@ class AgentSessionsTest(unittest.TestCase):
             self.assertEqual(res_mavis["sessions"][0]["session_id"], sid_mavis)
             self.assertEqual(res_mavis["sessions"][0]["preview"], "Discovered via MAVIS_DATA_DIR")
 
+    def test_render_preview_columns_session_path_fast_path_and_resolve_session_cwd(self) -> None:
+        from unittest import mock
+
+        ws_codex = self.home / "ws-codex"
+        ws_claude = self.home / "ws-claude"
+        ws_dsh = self.home / "ws-dsh"
+        ws_grok = self.home / "ws-grok"
+        ws_pi = self.home / "ws-pi"
+        ws_kimi = self.home / "ws-kimi"
+        ws_agy = self.home / "ws-agy"
+        ws_mcode = self.home / "ws-mcode"
+        for ws in (ws_codex, ws_claude, ws_dsh, ws_grok, ws_pi, ws_kimi, ws_agy, ws_mcode):
+            ws.mkdir(parents=True, exist_ok=True)
+
+        # 1. Codex session_path fast-path + custom columns + NO_COLOR + cwd resolution
+        codex_sid = "12121212-1212-7212-8212-121212121212"
+        codex_file = self.home / ".codex/sessions/2026/12/07" / f"rollout-2026-12-07T10-00-00-{codex_sid}.jsonl"
+        write_jsonl(
+            codex_file,
+            [
+                {"ordinal": 0, "type": "session_meta", "timestamp": "2026-12-07T02:00:00Z",
+                 "payload": {"id": codex_sid, "cwd": str(ws_codex)}},
+                {"ordinal": 1, "type": "response_item", "timestamp": "2026-12-07T02:00:01Z",
+                 "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Fast path check"}]}},
+                {"ordinal": 2, "type": "response_item", "timestamp": "2026-12-07T02:00:02Z",
+                 "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Fast reply"}]}},
+            ],
+        )
+        with mock.patch.object(mod, "resolve_session_sources", side_effect=AssertionError("must use fast path")):
+            prev = mod.render_preview(
+                kind="disk",
+                agent="codex",
+                session_id=codex_sid,
+                home=self.home,
+                columns=32,
+                session_path=codex_file,
+                subtitle="Closed · 5m ago",
+                environment={"HOME": str(self.home), "NO_COLOR": "1"},
+            )
+        self.assertNotIn("\033[", prev)
+        self.assertIn("─" * 32, prev)
+        self.assertNotIn("─" * 33, prev)
+        self.assertIn("Closed · 5m ago", prev)
+        self.assertIn("SID: " + codex_sid, prev)
+        self.assertIn("Fast path check", prev)
+        self.assertIn("Fast reply", prev)
+        # Backward-compatible default rule width stays 56 when columns is omitted.
+        prev_default = mod.render_preview(
+            kind="disk",
+            agent="codex",
+            session_id=codex_sid,
+            home=self.home,
+            session_path=codex_file,
+            environment={"HOME": str(self.home), "NO_COLOR": "1"},
+        )
+        self.assertIn("─" * 56, prev_default)
+        self.assertNotIn("─" * 57, prev_default)
+        self.assertEqual(
+            mod.resolve_session_cwd("codex", codex_sid, path=codex_file, home=self.home, environment={"HOME": str(self.home)}),
+            str(ws_codex),
+        )
+
+        # 2. Claude, dsh, grok, pi, kimi, antigravity, mcode cwd resolution (and IDE rejection)
+        claude_sid = "23232323-2323-4323-8323-232323232323"
+        claude_file = self.home / ".claude/projects/-ws" / f"{claude_sid}.jsonl"
+        write_jsonl(claude_file, [
+            {"type": "mode", "sessionId": claude_sid},
+            {"type": "user", "sessionId": claude_sid, "cwd": str(ws_claude), "message": {"role": "user", "content": "hi"}},
+        ])
+        self.assertEqual(
+            mod.resolve_session_cwd("claude", claude_sid, path=claude_file, home=self.home, environment={"HOME": str(self.home)}),
+            str(ws_claude),
+        )
+
+        dsh_sid = "34343434-3434-4434-8434-343434343434"
+        dsh_file = self.home / ".dsh/sessions/ws" / dsh_sid / "session.v4.jsonl"
+        write_jsonl(dsh_file, [{"type": "session", "id": dsh_sid, "cwd": str(ws_dsh)}])
+        self.assertEqual(
+            mod.resolve_session_cwd("dsh", dsh_sid, path=dsh_file, home=self.home, environment={"HOME": str(self.home)}),
+            str(ws_dsh),
+        )
+
+        grok_sid = "45454545-4545-4545-8545-454545454545"
+        grok_file = self.home / ".grok/sessions/ws" / grok_sid / "updates.jsonl"
+        write_jsonl(grok_file, [])
+        (grok_file.parent / "summary.json").write_text(json.dumps({"info": {"cwd": str(ws_grok)}}), encoding="utf-8")
+        self.assertEqual(
+            mod.resolve_session_cwd("grok", grok_sid, path=grok_file, home=self.home, environment={"HOME": str(self.home)}),
+            str(ws_grok),
+        )
+
+        pi_sid = "56565656-5656-4656-8656-565656565656"
+        pi_file = self.home / ".pi/agent/sessions/ws" / f"2026-12-07_{pi_sid}.jsonl"
+        write_jsonl(pi_file, [{"type": "session", "id": pi_sid, "cwd": str(ws_pi)}])
+        self.assertEqual(
+            mod.resolve_session_cwd("pi", pi_sid, path=pi_file, home=self.home, environment={"HOME": str(self.home)}),
+            str(ws_pi),
+        )
+
+        kimi_sid = "session_67676767-6767-4767-8767-676767676767"
+        kimi_dir = self.home / ".kimi-code/sessions/wd_1" / kimi_sid
+        kimi_file = kimi_dir / "agents/main/wire.jsonl"
+        write_jsonl(kimi_file, [])
+        (kimi_dir / "state.json").write_text(json.dumps({"id": kimi_sid, "cwd": str(ws_kimi)}), encoding="utf-8")
+        self.assertEqual(
+            mod.resolve_session_cwd("kimi", kimi_sid, path=kimi_file, home=self.home, environment={"HOME": str(self.home)}),
+            str(ws_kimi),
+        )
+
+        agy_sid = "78787878-7878-4878-8878-787878787878"
+        agy_cache = self.home / ".gemini/antigravity-cli/cache/conversation_metadata.json"
+        agy_cache.parent.mkdir(parents=True, exist_ok=True)
+        agy_cache.write_text(
+            json.dumps({"conversations": {agy_sid: {"summary": {"WorkspaceURIs": [ws_agy.as_uri()]}}}}),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            mod.resolve_session_cwd("agy", agy_sid, home=self.home, environment={"HOME": str(self.home)}),
+            str(ws_agy),
+        )
+        self.assertIsNone(
+            mod.resolve_session_cwd("agy", f"ide/{agy_sid}", home=self.home, environment={"HOME": str(self.home)})
+        )
+
+        mcode_sid = "mvs_89898989898989898989898989898989"
+        mcode_root = self.home / ".minimax"
+        mcode_file = self._seed_mcode_session(
+            mcode_root,
+            mcode_sid,
+            "2026/12/07/05-00-00-000-session_cwdtest",
+            [],
+            workspace_dir=str(ws_mcode),
+            write_sqlite=True,
+        )
+        self.assertEqual(
+            mod.resolve_session_cwd("mcode", mcode_sid, path=mcode_file, home=self.home, environment={"HOME": str(self.home)}),
+            str(ws_mcode),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

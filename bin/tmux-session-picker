@@ -1,33 +1,46 @@
 #!/usr/bin/env python3
 """Interactive fzf session & pane picker for tmux display-popup.
 
-Streams live tmux AI panes first (waiting, busy, then other panes)
-for sub-100ms time-to-interactive, then appends recent Antigravity IDE and
-closed disk sessions without blocking initial input.
+tmux-first mental model with 4 scope tabs (1 Live, 2 Active, 3 History, 4 All),
+concentric locality + urgency sorting, strict Unicode cell-width alignment,
+light+dark 16-color palette, and an in-process concurrent AF_UNIX PickerServer
+for sub-20ms live & disk previews without head-of-line blocking.
 
 Actions:
-  Enter    Inject selected reference(s) safely into origin pane via bracketed
-           paste (default: '<agent>:<sid>'; raw after Ctrl+F: '<sid>')
-  Tab      Toggle multi-select
-  Ctrl+F   Toggle output format between '<agent>:<sid>' and raw '<sid>'
-  Ctrl+Y   Copy ref(s) or raw sid(s) to macOS clipboard + tmux paste buffer
-  Ctrl+G   Jump focus to the selected live tmux pane
-  Esc      Cancel without side effects
+  Enter         Single live pane: jump & focus
+                Single closed CLI session: resume in a new tmux window
+                Single Antigravity IDE session: copy ref to clipboard
+                Marked rows (>= 1 via Tab): inject refs into origin pane
+  Ctrl+O / M-↵  Inject selected reference(s) safely via transient bracketed paste
+  Ctrl+Y        Copy ref(s) to clipboard + tmux buffer (or coord for non-AI pane)
+  Ctrl+F        Toggle output format between '<agent>:<sid>' and raw '<sid>'
+  Tab / S-Tab   Toggle multi-select
+  Alt+1..4      Switch scope tab (Live / Active / History / All)
+  Ctrl+T / ←→   Cycle scope tabs (←/→ edit query cursor when query is non-empty)
+  Ctrl+R        Refresh live panes & disk history in-place
+  Ctrl+X        Guarded 2-step close for a live non-self tmux pane
+  Ctrl+/ / M-p  Toggle preview pane
+  Ctrl+G        Silent compat alias: jump to selected live tmux pane
+  Esc           Layered unwind: disarm close -> clear query -> clear multi -> quit
+  Ctrl+C        Abort immediately without side effects
 """
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import datetime as dt
 import os
+from pathlib import Path
+import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 ROOT = Path(__file__).resolve().parents[1]
 LIB_DIR = ROOT / "lib"
@@ -36,18 +49,22 @@ if str(LIB_DIR) not in sys.path:
 
 import agent_sessions  # noqa: E402
 import live_sessions  # noqa: E402
+import tui_picker  # noqa: E402
 
 RESET = "\033[0m"
 DIM = "\033[2m"
 BOLD = "\033[1m"
-CYAN = "\033[36m"
+RED = "\033[31m"
 GREEN = "\033[32m"
 YELLOW = "\033[33m"
 BLUE = "\033[34m"
 MAGENTA = "\033[35m"
+CYAN = "\033[36m"
+
+# 16-color light+dark safe status glyphs (2 visible cells each).
 ACTIVITY_BADGES = {
-    "waiting": f"\033[1;38;5;232;41m ? {RESET} {'Needs input':<11} ",
-    "busy": f"\033[1;38;5;232;43m * {RESET} {'Running':<11} ",
+    "waiting": f"\033[1;31m?{RESET} ",
+    "busy": f"\033[1;33m*{RESET} ",
 }
 
 AGENT_COLOURS = {
@@ -61,11 +78,42 @@ AGENT_COLOURS = {
     "mcode": BLUE,
 }
 
+WIDE_THRESHOLD = 100
+FULL_ROW_MIN_WIDTH = 52
+TAB_ORDER = ("live", "active", "history", "all")
+TAB_META = (
+    ("live", "1", "Live"),
+    ("active", "2", "Active"),
+    ("history", "3", "History"),
+    ("all", "4", "All"),
+)
+
+RESUME_TOOL_KEYS = {
+    "codex": "x",
+    "claude": "c",
+    "dsh": "d",
+    "grok": "g",
+    "pi": "p",
+    "kimi": "k",
+    "antigravity": "a",
+    "agy": "a",
+    "mcode": "m",
+}
+
+_PREVIEW_CACHE_MAX = 64
+_ANSI_CLEAN_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def _parse_mtime(mtime_iso: str) -> float:
+    try:
+        return dt.datetime.fromisoformat(mtime_iso).timestamp()
+    except ValueError:
+        return 0.0
+
 
 def _short_age(mtime_iso: str, now_ts: float) -> str:
-    try:
-        parsed = dt.datetime.fromisoformat(mtime_iso).timestamp()
-    except ValueError:
+    parsed = _parse_mtime(mtime_iso)
+    if parsed <= 0:
         return "recent"
     delta = max(0, int(now_ts - parsed))
     if delta < 60:
@@ -77,28 +125,356 @@ def _short_age(mtime_iso: str, now_ts: float) -> str:
     return f"{delta // 86400}d"
 
 
-def _clip(text: str, limit: int) -> str:
-    clean = " ".join((text or "").replace("\t", " ").split()).strip()
-    if len(clean) <= limit:
-        return clean
-    return clean[: limit - 1] + "…"
+def _short_sid(sid: str) -> str:
+    clean = sid.removeprefix("ide/").removeprefix("session_")
+    return clean[:8] if clean else "unknown"
+
+
+def _shorten_home(path_str: str, env: Mapping[str, str] | None = None) -> str:
+    if not path_str:
+        return ""
+    home_str = str(Path((env or os.environ).get("HOME", str(Path.home()))).expanduser())
+    if path_str == home_str:
+        return "~"
+    if path_str.startswith(home_str + os.sep):
+        return "~" + path_str[len(home_str):]
+    return path_str
+
+
+def _int_or_big(value: str) -> int:
+    try:
+        return int(value)
+    except ValueError:
+        return 99999
+
+
+def _natural_session_key(session_name: str) -> tuple[int, int, str, str]:
+    if session_name.isdigit():
+        return (0, int(session_name), "", session_name)
+    return (1, 0, session_name.casefold(), session_name)
 
 
 def _spatial_sort_key(p: live_sessions.LivePaneSession) -> tuple[int, int, int, str]:
     """Order panes visually top-to-bottom, left-to-right within a window."""
-    try:
-        pane_num = int(p.pane_index)
-    except ValueError:
-        pane_num = 99999
-    return (p.pane_top, p.pane_left, pane_num, p.pane_id)
+    return (p.pane_top, p.pane_left, _int_or_big(p.pane_index), p.pane_id)
 
 
-def _pane_sort_key(p: live_sessions.LivePaneSession) -> tuple[str, int, int, int, int, str]:
-    try:
-        win_num = int(p.window_index)
-    except ValueError:
-        win_num = 99999
-    return (p.session_name, win_num, *_spatial_sort_key(p))
+def _live_sort_key(
+    p: live_sessions.LivePaneSession,
+    *,
+    origin_pane: str = "",
+    origin_window: str = "",
+    origin_session: str = "",
+) -> tuple[Any, ...]:
+    """Concentric tmux locality + urgency sort with self always last.
+
+    Tier 0: waiting (non-self) — origin window -> origin session -> other sessions
+    Tier 1: busy (non-self) — origin window -> origin session -> other sessions
+    Tier 2: origin window idle (non-self) — numeric pane_index
+    Tier 3: origin session, other windows idle — numeric window_index, pane_index
+    Tier 4: other sessions idle — natural session sort, window_index, pane_index
+    Tier 5: self (origin pane) — ALWAYS LAST
+    """
+    is_self = bool(origin_pane) and p.pane_id == origin_pane
+    in_win = bool(origin_window) and p.window_id == origin_window
+    in_sess = bool(origin_session) and p.session_name == origin_session
+    loc_rank = 0 if in_win else (1 if in_sess else 2)
+    sess_key = _natural_session_key(p.session_name)
+    win_num = _int_or_big(p.window_index)
+    pane_num = _int_or_big(p.pane_index)
+
+    if is_self:
+        return (5, 0, sess_key, win_num, pane_num, p.pane_id)
+    if p.activity == "waiting":
+        return (0, loc_rank, sess_key, win_num, pane_num, p.pane_id)
+    if p.activity == "busy":
+        return (1, loc_rank, sess_key, win_num, pane_num, p.pane_id)
+    if in_win:
+        return (2, 0, sess_key, win_num, pane_num, p.pane_id)
+    if in_sess:
+        return (3, 0, sess_key, win_num, pane_num, p.pane_id)
+    return (4, 0, sess_key, win_num, pane_num, p.pane_id)
+
+
+def _disk_sort_key(entry: Mapping[str, Any]) -> tuple[int, float, str]:
+    """Titled sessions newest-first (CLI & IDE unified); blank previews demoted."""
+    preview = tui_picker.display_text(entry.get("preview", ""))
+    has_empty = 1 if not preview else 0
+    mtime_ts = _parse_mtime(str(entry.get("mtime", "")))
+    return (has_empty, -mtime_ts, str(entry.get("session_id", "")))
+
+
+def compute_layout(columns: int) -> tuple[int, bool, str]:
+    """Decouple preview placement (`>=100` right vs `<100` down) from row density (`list_w >= 52`).
+
+    Returns `(list_width, is_compact_row, preview_window)`.
+    """
+    cols = max(44, columns)
+    if cols >= WIDE_THRESHOLD:
+        preview_w = max(20, int(cols * 0.44))
+        list_w = max(48, cols - preview_w - 4)
+        preview_window = "right:44%:wrap:border-left"
+    else:
+        list_w = max(36, cols - 4)
+        preview_window = "down:40%:wrap:border-top"
+    return list_w, (list_w < FULL_ROW_MIN_WIDTH), preview_window
+
+
+def compute_list_widths(columns: int) -> tuple[int, int]:
+    """Return `(primary_list_width, compact_fallback_width)` for a terminal of `columns`."""
+    list_w, _, _ = compute_layout(columns)
+    return list_w, max(36, min(list_w, 50))
+
+
+def _clip_coord_compact(coord: str, width: int = 11) -> str:
+    clean = tui_picker.display_text(coord)
+    if tui_picker.cell_width(clean) <= width:
+        return clean
+    if ":" in clean:
+        sess, rest = clean.rsplit(":", 1)
+        suffix = f":{rest}"
+        suffix_w = tui_picker.cell_width(suffix)
+        if suffix_w + 2 <= width:
+            prefix = tui_picker.cell(sess, width - suffix_w).rstrip()
+            return f"{prefix}{suffix}"
+    return tui_picker.cell(clean, width).rstrip()
+
+
+def _sanitize_field(text: str, *, keep_ansi: bool) -> str:
+    cleaned = text if keep_ansi else tui_picker.strip_ansi(text)
+    return (
+        cleaned.replace("\0", " ")
+        .replace("\x1f", " ")
+        .replace("\t", " ")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
+
+
+def _append_hidden_search(visible: str, search: str, pad_width: int) -> str:
+    if not search:
+        return visible
+    clean_search = tui_picker.display_text(search)
+    if not clean_search:
+        return visible
+    pad = max(2, pad_width - tui_picker.cell_width(visible))
+    reset = RESET if "\x1b" in visible else ""
+    return f"{visible}{reset}{' ' * pad}{clean_search}"
+
+
+def _live_state_col(
+    item: live_sessions.LivePaneSession,
+    *,
+    in_origin_window: bool,
+    is_origin_pane: bool,
+    color: bool,
+) -> str:
+    if item.activity in ACTIVITY_BADGES:
+        badge = ACTIVITY_BADGES[item.activity]
+        return badge if color else tui_picker.strip_ansi(badge)
+    if is_origin_pane:
+        return f"{DIM}·{RESET} " if color else "· "
+    if in_origin_window:
+        return f"{GREEN}•{RESET} " if color else "• "
+    return "  "
+
+
+def _disk_state_col(is_ide: bool, *, color: bool) -> str:
+    if is_ide:
+        return f"{MAGENTA}◆{RESET} " if color else "◆ "
+    return f"{DIM}○{RESET} " if color else "○ "
+
+
+def format_live_columns(
+    item: live_sessions.LivePaneSession,
+    *,
+    in_origin_window: bool,
+    is_origin_pane: bool,
+    list_width: int = 68,
+    compact: bool = False,
+    color: bool = True,
+) -> str:
+    """Render fixed-cell-width visible columns for a live tmux pane."""
+    is_ai = bool(item.agent or item.agent_alias)
+    tag = tui_picker.display_text(item.agent_alias or item.agent or item.current_command or "pane")
+    st_col = _live_state_col(
+        item,
+        in_origin_window=in_origin_window,
+        is_origin_pane=is_origin_pane,
+        color=color,
+    )
+    coord_text = tui_picker.display_text(item.coord)
+    wname = tui_picker.display_text(item.window_name)
+    raw_title = tui_picker.display_text(item.title)
+    tail = Path(item.cwd).name if item.cwd else ""
+
+    if compact:
+        where_w, tool_w = 11, 6
+        title_w = max(8, list_width - (2 + where_w + 1 + tool_w + 2))
+        where_col = tui_picker.cell(_clip_coord_compact(coord_text, where_w), where_w)
+        if is_origin_pane:
+            if raw_title:
+                title_src = f"(self) {raw_title}"
+            else:
+                title_src = f"{DIM}(self){RESET}" if color else "(self)"
+        elif raw_title:
+            title_src = raw_title
+        else:
+            fallback = tail or item.current_command or "untitled"
+            title_src = f"{DIM}({fallback}){RESET}" if color else f"({fallback})"
+        sep_wt = " "
+    else:
+        where_w, tool_w = 20, 7
+        title_w = max(10, list_width - (2 + where_w + 2 + tool_w + 2))
+        coord_w = tui_picker.cell_width(coord_text)
+        rem = where_w - coord_w - 1
+        self_in_title = False
+        if is_origin_pane:
+            if rem >= 6:
+                where_raw = f"{coord_text} {DIM}(self){RESET}" if color else f"{coord_text} (self)"
+            else:
+                where_raw = coord_text
+                self_in_title = True
+        elif wname and rem >= 5:
+            wstub = tui_picker.cell(wname, rem).rstrip()
+            where_raw = f"{coord_text} {DIM}{wstub}{RESET}" if color else f"{coord_text} {wstub}"
+        else:
+            where_raw = coord_text
+        where_col = tui_picker.cell(where_raw, where_w)
+        if self_in_title:
+            if raw_title:
+                title_src = f"(self) {raw_title}"
+            else:
+                title_src = f"{DIM}(self){RESET}" if color else "(self)"
+        elif raw_title:
+            title_src = raw_title
+        else:
+            fallback = tail or item.current_command or "untitled"
+            title_src = f"{DIM}({fallback}){RESET}" if color else f"({fallback})"
+        sep_wt = "  "
+
+    if color:
+        if is_ai:
+            colour = AGENT_COLOURS.get(tag, CYAN)
+            tool_styled = f"{colour}{tag}{RESET}"
+        else:
+            tool_styled = f"{DIM}{tag}{RESET}"
+    else:
+        tool_styled = tag
+    tool_col = tui_picker.cell(tool_styled, tool_w)
+    title_col = tui_picker.cell(title_src, title_w)
+    return f"{st_col}{where_col}{sep_wt}{tool_col}  {title_col}"
+
+
+def format_disk_columns(
+    entry: Mapping[str, Any],
+    now_ts: float,
+    *,
+    list_width: int = 68,
+    compact: bool = False,
+    show_closed_prefix: bool = True,
+    color: bool = True,
+) -> str:
+    """Render fixed-cell-width visible columns for a closed disk or IDE session."""
+    raw_agent = str(entry.get("agent", ""))
+    tag = tui_picker.display_text(live_sessions.DISPLAY_AGENT.get(raw_agent, raw_agent) or "session")
+    sid = str(entry.get("session_id", ""))
+    is_ide = sid.startswith("ide/")
+    age = _short_age(str(entry.get("mtime", "")), now_ts)
+    st_col = _disk_state_col(is_ide, color=color)
+
+    if compact:
+        where_w, tool_w = 11, 6
+        title_w = max(8, list_width - (2 + where_w + 1 + tool_w + 2))
+        where_plain = f"IDE {age}" if is_ide else f"{age} ago"
+        where_styled = (
+            f"{MAGENTA}IDE{RESET} {DIM}{age}{RESET}" if (is_ide and color)
+            else (f"{DIM}{where_plain}{RESET}" if color else where_plain)
+        )
+        sep_wt = " "
+    else:
+        where_w, tool_w = 20, 7
+        title_w = max(10, list_width - (2 + where_w + 2 + tool_w + 2))
+        if is_ide:
+            where_styled = (
+                f"{MAGENTA}IDE{RESET} {DIM}· {age} ago{RESET}"
+                if color
+                else f"IDE · {age} ago"
+            )
+        else:
+            where_plain = f"closed · {age} ago" if show_closed_prefix else f"{age} ago"
+            where_styled = f"{DIM}{where_plain}{RESET}" if color else where_plain
+        sep_wt = "  "
+
+    where_col = tui_picker.cell(where_styled, where_w)
+    if color:
+        colour = AGENT_COLOURS.get(tag, CYAN)
+        tool_styled = f"{colour}{tag}{RESET}"
+    else:
+        tool_styled = tag
+    tool_col = tui_picker.cell(tool_styled, tool_w)
+
+    preview = tui_picker.display_text(str(entry.get("preview", "")))
+    if preview:
+        title_src = preview
+    else:
+        untitled = f"(untitled · {_short_sid(sid)})"
+        title_src = f"{DIM}{untitled}{RESET}" if color else untitled
+    title_col = tui_picker.cell(title_src, title_w)
+    return f"{st_col}{where_col}{sep_wt}{tool_col}  {title_col}"
+
+
+def _live_search_tokens(
+    item: live_sessions.LivePaneSession,
+    *,
+    in_origin_window: bool,
+    is_origin_pane: bool,
+) -> str:
+    tokens: list[str] = [
+        item.coord,
+        item.pane_id,
+        item.session_name,
+        item.window_name,
+        f"{item.window_index}.{item.pane_index}",
+        item.agent,
+        item.agent_alias,
+        item.current_command,
+        item.title,
+        item.pane_title,
+        item.cwd,
+        item.session_id,
+    ]
+    if item.agent_alias and item.session_id:
+        tokens.append(f"{item.agent_alias}:{item.session_id}")
+    if item.activity == "waiting":
+        tokens.append("waiting needs-input active")
+    elif item.activity == "busy":
+        tokens.append("busy running active")
+    else:
+        tokens.append("idle")
+    if is_origin_pane:
+        tokens.append("self current")
+    if in_origin_window:
+        tokens.append("here window sibling")
+    tokens.append("live pane ai" if (item.agent or item.agent_alias) else "live pane shell")
+    return " ".join(tok for tok in tokens if tok)
+
+
+def _disk_search_tokens(entry: Mapping[str, Any], tag: str, loc_tag: str) -> str:
+    raw_agent = str(entry.get("agent", ""))
+    sid = str(entry.get("session_id", ""))
+    preview = str(entry.get("preview", ""))
+    is_ide = sid.startswith("ide/")
+    tokens = [
+        raw_agent,
+        tag,
+        sid,
+        f"{tag}:{sid}" if (tag and sid) else "",
+        preview,
+        loc_tag,
+        "history disk ide antigravity" if is_ide else "history disk closed resume",
+    ]
+    return " ".join(tok for tok in tokens if tok)
 
 
 def format_live_row(
@@ -106,49 +482,323 @@ def format_live_row(
     *,
     in_origin_window: bool,
     is_origin_pane: bool,
+    list_width: int = 68,
+    compact_width: int = 50,
+    primary_compact: bool = False,
+    pad_width: int = tui_picker.SEARCH_PAD_WIDTH,
+    color: bool = True,
 ) -> str:
-    tag = item.agent_alias or item.agent or item.current_command
-    colour = AGENT_COLOURS.get(tag, CYAN)
-    if in_origin_window:
-        marker = f"{DIM}·{RESET}" if is_origin_pane else f"{GREEN}★{RESET}"
-        loc = f".{item.pane_index}" + (" (self)" if is_origin_pane else "")
-        loc_col = f"{loc:<11}"
-    else:
-        marker = f"{CYAN}●{RESET}"
-        wlabel = _clip(item.window_name, 14)
-        loc_raw = f"{item.coord} [{wlabel}]" if wlabel else item.coord
-        loc_col = f"{loc_raw:<24}"
+    tag = item.agent_alias or item.agent or item.current_command or "pane"
+    wide_vis = _sanitize_field(
+        format_live_columns(
+            item,
+            in_origin_window=in_origin_window,
+            is_origin_pane=is_origin_pane,
+            list_width=list_width,
+            compact=primary_compact,
+            color=color,
+        ),
+        keep_ansi=color,
+    )
+    compact_vis = _sanitize_field(
+        format_live_columns(
+            item,
+            in_origin_window=in_origin_window,
+            is_origin_pane=is_origin_pane,
+            list_width=compact_width,
+            compact=True,
+            color=color,
+        ),
+        keep_ansi=color,
+    )
+    search = _live_search_tokens(
+        item,
+        in_origin_window=in_origin_window,
+        is_origin_pane=is_origin_pane,
+    )
+    wide_field = _append_hidden_search(wide_vis, search, pad_width)
+    compact_field = _append_hidden_search(compact_vis, search, pad_width)
+    return "\t".join((
+        "live",
+        _sanitize_field(item.pane_id, keep_ansi=False),
+        _sanitize_field(tag, keep_ansi=False),
+        _sanitize_field(item.session_id, keep_ansi=False),
+        _sanitize_field(item.coord, keep_ansi=False),
+        wide_field,
+        compact_field,
+    ))
 
-    title = _clip(item.title, 48)
-    if not title:
-        tail = Path(item.cwd).name if item.cwd else ""
-        title = f"{DIM}({tail or 'untitled'}){RESET}"
-    short_sid = item.session_id[:8] if item.session_id else "no-sid"
-    badge = ACTIVITY_BADGES.get(item.activity, "")
-    display = f"{marker} {badge}{loc_col}  {colour}{tag:<6}{RESET}  {title}  {DIM}{short_sid}{RESET}"
-    return "\t".join(("live", item.pane_id, tag, item.session_id, item.coord, display))
 
-
-def format_disk_row(entry: dict[str, Any], now_ts: float) -> str:
+def format_disk_row(
+    entry: Mapping[str, Any],
+    now_ts: float,
+    *,
+    list_width: int = 68,
+    compact_width: int = 50,
+    primary_compact: bool = False,
+    show_closed_prefix: bool = True,
+    pad_width: int = tui_picker.SEARCH_PAD_WIDTH,
+    color: bool = True,
+) -> str:
     raw_agent = str(entry.get("agent", ""))
-    tag = live_sessions.DISPLAY_AGENT.get(raw_agent, raw_agent)
+    tag = live_sessions.DISPLAY_AGENT.get(raw_agent, raw_agent) or "session"
     sid = str(entry.get("session_id", ""))
-    colour = AGENT_COLOURS.get(tag, CYAN)
     is_ide = sid.startswith("ide/")
     age = _short_age(str(entry.get("mtime", "")), now_ts)
-    if is_ide:
-        marker = f"{MAGENTA}◆{RESET}"
-        loc_col = f"{'IDE · ' + age:<24}"
-        loc_tag = "IDE"
-    else:
-        marker = f"{DIM}○{RESET}"
-        loc_col = f"{age + ' ago':<24}"
-        loc_tag = f"{age} ago"
+    loc_tag = f"IDE · {age}" if is_ide else f"{age} ago"
 
-    preview = _clip(str(entry.get("preview", "")), 48) or f"{DIM}(no preview){RESET}"
-    short_sid = sid.removeprefix("ide/")[:8]
-    display = f"{marker} {loc_col}  {colour}{tag:<6}{RESET}  {preview}  {DIM}{short_sid}{RESET}"
-    return "\t".join(("disk", "-", tag, sid, loc_tag, display))
+    wide_vis = _sanitize_field(
+        format_disk_columns(
+            entry,
+            now_ts,
+            list_width=list_width,
+            compact=primary_compact,
+            show_closed_prefix=show_closed_prefix,
+            color=color,
+        ),
+        keep_ansi=color,
+    )
+    compact_vis = _sanitize_field(
+        format_disk_columns(
+            entry,
+            now_ts,
+            list_width=compact_width,
+            compact=True,
+            show_closed_prefix=show_closed_prefix,
+            color=color,
+        ),
+        keep_ansi=color,
+    )
+    search = _disk_search_tokens(entry, tag, loc_tag)
+    wide_field = _append_hidden_search(wide_vis, search, pad_width)
+    compact_field = _append_hidden_search(compact_vis, search, pad_width)
+    return "\t".join((
+        "disk",
+        "-",
+        _sanitize_field(tag, keep_ansi=False),
+        _sanitize_field(sid, keep_ansi=False),
+        _sanitize_field(loc_tag, keep_ansi=False),
+        wide_field,
+        compact_field,
+    ))
+
+
+def format_header_row(
+    tab: str = "live",
+    *,
+    list_width: int = 68,
+    compact_width: int = 50,
+    primary_compact: bool = False,
+    color: bool = True,
+) -> str:
+    if tab == "history":
+        wide_where, comp_where = "AGE / SOURCE", "AGE"
+    elif tab == "all":
+        wide_where, comp_where = "PANE / SOURCE", "WHERE"
+    else:
+        wide_where, comp_where = "PANE / WINDOW", "PANE"
+
+    if primary_compact:
+        wide_title_w = max(8, list_width - 22)
+        wide_plain = (
+            f"  {tui_picker.cell(comp_where, 11)} "
+            f"{tui_picker.cell('TOOL', 6)}  "
+            f"{tui_picker.cell('TITLE', wide_title_w)}"
+        )
+    else:
+        wide_title_w = max(10, list_width - 33)
+        wide_plain = (
+            f"  {tui_picker.cell(wide_where, 20)}  "
+            f"{tui_picker.cell('TOOL', 7)}  "
+            f"{tui_picker.cell('TITLE', wide_title_w)}"
+        )
+    comp_title_w = max(8, compact_width - 22)
+    comp_plain = (
+        f"  {tui_picker.cell(comp_where, 11)} "
+        f"{tui_picker.cell('TOOL', 6)}  "
+        f"{tui_picker.cell('TITLE', comp_title_w)}"
+    )
+    wide_disp = f"{DIM}{wide_plain}{RESET}" if color else wide_plain
+    comp_disp = f"{DIM}{comp_plain}{RESET}" if color else comp_plain
+    return "\t".join(("hdr", "-", "", "", "", wide_disp, comp_disp))
+
+
+def format_tab_bar(
+    active_tab: str,
+    *,
+    live_count: int,
+    active_count: int,
+    history_count: int | None,
+    columns: int,
+    color: bool = True,
+) -> str:
+    compact_tabs = columns < 66
+    all_count = (live_count + history_count) if history_count is not None else None
+    counts: dict[str, str | None] = {
+        "live": str(live_count),
+        "active": str(active_count),
+        "history": None if history_count is None else str(history_count),
+        "all": None if all_count is None else str(all_count),
+    }
+    parts: list[str] = []
+    for key, num, label in TAB_META:
+        is_curr = key == active_tab
+        if compact_tabs:
+            tok = f"[{num}:{label}]" if is_curr else f"{num}:{label}"
+        else:
+            cnt = counts[key]
+            body = f"{num} {label} {cnt}" if cnt is not None else f"{num} {label}"
+            tok = f"[{body}]" if is_curr else body
+        if color:
+            if is_curr:
+                parts.append(f"\033[1;34m{tok}{RESET}")
+            elif key == "active" and active_count > 0:
+                parts.append(f"\033[1;33m{tok}{RESET}")
+            else:
+                parts.append(f"{DIM}{tok}{RESET}")
+        else:
+            parts.append(tok)
+    sep = " " if compact_tabs else "  "
+    return sep.join(parts)
+
+
+def compute_footer_budget(columns: int) -> int:
+    """Return usable visible cell width for the fzf footer (lives inside the list pane)."""
+    cols = max(44, columns)
+    if cols >= WIDE_THRESHOLD:
+        preview_w = max(20, int(cols * 0.44))
+        return max(36, cols - preview_w - 3)
+    return max(34, cols - 3)
+
+
+def format_footer(
+    *,
+    kind: str,
+    sid: str,
+    select_count: int,
+    raw_mode: bool,
+    has_query: bool,
+    columns: int,
+    is_self: bool = False,
+    degraded: bool = False,
+    armed_banner: str = "",
+    notice: str = "",
+    color: bool = True,
+) -> str:
+    budget = compute_footer_budget(columns)
+    if armed_banner:
+        fitted = (
+            tui_picker.cell(armed_banner, budget).rstrip()
+            if tui_picker.cell_width(armed_banner) > budget
+            else armed_banner
+        )
+        return f"\033[1;31m{fitted}{RESET}" if color else fitted
+    if notice:
+        fitted = (
+            tui_picker.cell(notice, budget).rstrip()
+            if tui_picker.cell_width(notice) > budget
+            else notice
+        )
+        return f"\033[1;33m{fitted}{RESET}" if color else fitted
+
+    raw_lbl = "Ref" if raw_mode else "Raw"
+
+    def _pick(*candidates: str) -> str:
+        chosen = ""
+        for cand in candidates:
+            if tui_picker.cell_width(cand) <= budget:
+                chosen = cand
+                break
+        if not chosen:
+            chosen = tui_picker.cell(candidates[-1], budget).rstrip()
+        return f"{DIM}{chosen}{RESET}" if color else chosen
+
+    if select_count > 0:
+        mode = "raw sid" if raw_mode else "agent:sid"
+        return _pick(
+            f"✓ {select_count} selected · Enter Inject ({mode}) · ^Y Copy · ^F {raw_lbl} · Esc Clear",
+            f"✓ {select_count} selected · Enter Inject ({mode}) · ^Y Copy · ^F {raw_lbl} · Esc",
+            f"✓ {select_count} sel · Enter Inject ({mode}) · ^Y Copy · Esc Clear",
+            f"✓ {select_count} sel · Enter Inject · ^Y Copy · Esc Clear",
+        )
+
+    tail_full = "Esc Clear · ^C Quit" if has_query else "Esc"
+    tail_short = "Esc Clear" if has_query else "Esc"
+
+    if not kind or kind == "hdr":
+        if degraded:
+            return _pick(
+                f"No matches · Alt+1..4 Switch tab · {tail_full}",
+                f"No matches · Alt+1..4 · {tail_short}",
+            )
+        return _pick(
+            f"No matches · Alt+1..4 Switch tab · {tail_full}",
+            f"No matches · ^T Tab · {tail_short}",
+        )
+
+    if kind == "disk":
+        if sid.startswith("ide/"):
+            return _pick(
+                f"Enter Copy IDE ref · ^O Inject · ^F {raw_lbl} · Tab Multi · {tail_full}",
+                f"Enter Copy IDE · ^O Inject · ^F {raw_lbl} · {tail_short}",
+                f"Enter Copy IDE · ^O Inject · {tail_short}",
+            )
+        return _pick(
+            f"Enter Resume · ^O Inject · ^Y Copy · Tab Multi · ^F {raw_lbl} · {tail_full}",
+            f"Enter Resume · ^O Inject · ^Y Copy · ^F {raw_lbl} · {tail_short}",
+            f"Enter Resume · ^O Inject · ^Y Copy · {tail_short}",
+        )
+
+    # kind == "live"
+    if is_self:
+        if sid:
+            if raw_mode:
+                return _pick(
+                    f"Enter Close · ^Y Copy (raw) · ^O Inject (raw) · ^F Ref · {tail_full}",
+                    f"Enter Close · ^Y Copy (raw) · ^O Inject · ^F Ref · {tail_short}",
+                    f"Enter Close · ^Y Copy · ^O Inject · {tail_short}",
+                )
+            return _pick(
+                f"Enter Close · ^Y Copy · ^O Inject · ^F {raw_lbl} · ^/ Preview · {tail_full}",
+                f"Enter Close · ^Y Copy · ^O Inject · ^F {raw_lbl} · {tail_full}",
+                f"Enter Close · ^Y Copy · ^O Inject · {tail_short}",
+            )
+        return _pick(
+            f"Enter Close · ^Y Copy coord · ^/ Preview · {tail_full}",
+            f"Enter Close · ^Y Copy coord · {tail_full}",
+            f"Enter Close · ^Y Copy coord · {tail_short}",
+        )
+
+    if not sid:
+        if degraded:
+            return _pick(
+                f"Enter Jump · ^Y Copy coord · ^/ Preview · {tail_full}",
+                f"Enter Jump · ^Y Copy coord · {tail_short}",
+            )
+        return _pick(
+            f"Enter Jump · ^Y Copy coord · ^X Close · ^/ Preview · {tail_full}",
+            f"Enter Jump · ^Y Copy coord · ^X Close · {tail_full}",
+            f"Enter Jump · ^Y Copy coord · {tail_short}",
+        )
+
+    if raw_mode:
+        return _pick(
+            f"Enter Jump · ^O Inject (raw) · ^Y Copy (raw) · ^F Ref · Tab Multi · {tail_full}",
+            f"Enter Jump · ^O Inject (raw) · ^Y Copy · ^F Ref · {tail_full}",
+            f"Enter Jump · ^O Inject (raw) · ^Y Copy · {tail_short}",
+        )
+    if degraded:
+        return _pick(
+            f"Enter Jump · ^O Inject · ^Y Copy · Tab Multi · ^/ Preview · {tail_full}",
+            f"Enter Jump · ^O Inject · ^Y Copy · Tab · ^/ · {tail_full}",
+            f"Enter Jump · ^O Inject · ^Y Copy · {tail_short}",
+        )
+    return _pick(
+        f"Enter Jump · ^O Inject · ^Y Copy · Tab Multi · ^X Close · ^/ Preview · {tail_full}",
+        f"Enter Jump · ^O Inject · ^Y Copy · Tab · ^X Close · ^/ · {tail_full}",
+        f"Enter Jump · ^O Inject · ^Y Copy · ^X Close · {tail_full}",
+        f"Enter Jump · ^O Inject · ^Y Copy · ^T Tab · {tail_short}",
+    )
 
 
 def format_injection_payload(rows: list[list[str]], *, raw: bool = False) -> str:
@@ -188,27 +838,32 @@ def format_copy_payload(rows: list[list[str]], *, raw: bool = False) -> str:
     return "\n".join(refs)
 
 
-def _tmux_run(env: dict[str, str], *args: str, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
-    cmd = [*live_sessions._tmux_command(env), *args]
+def _tmux_run(
+    env: Mapping[str, str],
+    *args: str,
+    input_text: str | None = None,
+    timeout: float = 3.0,
+) -> subprocess.CompletedProcess[str]:
+    cmd = [*live_sessions._tmux_command(dict(env)), *args]
     return subprocess.run(
         cmd,
         input=input_text,
         capture_output=True,
         text=True,
-        env=env,
-        timeout=3,
+        env=dict(env),
+        timeout=timeout,
         check=False,
     )
 
 
-def _display_message(env: dict[str, str], text: str) -> None:
+def _display_message(env: Mapping[str, str], text: str) -> None:
     try:
         _tmux_run(env, "display-message", "--", text)
     except (OSError, subprocess.SubprocessError):
         pass
 
 
-def inject_into_pane(origin_pane: str, text: str, env: dict[str, str]) -> bool:
+def inject_into_pane(origin_pane: str, text: str, env: Mapping[str, str]) -> bool:
     """Safely inject text into origin_pane via a transient named tmux buffer (-p -d)."""
     if not origin_pane or not text:
         return False
@@ -230,7 +885,7 @@ def inject_into_pane(origin_pane: str, text: str, env: dict[str, str]) -> bool:
     return True
 
 
-def jump_to_pane(pane_id: str, env: dict[str, str]) -> bool:
+def jump_to_pane(pane_id: str, env: Mapping[str, str]) -> bool:
     if not pane_id or pane_id == "-" or not pane_id.startswith("%"):
         return False
     probe = _tmux_run(env, "display-message", "-p", "-t", pane_id, "#{session_name}\t#{window_id}")
@@ -245,47 +900,94 @@ def jump_to_pane(pane_id: str, env: dict[str, str]) -> bool:
     return _tmux_run(env, "select-pane", "-t", pane_id).returncode == 0
 
 
+def _valid_resume_sid(sid: str) -> bool:
+    if not sid or not sid.strip() or sid.startswith("-"):
+        return False
+    return not any(ord(ch) < 32 or ord(ch) == 127 for ch in sid)
+
+
+def _find_origin_session(
+    panes: list[live_sessions.LivePaneSession],
+    origin_pane: str,
+    origin_window: str,
+) -> str:
+    for p in panes:
+        if origin_pane and p.pane_id == origin_pane:
+            return p.session_name
+    for p in panes:
+        if origin_window and p.window_id == origin_window:
+            return p.session_name
+    return ""
+
+
+def _sort_live_panes(
+    panes: list[live_sessions.LivePaneSession],
+    *,
+    origin_pane: str,
+    origin_window: str,
+) -> list[live_sessions.LivePaneSession]:
+    origin_session = _find_origin_session(panes, origin_pane, origin_window)
+    return sorted(
+        panes,
+        key=lambda p: _live_sort_key(
+            p,
+            origin_pane=origin_pane,
+            origin_window=origin_window,
+            origin_session=origin_session,
+        ),
+    )
+
+
+def _load_disk_entries(
+    live_panes: list[live_sessions.LivePaneSession],
+    env: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    days = int(env.get("AIPANE_PICKER_RECENT_DAYS", "7") or "7")
+    limit = int(env.get("AIPANE_PICKER_RECENT_LIMIT", "50") or "50")
+    home_str = env.get("HOME")
+    home_path = Path(home_str).expanduser() if home_str else None
+    seen_live: set[tuple[str, str]] = {
+        (p.agent, p.session_id) for p in live_panes if p.agent and p.session_id
+    }
+    recent = agent_sessions.list_sessions(days=days, limit=limit, home=home_path).get("sessions", [])
+    deduped = [
+        entry
+        for entry in recent
+        if (str(entry.get("agent", "")), str(entry.get("session_id", ""))) not in seen_live
+    ]
+    deduped.sort(key=_disk_sort_key)
+    return deduped
+
+
 def _stream_candidates(
     stream,
     *,
     origin_pane: str,
     origin_window: str,
-    env: dict[str, str],
+    env: Mapping[str, str],
     include_disk: bool,
 ) -> None:
-    seen_live: set[tuple[str, str]] = set()
+    """Stream sorted live panes (and optionally deduped disk sessions) to stream."""
+    use_color = tui_picker.color_enabled(env)
     try:
-        live = live_sessions.list_live_panes(only_agents=True, environment=env)
-        visible = [item for item in live if item.session_id or item.activity]
-        visible.sort(key=lambda p: (
-            {"waiting": 0, "busy": 1}.get(p.activity, 2),
-            p.window_id != origin_window,
-            _pane_sort_key(p),
-        ))
-        for item in visible:
-            if item.session_id:
-                seen_live.add((item.agent, item.session_id))
-            stream.write(format_live_row(item, in_origin_window=item.window_id == origin_window,
-                                         is_origin_pane=item.pane_id == origin_pane) + "\n")
+        live = live_sessions.list_live_panes(only_agents=False, environment=env)
+        ordered_live = _sort_live_panes(live, origin_pane=origin_pane, origin_window=origin_window)
+        for item in ordered_live:
+            stream.write(
+                format_live_row(
+                    item,
+                    in_origin_window=(bool(origin_window) and item.window_id == origin_window),
+                    is_origin_pane=(bool(origin_pane) and item.pane_id == origin_pane),
+                    color=use_color,
+                )
+                + "\n"
+            )
         stream.flush()
 
         if include_disk:
-            days = int(env.get("AIPANE_PICKER_RECENT_DAYS", "7") or "7")
-            limit = int(env.get("AIPANE_PICKER_RECENT_LIMIT", "50") or "50")
-            recent = agent_sessions.list_sessions(days=days, limit=limit).get("sessions", [])
             now_ts = time.time()
-            ide_rows: list[dict[str, Any]] = []
-            closed_rows: list[dict[str, Any]] = []
-            for entry in recent:
-                key = (str(entry.get("agent", "")), str(entry.get("session_id", "")))
-                if key in seen_live:
-                    continue
-                if str(entry.get("session_id", "")).startswith("ide/"):
-                    ide_rows.append(entry)
-                else:
-                    closed_rows.append(entry)
-            for entry in [*ide_rows, *closed_rows]:
-                stream.write(format_disk_row(entry, now_ts) + "\n")
+            for entry in _load_disk_entries(ordered_live, env):
+                stream.write(format_disk_row(entry, now_ts, color=use_color) + "\n")
             stream.flush()
     except (BrokenPipeError, OSError):
         pass
@@ -294,6 +996,1281 @@ def _stream_candidates(
             stream.close()
         except OSError:
             pass
+
+
+def _parse_fzf_output(stdout_text: str) -> tuple[str, list[list[str]]]:
+    """Parse fzf output supporting both print(...) action tags and legacy --expect lines."""
+    lines = stdout_text.splitlines()
+    if not lines:
+        return "", []
+    first = lines[0].strip()
+    if first in ("enter", "inject", "copy", "jump"):
+        action = first
+        raw_rows = lines[1:]
+    elif first == "":
+        action = "enter"
+        raw_rows = lines[1:]
+    elif first in ("ctrl-o", "alt-enter"):
+        action = "inject"
+        raw_rows = lines[1:]
+    elif first == "ctrl-y":
+        action = "copy"
+        raw_rows = lines[1:]
+    elif first == "ctrl-g":
+        action = "jump"
+        raw_rows = lines[1:]
+    else:
+        action = "enter"
+        raw_rows = lines
+
+    rows = [line.split("\t") for line in raw_rows if line.strip()]
+    rows = [row for row in rows if row and row[0] != "hdr"]
+    return action, rows
+
+
+def resume_disk_session(
+    tag: str,
+    sid: str,
+    *,
+    origin_pane: str,
+    origin_window: str,
+    origin_cwd: str,
+    disk_path: Path | None,
+    raw_mode: bool,
+    env: Mapping[str, str],
+) -> int:
+    """Resume a closed CLI session in a new tmux window with single-writer race guard."""
+    canonical_agent = live_sessions.CANONICAL_AGENT.get(tag.lower(), tag.lower())
+    tool_key = RESUME_TOOL_KEYS.get(canonical_agent) or RESUME_TOOL_KEYS.get(tag.lower())
+    ref_text = sid if raw_mode else (f"{tag}:{sid}" if tag else sid)
+
+    if sid.startswith("ide/"):
+        sinks = live_sessions.copy_text_to_clipboard(ref_text, environment=env)
+        if sinks:
+            _display_message(env, f"Copied {ref_text} (Antigravity IDE sessions cannot resume in tmux)")
+            return 0
+        _display_message(env, "Session picker: clipboard copy failed")
+        return 1
+
+    if not tool_key or not _valid_resume_sid(sid):
+        sinks = live_sessions.copy_text_to_clipboard(ref_text, environment=env)
+        if sinks:
+            _display_message(env, f"Copied {ref_text} (cannot CLI-resume {tag or 'session'})")
+            return 0
+        _display_message(env, f"Cannot resume {tag or 'session'} session in tmux")
+        return 1
+
+    # Single-writer race guard: if this session is already running live, jump instead.
+    try:
+        fresh_live = live_sessions.list_live_panes(only_agents=True, environment=env)
+        for pane in fresh_live:
+            if pane.agent == canonical_agent and pane.session_id == sid:
+                if jump_to_pane(pane.pane_id, env):
+                    _display_message(env, f"Session already live at {pane.coord}; jumped instead")
+                    return 0
+    except Exception:
+        pass
+
+    # Lazily resolve workspace cwd for this single session.
+    home_str = env.get("HOME") or str(Path.home())
+    home_path = Path(home_str).expanduser()
+    resolved_cwd = agent_sessions.resolve_session_cwd(
+        canonical_agent,
+        sid,
+        path=disk_path,
+        home=home_path,
+        environment=dict(env),
+    )
+
+    cwd_note = ""
+    launch_cwd = ""
+    if resolved_cwd and Path(resolved_cwd).is_dir():
+        launch_cwd = resolved_cwd
+    else:
+        fallback_origin = origin_cwd
+        if not fallback_origin and origin_pane:
+            probe = _tmux_run(env, "display-message", "-p", "-t", origin_pane, "#{pane_current_path}")
+            if probe.returncode == 0:
+                fallback_origin = probe.stdout.strip()
+        if fallback_origin and Path(fallback_origin).is_dir():
+            launch_cwd = fallback_origin
+            cwd_note = " (original dir unavailable; opened in current dir)" if resolved_cwd else " (opened in current dir)"
+        else:
+            launch_cwd = str(home_path) if home_path.is_dir() else "/"
+            cwd_note = " (opened in ~)"
+
+    resume_bin = ROOT / "bin" / "aipane-resume"
+    cmd_str = f"{shlex.quote(str(resume_bin))} {shlex.quote(tool_key)} {shlex.quote(sid)}"
+    shell_cmd = (
+        f"{cmd_str}; rc=$?; "
+        "if [ $rc -ne 0 ]; then "
+        "printf '\\n[aipane-resume exited %s — press Enter to close]\\n' \"$rc\"; "
+        "read -r _; fi"
+    )
+
+    tmux_args: list[str] = ["new-window", "-P", "-F", "#{session_name}\t#{window_id}"]
+    if origin_window:
+        tmux_args.extend(["-a", "-t", origin_window])
+    tmux_args.extend(["-c", launch_cwd])
+
+    # Propagate explicit overrides (e.g. AIPANE_*_LAUNCH_CMD, custom HOME/store roots).
+    forward_prefixes = ("AIPANE_",)
+    forward_keys = {
+        "HOME",
+        "CODEX_HOME",
+        "GROK_HOME",
+        "DSH_TUI_SESSION_ROOT",
+        "KIMI_CODE_HOME",
+        "KIMI_HOME",
+        "MINIMAX_DATA_DIR",
+        "MAVIS_DATA_DIR",
+    }
+    for key, val in env.items():
+        if key in forward_keys or (key.startswith(forward_prefixes) and not key.startswith("AIPANE_PICKER_")):
+            tmux_args.extend(["-e", f"{key}={val}"])
+
+    tmux_args.extend(["zsh", "-ic", shell_cmd])
+    created = _tmux_run(env, *tmux_args)
+    if created.returncode == 0:
+        out_fields = created.stdout.strip().split("\t")
+        if len(out_fields) == 2:
+            _tmux_run(env, "switch-client", "-t", out_fields[0])
+            _tmux_run(env, "select-window", "-t", out_fields[1])
+        _display_message(env, f"Resuming {tag}:{_short_sid(sid)} in new window{cwd_note}")
+        return 0
+
+    sinks = live_sessions.copy_text_to_clipboard(ref_text, environment=env)
+    if sinks:
+        _display_message(env, f"Resume launch failed; copied {ref_text} to clipboard")
+        return 0
+    _display_message(env, f"Session picker: failed to resume {tag}:{_short_sid(sid)}")
+    return 1
+
+
+def _tail_visual_lines(raw_lines: list[str], width: int, budget: int) -> list[str]:
+    """Select trailing lines fitting within `budget` wrapped visual rows at `width`."""
+    if not raw_lines or budget <= 0:
+        return []
+    if width <= 0:
+        return raw_lines[-budget:]
+    picked: list[str] = []
+    used = 0
+    for line in reversed(raw_lines):
+        vis_w = tui_picker.cell_width(line)
+        rows = max(1, (vis_w + width - 1) // width)
+        if picked and used + rows > budget:
+            break
+        picked.append(line)
+        used += rows
+        if used >= budget:
+            break
+    picked.reverse()
+    return picked
+
+
+class SessionPickerServer:
+    """Thread-safe in-process PickerServer handler for tmux-session-picker."""
+
+    def __init__(
+        self,
+        *,
+        origin_pane: str,
+        origin_window: str,
+        env: Mapping[str, str],
+        include_disk: bool,
+        columns: int,
+        records_file: Path,
+        raw_flag: Path,
+    ) -> None:
+        self.origin_pane = origin_pane
+        self.origin_window = origin_window
+        self.env = dict(env)
+        self.include_disk = include_disk
+        self.use_color = tui_picker.color_enabled(self.env)
+        self.columns = max(44, columns)
+        self.records_file = records_file
+        self.empty_preview_file = records_file.with_name("e")
+        self.raw_flag = raw_flag
+
+        self._lock = threading.RLock()
+        self._records_lock = threading.Lock()
+        self.active_tab = "live"
+        self.raw_mode = False
+        self.armed_kill_pane = ""
+
+        self.live_panes: list[live_sessions.LivePaneSession] = []
+        self.live_by_id: dict[str, live_sessions.LivePaneSession] = {}
+        self.disk_entries: list[dict[str, Any]] = []
+        self.disk_by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        self.disk_by_sid: dict[str, dict[str, Any]] = {}
+        self.disk_ready = threading.Event()
+        self._header_disk_synced = not include_disk
+        self._disk_preview_cache: OrderedDict[tuple[str, str, int, int], str] = OrderedDict()
+
+        self.refresh_live()
+        if not include_disk:
+            self.disk_ready.set()
+
+    def start_background_warm(self) -> threading.Thread | None:
+        if not self.include_disk:
+            return None
+
+        def _worker() -> None:
+            try:
+                with self._lock:
+                    live_snap = list(self.live_panes)
+                entries = _load_disk_entries(live_snap, self.env)
+                self._set_disk_entries(entries)
+            except Exception:
+                self._set_disk_entries([])
+
+        th = threading.Thread(target=_worker, daemon=True)
+        th.start()
+        return th
+
+    def _set_disk_entries(self, entries: list[dict[str, Any]]) -> None:
+        by_key: dict[tuple[str, str], dict[str, Any]] = {}
+        by_sid: dict[str, dict[str, Any]] = {}
+        for entry in entries:
+            raw_agent = str(entry.get("agent", ""))
+            tag = live_sessions.DISPLAY_AGENT.get(raw_agent, raw_agent)
+            sid = str(entry.get("session_id", ""))
+            if sid:
+                by_key[(tag, sid)] = entry
+                by_key[(raw_agent, sid)] = entry
+                by_sid.setdefault(sid, entry)
+        with self._lock:
+            self.disk_entries = list(entries)
+            self.disk_by_key = by_key
+            self.disk_by_sid = by_sid
+            self.disk_ready.set()
+
+    def refresh_live(self) -> None:
+        live = live_sessions.list_live_panes(only_agents=False, environment=self.env)
+        ordered = _sort_live_panes(live, origin_pane=self.origin_pane, origin_window=self.origin_window)
+        by_id = {p.pane_id: p for p in ordered}
+        with self._lock:
+            self.live_panes = ordered
+            self.live_by_id = by_id
+
+    def refresh_all(self) -> None:
+        self.refresh_live()
+        if self.include_disk:
+            with self._lock:
+                live_snap = list(self.live_panes)
+            entries = _load_disk_entries(live_snap, self.env)
+            self._set_disk_entries(entries)
+        with self._lock:
+            self._disk_preview_cache.clear()
+            self._header_disk_synced = True
+
+    def origin_cwd(self) -> str:
+        with self._lock:
+            p = self.live_by_id.get(self.origin_pane)
+            return p.cwd if p else ""
+
+    def lookup_disk_path(self, tag: str, sid: str) -> Path | None:
+        with self._lock:
+            entry = self.disk_by_key.get((tag, sid)) or self.disk_by_sid.get(sid)
+            raw_path = entry.get("path") if isinstance(entry, dict) else None
+        if isinstance(raw_path, str) and raw_path:
+            p = Path(raw_path).expanduser()
+            if p.is_file():
+                return p
+        return None
+
+    def _counts(self) -> tuple[int, int, int | None]:
+        with self._lock:
+            live_cnt = len(self.live_panes)
+            act_cnt = sum(1 for p in self.live_panes if p.activity in ("waiting", "busy"))
+            hist_cnt = len(self.disk_entries) if self.disk_ready.is_set() else None
+            return live_cnt, act_cnt, hist_cnt
+
+    def current_header(self, cols: int | None = None) -> str:
+        live_cnt, act_cnt, hist_cnt = self._counts()
+        with self._lock:
+            tab = self.active_tab
+            width = cols if (cols is not None and cols > 0) else self.columns
+            if hist_cnt is not None:
+                self._header_disk_synced = True
+        return format_tab_bar(
+            tab,
+            live_count=live_cnt,
+            active_count=act_cnt,
+            history_count=hist_cnt,
+            columns=width,
+            color=self.use_color,
+        )
+
+    def build_records_for_tab(self, tab: str, columns: int | None = None) -> tuple[str, int, tuple[str, str, str]]:
+        """Build newline-delimited fzf records (header row + data rows).
+
+        Returns `(records_text, data_row_count, (first_kind, first_pane_id, first_sid))`.
+        """
+        width = columns if (columns is not None and columns > 0) else self.columns
+        list_w, is_compact, _ = compute_layout(width)
+        comp_w = max(36, min(list_w, 50))
+        pad_w = max(tui_picker.SEARCH_PAD_WIDTH, width + 40)
+
+        with self._lock:
+            live_snap = list(self.live_panes)
+            disk_snap = list(self.disk_entries)
+
+        lines: list[str] = [
+            format_header_row(
+                tab,
+                list_width=list_w,
+                compact_width=comp_w,
+                primary_compact=is_compact,
+                color=self.use_color,
+            )
+        ]
+        first_meta: tuple[str, str, str] = ("", "", "")
+        now_ts = time.time()
+
+        if tab in ("live", "active", "all"):
+            selected_live = (
+                [p for p in live_snap if p.activity in ("waiting", "busy")]
+                if tab == "active"
+                else live_snap
+            )
+            for item in selected_live:
+                if not first_meta[0]:
+                    first_meta = ("live", item.pane_id, item.session_id)
+                lines.append(
+                    format_live_row(
+                        item,
+                        in_origin_window=(bool(self.origin_window) and item.window_id == self.origin_window),
+                        is_origin_pane=(bool(self.origin_pane) and item.pane_id == self.origin_pane),
+                        list_width=list_w,
+                        compact_width=comp_w,
+                        primary_compact=is_compact,
+                        pad_width=pad_w,
+                        color=self.use_color,
+                    )
+                )
+
+        if tab in ("history", "all"):
+            show_closed = tab != "history"
+            for entry in disk_snap:
+                sid = str(entry.get("session_id", ""))
+                if not first_meta[0]:
+                    first_meta = ("disk", "-", sid)
+                lines.append(
+                    format_disk_row(
+                        entry,
+                        now_ts,
+                        list_width=list_w,
+                        compact_width=comp_w,
+                        primary_compact=is_compact,
+                        show_closed_prefix=show_closed,
+                        pad_width=pad_w,
+                        color=self.use_color,
+                    )
+                )
+
+        data_count = len(lines) - 1
+        return "\n".join(lines) + "\n", data_count, first_meta
+
+    def _write_records(self, text: str) -> None:
+        with self._records_lock:
+            tui_picker.write_records_atomic(self.records_file, text)
+
+    def _write_empty_preview(self, text: str) -> None:
+        with self._records_lock:
+            tui_picker.write_records_atomic(self.empty_preview_file, text)
+
+    def _is_self_pane(self, kind: str, pane_id: str) -> bool:
+        return kind == "live" and bool(self.origin_pane) and pane_id == self.origin_pane
+
+    def render_live_preview(self, pane_id: str, agent: str, sid: str, pcols: int, plines: int) -> str:
+        with self._lock:
+            p = self.live_by_id.get(pane_id)
+
+        use_color = self.use_color
+        dim = DIM if use_color else ""
+        bold = BOLD if use_color else ""
+        cyan = CYAN if use_color else ""
+        yellow = YELLOW if use_color else ""
+        red = RED if use_color else ""
+        reset = RESET if use_color else ""
+        rule_width = max(16, pcols) if pcols > 0 else 56
+
+        header_parts: list[str] = []
+        if p is not None:
+            tag = p.agent_alias or p.agent or p.current_command or "pane"
+            status_suffix = ""
+            if p.activity == "waiting":
+                status_suffix = f"  {bold}{red}? Needs input{reset}"
+            elif p.activity == "busy":
+                status_suffix = f"  {bold}{yellow}* Running{reset}"
+            line1 = f"{bold}{cyan}{tag}{reset}  {bold}{p.coord}{reset} [{p.window_name}]{status_suffix}"
+            if pcols > 0:
+                line1 = tui_picker.cell(line1, max(20, pcols - 7)).rstrip()
+            header_parts.append(line1)
+            if p.agent or p.session_id:
+                if p.title:
+                    header_parts.append(f"{bold}Title:{reset} {p.title}")
+                if p.session_id:
+                    sid_base = f"SID: {p.session_id}"
+                    auth_part = f"  ({p.authority})" if p.authority else ""
+                    if pcols > 0 and tui_picker.cell_width(sid_base + auth_part) > pcols:
+                        sid_line = sid_base
+                    else:
+                        sid_line = sid_base + auth_part
+                else:
+                    sid_line = "SID: (pending)"
+                header_parts.append(f"{dim}{sid_line}{reset}")
+            else:
+                header_parts.append(f"{dim}CMD: {p.current_command or tag}{reset}")
+            header_parts.append(f"{dim}CWD: {_shorten_home(p.cwd, self.env)}{reset}")
+        else:
+            line1 = f"{bold}{cyan}{agent or 'pane'}{reset}  {pane_id}"
+            if pcols > 0:
+                line1 = tui_picker.cell(line1, max(20, pcols - 7)).rstrip()
+            header_parts.append(line1)
+            if sid:
+                header_parts.append(f"{dim}SID: {sid}{reset}")
+        header_parts.append(f"{dim}{'─' * rule_width}{reset}")
+
+        if plines > 0:
+            if pcols > 0:
+                header_rows = sum(max(1, (tui_picker.cell_width(h) + pcols - 1) // pcols) for h in header_parts)
+            else:
+                header_rows = len(header_parts)
+            body_budget = max(3, plines - header_rows)
+        else:
+            body_budget = 30
+        try:
+            proc = _tmux_run(self.env, "capture-pane", "-ep", "-t", pane_id, timeout=2.0)
+            if proc.returncode == 0:
+                raw_lines = proc.stdout.splitlines()
+                while raw_lines and not _ANSI_CLEAN_RE.sub("", raw_lines[-1]).strip():
+                    raw_lines.pop()
+                body = (
+                    _tail_visual_lines(raw_lines, pcols, body_budget)
+                    if raw_lines
+                    else [f"{dim}(empty screen){reset}"]
+                )
+            else:
+                body = [f"{dim}(pane capture unavailable){reset}"]
+        except (OSError, subprocess.SubprocessError):
+            body = [f"{dim}(pane capture timed out){reset}"]
+        return "\n".join([*header_parts, *body])
+
+    def render_disk_preview(self, agent: str, sid: str, pcols: int, plines: int) -> str:
+        cache_key = (agent, sid, pcols, plines)
+        with self._lock:
+            cached = self._disk_preview_cache.get(cache_key)
+            if cached is not None:
+                self._disk_preview_cache.move_to_end(cache_key)
+                return cached
+            entry = self.disk_by_key.get((agent, sid)) or self.disk_by_sid.get(sid)
+
+        session_path: str | None = None
+        session_paths: list[str] | None = None
+        subtitle = "Antigravity IDE" if sid.startswith("ide/") else "Closed"
+        if isinstance(entry, dict):
+            age = _short_age(str(entry.get("mtime", "")), time.time())
+            subtitle = f"Antigravity IDE · {age} ago" if sid.startswith("ide/") else f"Closed · {age} ago"
+            if isinstance(entry.get("paths"), list) and entry["paths"]:
+                session_paths = [str(p) for p in entry["paths"]]
+            elif isinstance(entry.get("path"), str) and entry["path"]:
+                session_path = entry["path"]
+
+        home_str = self.env.get("HOME")
+        home_path = Path(home_str).expanduser() if home_str else None
+        rendered = agent_sessions.render_preview(
+            kind="disk",
+            agent=agent,
+            session_id=sid,
+            lines=max(8, plines) if plines > 0 else 38,
+            home=home_path,
+            environment=self.env,
+            columns=pcols if pcols > 0 else None,
+            session_path=session_path,
+            session_paths=session_paths,
+            subtitle=subtitle,
+        )
+        with self._lock:
+            self._disk_preview_cache[cache_key] = rendered
+            if len(self._disk_preview_cache) > _PREVIEW_CACHE_MAX:
+                self._disk_preview_cache.popitem(last=False)
+        return rendered
+
+    def render_empty_preview(self, query: str) -> str:
+        with self._lock:
+            tab = self.active_tab
+        dim = DIM if self.use_color else ""
+        bold = BOLD if self.use_color else ""
+        reset = RESET if self.use_color else ""
+        q = query.strip()
+        if q:
+            if tab == "live":
+                return (
+                    f"{bold}No live panes match {q!r}{reset}\n\n"
+                    f"{dim}Try Alt+3 (History) or Alt+4 (All).\n"
+                    f"Press Esc or Ctrl+U to clear filter.{reset}"
+                )
+            return (
+                f"{bold}No sessions match {q!r}{reset}\n\n"
+                f"{dim}Press Esc or Ctrl+U to clear filter.\n"
+                f"Use Alt+1..4 to switch scope tabs.{reset}"
+            )
+        if tab == "active":
+            return (
+                f"{bold}No active panes right now{reset}\n\n"
+                f"{dim}Press Alt+1 for Live panes or Alt+3 for History.{reset}"
+            )
+        if tab == "history":
+            days = self.env.get("AIPANE_PICKER_RECENT_DAYS", "7") or "7"
+            return (
+                f"{bold}No closed sessions in the last {days} days{reset}\n\n"
+                f"{dim}Press Alt+1 for Live panes.{reset}"
+            )
+        return f"{dim}(no panes found){reset}"
+
+    def _handle_preview(self, parts: list[str]) -> str:
+        kind = parts[1] if len(parts) > 1 else ""
+        pane_id = parts[2] if len(parts) > 2 else ""
+        agent = parts[3] if len(parts) > 3 else ""
+        sid = parts[4] if len(parts) > 4 else ""
+        pcols = _int_or_zero(parts[5] if len(parts) > 5 else "")
+        plines = _int_or_zero(parts[6] if len(parts) > 6 else "")
+        query = parts[7] if len(parts) > 7 else ""
+        if not kind or kind == "hdr":
+            return self.render_empty_preview(query)
+        if kind == "live" and pane_id and pane_id != "-":
+            return self.render_live_preview(pane_id, agent, sid, pcols, plines)
+        if kind == "disk" and sid:
+            return self.render_disk_preview(agent, sid, pcols, plines)
+        return self.render_empty_preview(query)
+
+    def _handle_state(self, parts: list[str]) -> str:
+        event = parts[1] if len(parts) > 1 else ""
+        kind = parts[2] if len(parts) > 2 else ""
+        pane_id = parts[3] if len(parts) > 3 else ""
+        sid = parts[5] if len(parts) > 5 else ""
+        sel_cnt = _int_or_zero(parts[6] if len(parts) > 6 else "")
+        cols = _int_or_zero(parts[7] if len(parts) > 7 else "") or self.columns
+        query = parts[8] if len(parts) > 8 else ""
+
+        actions: list[str] = []
+        with self._lock:
+            self.columns = max(44, cols)
+            if event in ("focus", "change") or sel_cnt > 0:
+                self.armed_kill_pane = ""
+            raw_mode = self.raw_mode
+            need_hdr = (not self._header_disk_synced) and self.disk_ready.is_set()
+
+        if need_hdr:
+            actions.append(tui_picker.fzf_action("change-header", self.current_header(cols)))
+        footer = format_footer(
+            kind=kind,
+            sid=sid,
+            select_count=sel_cnt,
+            raw_mode=raw_mode,
+            has_query=bool(query),
+            columns=cols,
+            is_self=self._is_self_pane(kind, pane_id),
+            color=self.use_color,
+        )
+        actions.append(tui_picker.fzf_action("change-footer", footer))
+        return "+".join(actions)
+
+    def _handle_zero(self, parts: list[str]) -> str:
+        sel_cnt = _int_or_zero(parts[1] if len(parts) > 1 else "")
+        cols = _int_or_zero(parts[2] if len(parts) > 2 else "") or self.columns
+        query = parts[3] if len(parts) > 3 else ""
+
+        actions: list[str] = []
+        with self._lock:
+            self.columns = max(44, cols)
+            self.armed_kill_pane = ""
+            raw_mode = self.raw_mode
+            need_hdr = (not self._header_disk_synced) and self.disk_ready.is_set()
+
+        if need_hdr:
+            actions.append(tui_picker.fzf_action("change-header", self.current_header(cols)))
+        empty_text = self.render_empty_preview(query) + "\n"
+        self._write_empty_preview(empty_text)
+        footer = format_footer(
+            kind="",
+            sid="",
+            select_count=sel_cnt,
+            raw_mode=raw_mode,
+            has_query=bool(query),
+            columns=cols,
+            color=self.use_color,
+        )
+        actions.append(tui_picker.fzf_action("change-footer", footer))
+        actions.append(tui_picker.fzf_action("preview", f"cat {shlex.quote(str(self.empty_preview_file))}"))
+        return "+".join(actions)
+
+    def _handle_tab(self, parts: list[str]) -> str:
+        target = parts[1] if len(parts) > 1 else "next"
+        cols = _int_or_zero(parts[2] if len(parts) > 2 else "") or self.columns
+        query = parts[3] if len(parts) > 3 else ""
+
+        with self._lock:
+            self.columns = max(44, cols)
+            self.armed_kill_pane = ""
+            curr_idx = TAB_ORDER.index(self.active_tab)
+            if target == "next":
+                next_tab = TAB_ORDER[(curr_idx + 1) % len(TAB_ORDER)]
+            elif target == "prev":
+                next_tab = TAB_ORDER[(curr_idx - 1) % len(TAB_ORDER)]
+            elif target in TAB_ORDER:
+                next_tab = target
+            else:
+                next_tab = self.active_tab
+            raw_mode = self.raw_mode
+
+        if next_tab in ("history", "all") and self.include_disk and not self.disk_ready.is_set():
+            self.disk_ready.wait(timeout=5.0)
+
+        with self._lock:
+            self.active_tab = next_tab
+
+        records, count, (first_kind, first_pane_id, first_sid) = self.build_records_for_tab(next_tab, cols)
+        self._write_records(records)
+        hdr = self.current_header(cols)
+        footer = format_footer(
+            kind=first_kind if count > 0 else "",
+            sid=first_sid if count > 0 else "",
+            select_count=0,
+            raw_mode=raw_mode,
+            has_query=bool(query),
+            columns=cols,
+            is_self=self._is_self_pane(first_kind, first_pane_id) if count > 0 else False,
+            color=self.use_color,
+        )
+        return "deselect-all+" + tui_picker.reload_action(
+            self.records_file,
+            pos=1,
+            header=hdr,
+            footer=footer,
+        )
+
+    def _handle_toggle_raw(self, parts: list[str]) -> str:
+        kind = parts[1] if len(parts) > 1 else ""
+        pane_id = parts[2] if len(parts) > 2 else ""
+        sid = parts[4] if len(parts) > 4 else ""
+        sel_cnt = _int_or_zero(parts[5] if len(parts) > 5 else "")
+        cols = _int_or_zero(parts[6] if len(parts) > 6 else "") or self.columns
+        query = parts[7] if len(parts) > 7 else ""
+
+        with self._lock:
+            self.columns = max(44, cols)
+            self.armed_kill_pane = ""
+            self.raw_mode = not self.raw_mode
+            raw_mode = self.raw_mode
+
+        if raw_mode:
+            try:
+                self.raw_flag.write_text("1", encoding="utf-8")
+            except OSError:
+                pass
+        else:
+            self.raw_flag.unlink(missing_ok=True)
+
+        prompt = "[RAW] › " if raw_mode else "› "
+        footer = format_footer(
+            kind=kind,
+            sid=sid,
+            select_count=sel_cnt,
+            raw_mode=raw_mode,
+            has_query=bool(query),
+            columns=cols,
+            is_self=self._is_self_pane(kind, pane_id),
+            color=self.use_color,
+        )
+        return "+".join((
+            tui_picker.fzf_action("change-prompt", prompt),
+            tui_picker.fzf_action("change-footer", footer),
+        ))
+
+    def _handle_close(self, parts: list[str]) -> str:
+        kind = parts[1] if len(parts) > 1 else ""
+        pane_id = parts[2] if len(parts) > 2 else ""
+        sel_cnt = _int_or_zero(parts[3] if len(parts) > 3 else "")
+        pos = max(1, _int_or_zero(parts[4] if len(parts) > 4 else "") or 1)
+        cols = _int_or_zero(parts[5] if len(parts) > 5 else "") or self.columns
+        query = parts[6] if len(parts) > 6 else ""
+
+        with self._lock:
+            self.columns = max(44, cols)
+            raw_mode = self.raw_mode
+            curr_armed = self.armed_kill_pane
+            pane_obj = self.live_by_id.get(pane_id)
+
+        if sel_cnt > 0:
+            with self._lock:
+                self.armed_kill_pane = ""
+            footer = format_footer(
+                kind=kind,
+                sid="",
+                select_count=sel_cnt,
+                raw_mode=raw_mode,
+                has_query=bool(query),
+                columns=cols,
+                notice="! Clear selection before closing a pane · Esc Clear",
+                color=self.use_color,
+            )
+            return tui_picker.fzf_action("change-footer", footer)
+
+        if kind != "live" or not pane_id.startswith("%"):
+            with self._lock:
+                self.armed_kill_pane = ""
+            footer = format_footer(
+                kind=kind,
+                sid="",
+                select_count=0,
+                raw_mode=raw_mode,
+                has_query=bool(query),
+                columns=cols,
+                notice="! Only live tmux panes can be closed",
+                color=self.use_color,
+            )
+            return tui_picker.fzf_action("change-footer", footer)
+
+        if pane_id == self.origin_pane:
+            with self._lock:
+                self.armed_kill_pane = ""
+            footer = format_footer(
+                kind=kind,
+                sid="",
+                select_count=0,
+                raw_mode=raw_mode,
+                has_query=bool(query),
+                columns=cols,
+                notice="! Use Cmd+W / prefix x for current pane",
+                color=self.use_color,
+            )
+            return tui_picker.fzf_action("change-footer", footer)
+
+        # Step 2: already armed for this exact pane -> execute kill & reload in-place!
+        if curr_armed == pane_id:
+            with self._lock:
+                self.armed_kill_pane = ""
+                tab = self.active_tab
+            _tmux_run(self.env, "kill-pane", "-t", pane_id)
+            self.refresh_live()
+            records, count, (first_kind, first_pane_id, first_sid) = self.build_records_for_tab(tab, cols)
+            self._write_records(records)
+            next_pos = max(1, min(pos, max(1, count)))
+            hdr = self.current_header(cols)
+            footer = format_footer(
+                kind=first_kind if count > 0 else "",
+                sid=first_sid if count > 0 else "",
+                select_count=0,
+                raw_mode=raw_mode,
+                has_query=bool(query),
+                columns=cols,
+                is_self=self._is_self_pane(first_kind, first_pane_id) if count > 0 else False,
+                color=self.use_color,
+            )
+            return "deselect-all+" + tui_picker.reload_action(
+                self.records_file,
+                pos=next_pos,
+                header=hdr,
+                footer=footer,
+            )
+
+        # Step 1: arm pane & show high-contrast confirmation banner.
+        win_panes = 0
+        probe = _tmux_run(self.env, "display-message", "-p", "-t", pane_id, "#{window_panes}")
+        if probe.returncode == 0 and probe.stdout.strip().isdigit():
+            win_panes = int(probe.stdout.strip())
+
+        with self._lock:
+            self.armed_kill_pane = pane_id
+
+        coord = pane_obj.coord if pane_obj else pane_id
+        wname = tui_picker.display_text(pane_obj.window_name) if pane_obj else ""
+        tool = (pane_obj.agent_alias or pane_obj.agent or pane_obj.current_command) if pane_obj else "pane"
+        details: list[str] = [tool]
+        if pane_obj and pane_obj.activity == "waiting":
+            details.append("Needs input")
+        elif pane_obj and pane_obj.activity == "busy":
+            details.append("Running")
+        if pane_obj and pane_obj.agent:
+            details.append("AI")
+        if win_panes == 1:
+            details.append("last pane")
+
+        budget = compute_footer_budget(cols)
+        win_part = f" [{tui_picker.cell(wname, 14).rstrip()}]" if wname else ""
+        short_det = f"{tool} · last pane" if win_panes == 1 else tool
+        candidates = (
+            f"! Close {coord}{win_part} ({' · '.join(details)})? Press ^X again · Move/Esc cancels",
+            f"! Close {coord}{win_part} ({' · '.join(details)})? ^X confirm · Esc/Move cancels",
+            f"! Close {coord} ({' · '.join(details)})? ^X confirm · Esc",
+            f"! Close {coord} ({short_det})? ^X confirm · Esc cancel",
+        )
+        banner = next((c for c in candidates if tui_picker.cell_width(c) <= budget), candidates[-1])
+
+        footer = format_footer(
+            kind=kind,
+            sid="",
+            select_count=0,
+            raw_mode=raw_mode,
+            has_query=bool(query),
+            columns=cols,
+            armed_banner=banner,
+            color=self.use_color,
+        )
+        return tui_picker.fzf_action("change-footer", footer)
+
+    def _handle_esc(self, parts: list[str]) -> str:
+        kind = parts[1] if len(parts) > 1 else ""
+        pane_id = parts[2] if len(parts) > 2 else ""
+        sid = parts[4] if len(parts) > 4 else ""
+        sel_cnt = _int_or_zero(parts[5] if len(parts) > 5 else "")
+        cols = _int_or_zero(parts[6] if len(parts) > 6 else "") or self.columns
+        query = parts[7] if len(parts) > 7 else ""
+
+        with self._lock:
+            was_armed = bool(self.armed_kill_pane)
+            self.armed_kill_pane = ""
+            raw_mode = self.raw_mode
+
+        if was_armed:
+            footer = format_footer(
+                kind=kind,
+                sid=sid,
+                select_count=sel_cnt,
+                raw_mode=raw_mode,
+                has_query=bool(query),
+                columns=cols,
+                is_self=self._is_self_pane(kind, pane_id),
+                color=self.use_color,
+            )
+            return tui_picker.fzf_action("change-footer", footer)
+        if query:
+            return "clear-query"
+        if sel_cnt > 0:
+            footer = format_footer(
+                kind=kind,
+                sid=sid,
+                select_count=0,
+                raw_mode=raw_mode,
+                has_query=False,
+                columns=cols,
+                is_self=self._is_self_pane(kind, pane_id),
+                color=self.use_color,
+            )
+            return "+".join(("deselect-all", tui_picker.fzf_action("change-footer", footer)))
+        return "abort"
+
+    def _handle_refresh(self, parts: list[str]) -> str:
+        pos = max(1, _int_or_zero(parts[1] if len(parts) > 1 else "") or 1)
+        cols = _int_or_zero(parts[2] if len(parts) > 2 else "") or self.columns
+        query = parts[3] if len(parts) > 3 else ""
+
+        with self._lock:
+            self.columns = max(44, cols)
+            self.armed_kill_pane = ""
+            tab = self.active_tab
+            raw_mode = self.raw_mode
+
+        self.refresh_all()
+        records, count, (first_kind, first_pane_id, first_sid) = self.build_records_for_tab(tab, cols)
+        self._write_records(records)
+        next_pos = max(1, min(pos, max(1, count)))
+        hdr = self.current_header(cols)
+        footer = format_footer(
+            kind=first_kind if count > 0 else "",
+            sid=first_sid if count > 0 else "",
+            select_count=0,
+            raw_mode=raw_mode,
+            has_query=bool(query),
+            columns=cols,
+            is_self=self._is_self_pane(first_kind, first_pane_id) if count > 0 else False,
+            color=self.use_color,
+        )
+        return "deselect-all+" + tui_picker.reload_action(
+            self.records_file,
+            pos=next_pos,
+            header=hdr,
+            footer=footer,
+        )
+
+    def _handle_resize(self, parts: list[str]) -> str:
+        kind = parts[1] if len(parts) > 1 else ""
+        pane_id = parts[2] if len(parts) > 2 else ""
+        sid = parts[4] if len(parts) > 4 else ""
+        sel_cnt = _int_or_zero(parts[5] if len(parts) > 5 else "")
+        pos = max(1, _int_or_zero(parts[6] if len(parts) > 6 else "") or 1)
+        cols = _int_or_zero(parts[7] if len(parts) > 7 else "") or self.columns
+        query = parts[8] if len(parts) > 8 else ""
+
+        with self._lock:
+            self.columns = max(44, cols)
+            self.armed_kill_pane = ""
+            tab = self.active_tab
+            raw_mode = self.raw_mode
+
+        _, is_compact, pwin = compute_layout(cols)
+        hdr = self.current_header(cols)
+        footer = format_footer(
+            kind=kind,
+            sid=sid,
+            select_count=sel_cnt,
+            raw_mode=raw_mode,
+            has_query=bool(query),
+            columns=cols,
+            is_self=self._is_self_pane(kind, pane_id),
+            color=self.use_color,
+        )
+        if sel_cnt == 0:
+            records, count, _ = self.build_records_for_tab(tab, cols)
+            self._write_records(records)
+            next_pos = max(1, min(pos, max(1, count)))
+            return "+".join((
+                tui_picker.reload_action(self.records_file, pos=next_pos, header=hdr, footer=footer),
+                "change-with-nth(6)",
+                tui_picker.fzf_action("change-preview-window", pwin),
+            ))
+
+        nth = "7" if is_compact else "6"
+        return "+".join((
+            f"change-with-nth({nth})",
+            tui_picker.fzf_action("change-preview-window", pwin),
+            tui_picker.fzf_action("change-header", hdr),
+            tui_picker.fzf_action("change-footer", footer),
+        ))
+
+    def dispatch(self, raw: str) -> str:
+        line = raw.rstrip("\r\n")
+        if not line:
+            return ""
+        head = line.split("\x1f", 1)[0]
+        if head == "preview":
+            return self._handle_preview(line.split("\x1f", 7))
+        if head == "state":
+            return self._handle_state(line.split("\x1f", 8))
+        if head == "zero":
+            return self._handle_zero(line.split("\x1f", 3))
+        if head == "tab":
+            return self._handle_tab(line.split("\x1f", 3))
+        if head == "toggle-raw":
+            return self._handle_toggle_raw(line.split("\x1f", 7))
+        if head == "close":
+            return self._handle_close(line.split("\x1f", 6))
+        if head == "esc":
+            return self._handle_esc(line.split("\x1f", 7))
+        if head == "refresh":
+            return self._handle_refresh(line.split("\x1f", 3))
+        if head == "resize":
+            return self._handle_resize(line.split("\x1f", 8))
+        return ""
+
+
+def _int_or_zero(raw: str) -> int:
+    try:
+        return int(raw.strip())
+    except ValueError:
+        return 0
+
+
+def _make_temp_dir_for_socket() -> tempfile.TemporaryDirectory[str]:
+    """Create a short temp directory whose `s` socket stays safely under macOS 104-byte sun_path."""
+    td = tempfile.TemporaryDirectory(prefix="ap-")
+    if len(str(Path(td.name) / "s").encode("utf-8")) < 96:
+        return td
+    td.cleanup()
+    return tempfile.TemporaryDirectory(prefix="ap-", dir="/tmp")
+
+
+def _build_fzf_command(
+    *,
+    fzf_bin: str,
+    columns: int,
+    use_color: bool,
+    initial_header: str,
+    initial_footer: str,
+    raw_flag: Path,
+    socket_path: Path | None,
+    nc_bin: str | None,
+    fallback_tab_files: Mapping[str, Path] | None = None,
+    fallback_headers: Mapping[str, str] | None = None,
+    fallback_footers: Mapping[str, str] | None = None,
+) -> list[str]:
+    _, is_compact, preview_window = compute_layout(columns)
+    ghost = "Filter pane, window, agent…" if is_compact else "Filter pane, window, agent, cwd, or ID…"
+    use_socket = bool(socket_path and nc_bin)
+
+    enter_transform = (
+        'if [ "${FZF_SELECT_COUNT:-0}" -gt 0 ]; then '
+        'printf "print(inject)+accept-non-empty"; '
+        'elif [ "${FZF_MATCH_COUNT:-0}" -gt 0 ]; then '
+        'printf "print(enter)+accept-non-empty"; fi'
+    )
+    inject_transform = (
+        'if [ "${FZF_MATCH_COUNT:-0}" -gt 0 ] || [ "${FZF_SELECT_COUNT:-0}" -gt 0 ]; then '
+        'printf "print(inject)+accept-non-empty"; fi'
+    )
+    copy_transform = (
+        'if [ "${FZF_MATCH_COUNT:-0}" -gt 0 ] || [ "${FZF_SELECT_COUNT:-0}" -gt 0 ]; then '
+        'printf "print(copy)+accept-non-empty"; fi'
+    )
+    jump_transform = (
+        'if [ "${FZF_MATCH_COUNT:-0}" -gt 0 ]; then '
+        'printf "print(jump)+accept-non-empty"; fi'
+    )
+
+    cmd = [
+        fzf_bin,
+        "--exact",
+        "--tiebreak=index",
+        "--multi",
+        "--cycle",
+        "--layout=reverse",
+        "--border=none",
+        "--header-first",
+        f"--header={initial_header}",
+        "--header-lines=1",
+        "--delimiter=\t",
+        "--with-nth=6",
+        "--no-hscroll",
+        "--ellipsis=",
+        "--highlight-line",
+        "--prompt=› ",
+        f"--ghost={ghost}",
+        "--pointer=▸",
+        "--marker=✓",
+        "--gutter= ",
+        "--info=inline-right",
+        f"--footer={initial_footer}",
+        "--footer-border=line",
+        "--with-shell=/bin/sh -c",
+        "--bind=ctrl-c:abort,ctrl-u:clear-query,ctrl-space:ignore,"
+        "ctrl-j:down,ctrl-k:up,ctrl-n:down,ctrl-p:up,"
+        "tab:toggle+down,btab:toggle+up,"
+        "ctrl-/:toggle-preview,alt-p:toggle-preview,"
+        "pgup:preview-half-page-up,pgdn:preview-half-page-down,"
+        "alt-k:preview-half-page-up,alt-j:preview-half-page-down,"
+        "shift-up:preview-half-page-up,shift-down:preview-half-page-down",
+        f"--bind=enter:transform:{enter_transform}",
+        f"--bind=double-click:transform:{enter_transform}",
+        f"--bind=ctrl-o:transform:{inject_transform}",
+        f"--bind=alt-enter:transform:{inject_transform}",
+        f"--bind=ctrl-y:transform:{copy_transform}",
+        f"--bind=ctrl-g:transform:{jump_transform}",
+    ]
+
+    if use_socket:
+        sock_q = shlex.quote(str(socket_path))
+        nc_q = shlex.quote(str(nc_bin))
+        # ALWAYS quote placeholders as ''{1}..''{4} so 0-match empty expansion never shifts
+        # trailing args left, and ALWAYS pass them as %s arguments (pane IDs start with '%').
+        preview_cmd = (
+            "printf 'preview\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\n' "
+            "''{1} ''{2} ''{3} ''{4} \"$FZF_PREVIEW_COLUMNS\" \"$FZF_PREVIEW_LINES\" \"$FZF_QUERY\" "
+            f"| {nc_q} -U {sock_q}"
+        )
+
+        def _state_cmd(ev: str) -> str:
+            return (
+                f"printf 'state\\037{ev}\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\n' "
+                "''{1} ''{2} ''{3} ''{4} \"$FZF_SELECT_COUNT\" \"$FZF_COLUMNS\" \"$FZF_QUERY\" "
+                f"| {nc_q} -U {sock_q}"
+            )
+
+        def _tab_cmd(target: str) -> str:
+            return (
+                f"printf 'tab\\037{target}\\037%s\\037%s\\n' "
+                '"$FZF_COLUMNS" "$FZF_QUERY" '
+                f"| {nc_q} -U {sock_q}"
+            )
+
+        zero_cmd = (
+            "printf 'zero\\037%s\\037%s\\037%s\\n' "
+            '"$FZF_SELECT_COUNT" "$FZF_COLUMNS" "$FZF_QUERY" '
+            f"| {nc_q} -U {sock_q}"
+        )
+        toggle_raw_cmd = (
+            "printf 'toggle-raw\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\n' "
+            "''{1} ''{2} ''{3} ''{4} \"$FZF_SELECT_COUNT\" \"$FZF_COLUMNS\" \"$FZF_QUERY\" "
+            f"| {nc_q} -U {sock_q}"
+        )
+        close_cmd = (
+            "printf 'close\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\n' "
+            "''{1} ''{2} \"$FZF_SELECT_COUNT\" \"$FZF_POS\" \"$FZF_COLUMNS\" \"$FZF_QUERY\" "
+            f"| {nc_q} -U {sock_q}"
+        )
+        esc_cmd = (
+            "printf 'esc\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\n' "
+            "''{1} ''{2} ''{3} ''{4} \"$FZF_SELECT_COUNT\" \"$FZF_COLUMNS\" \"$FZF_QUERY\" "
+            f"| {nc_q} -U {sock_q}"
+        )
+        refresh_cmd = (
+            "printf 'refresh\\037%s\\037%s\\037%s\\n' "
+            '"$FZF_POS" "$FZF_COLUMNS" "$FZF_QUERY" '
+            f"| {nc_q} -U {sock_q}"
+        )
+        resize_cmd = (
+            "printf 'resize\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\n' "
+            "''{1} ''{2} ''{3} ''{4} \"$FZF_SELECT_COUNT\" \"$FZF_POS\" \"$FZF_COLUMNS\" \"$FZF_QUERY\" "
+            f"| {nc_q} -U {sock_q}"
+        )
+
+        cmd.extend([
+            f"--preview={preview_cmd}",
+            f"--preview-window={preview_window}",
+            f"--bind=focus:transform:{_state_cmd('focus')}",
+            f"--bind=multi:transform:{_state_cmd('multi')}",
+            f"--bind=change:transform:{_state_cmd('change')}",
+            f"--bind=zero:transform:{zero_cmd}",
+            f"--bind=resize:transform:{resize_cmd}",
+            f"--bind=ctrl-f:transform:{toggle_raw_cmd}",
+            f"--bind=ctrl-x:transform:{close_cmd}",
+            f"--bind=esc:transform:{esc_cmd}",
+            f"--bind=ctrl-r:transform:{refresh_cmd}",
+            f"--bind=alt-1:transform:{_tab_cmd('live')}",
+            f"--bind=alt-2:transform:{_tab_cmd('active')}",
+            f"--bind=alt-3:transform:{_tab_cmd('history')}",
+            f"--bind=alt-4:transform:{_tab_cmd('all')}",
+            f"--bind=ctrl-t:transform:{_tab_cmd('next')}",
+            f'--bind=left:transform:if [ -n "$FZF_QUERY" ]; then printf "backward-char"; else {_tab_cmd("prev")}; fi',
+            f'--bind=right:transform:if [ -n "$FZF_QUERY" ]; then printf "forward-char"; else {_tab_cmd("next")}; fi',
+        ])
+    else:
+        # Subprocess fallback (AIPANE_PICKER_NO_SOCKET=1 or non-Darwin).
+        sessions_cli = str(ROOT / "bin" / "aipane-sessions")
+        preview_cmd = (
+            "if [ -n ''{1} ] && [ ''{1} != hdr ]; then "
+            f"{shlex.quote(sys.executable)} {shlex.quote(sessions_cli)} "
+            "preview --kind ''{1} --pane ''{2} --agent ''{3} --sid ''{4}; "
+            "else printf 'No matching sessions. Press Esc to clear filter.\\n'; fi"
+        )
+        raw_q = shlex.quote(str(raw_flag))
+        footer_ref = format_footer(
+            kind="live", sid="x", select_count=0, raw_mode=False,
+            has_query=False, columns=columns, degraded=True, color=use_color,
+        )
+        footer_raw = format_footer(
+            kind="live", sid="x", select_count=0, raw_mode=True,
+            has_query=False, columns=columns, degraded=True, color=use_color,
+        )
+        footer_non_ai = format_footer(
+            kind="live", sid="", select_count=0, raw_mode=False,
+            has_query=False, columns=columns, degraded=True, color=use_color,
+        )
+        footer_disk = format_footer(
+            kind="disk", sid="x", select_count=0, raw_mode=False,
+            has_query=False, columns=columns, degraded=True, color=use_color,
+        )
+        footer_ide = format_footer(
+            kind="disk", sid="ide/x", select_count=0, raw_mode=False,
+            has_query=False, columns=columns, degraded=True, color=use_color,
+        )
+        footer_zero = format_footer(
+            kind="", sid="", select_count=0, raw_mode=False,
+            has_query=True, columns=columns, degraded=True, color=use_color,
+        )
+        act_ft_ref = shlex.quote(tui_picker.fzf_action("change-footer", footer_ref))
+        act_ft_raw = shlex.quote(tui_picker.fzf_action("change-footer", footer_raw))
+        act_ft_non_ai = shlex.quote(tui_picker.fzf_action("change-footer", footer_non_ai))
+        act_ft_disk = shlex.quote(tui_picker.fzf_action("change-footer", footer_disk))
+        act_ft_ide = shlex.quote(tui_picker.fzf_action("change-footer", footer_ide))
+        act_ft_zero = shlex.quote(tui_picker.fzf_action("change-footer", footer_zero))
+        sel_pre = DIM if use_color else ""
+        sel_suf = RESET if use_color else ""
+        sel_ft_printf = (
+            f'printf "change-footer[{sel_pre}✓ %s selected · Enter Inject · ^Y Copy · Esc Clear{sel_suf}]" '
+            '"$FZF_SELECT_COUNT"'
+        )
+        row_ft_sh = (
+            'if [ -z "$k" ] || [ "$k" = "hdr" ]; then '
+            f'printf "%s" {act_ft_zero}; '
+            'elif [ "$k" = "disk" ]; then '
+            f'case "$s" in ide/*) printf "%s" {act_ft_ide} ;; *) printf "%s" {act_ft_disk} ;; esac; '
+            'elif [ -z "$s" ]; then '
+            f'printf "%s" {act_ft_non_ai}; '
+            f'elif [ -f {raw_q} ]; then '
+            f'printf "%s" {act_ft_raw}; '
+            'else '
+            f'printf "%s" {act_ft_ref}; fi'
+        )
+        act_ref = "+".join((
+            tui_picker.fzf_action("change-prompt", "› "),
+            tui_picker.fzf_action("change-footer", footer_ref),
+        ))
+        act_raw = "+".join((
+            tui_picker.fzf_action("change-prompt", "[RAW] › "),
+            tui_picker.fzf_action("change-footer", footer_raw),
+        ))
+        toggle_fmt_cmd = (
+            f"if [ -f {raw_q} ]; then rm -f {raw_q}; printf '%s' {shlex.quote(act_ref)}; "
+            f"else : > {raw_q}; printf '%s' {shlex.quote(act_raw)}; fi"
+        )
+        focus_fallback = (
+            "k=''{1}; s=''{4}; "
+            'if [ "${FZF_SELECT_COUNT:-0}" -gt 0 ]; then '
+            f"{sel_ft_printf}; "
+            f"else {row_ft_sh}; fi"
+        )
+        esc_fallback = (
+            "k=''{1}; s=''{4}; "
+            'if [ -n "$FZF_QUERY" ]; then printf "clear-query"; '
+            'elif [ "${FZF_SELECT_COUNT:-0}" -gt 0 ]; then '
+            f'printf "deselect-all+"; {row_ft_sh}; '
+            'else printf "abort"; fi'
+        )
+        multi_fallback = focus_fallback
+        zero_preview_act = shlex.quote(
+            tui_picker.fzf_action(
+                "preview",
+                "printf 'No matching sessions.\\n\\nPress Esc to clear filter or Alt+1..4 to switch tabs.\\n'",
+            )
+        )
+        zero_fallback = (
+            'if [ "${FZF_SELECT_COUNT:-0}" -gt 0 ]; then '
+            f'{sel_ft_printf}; printf "+%s" {zero_preview_act}; '
+            'else '
+            f'printf "%s+%s" {act_ft_zero} {zero_preview_act}; fi'
+        )
+        resize_fallback = (
+            f'if [ "${{FZF_COLUMNS:-120}}" -ge {WIDE_THRESHOLD} ]; then '
+            'printf "change-with-nth(6)+change-preview-window(right:44%%:wrap:border-left)"; '
+            f'elif [ "${{FZF_COLUMNS:-120}}" -ge {FULL_ROW_MIN_WIDTH + 4} ]; then '
+            'printf "change-with-nth(6)+change-preview-window(down:40%%:wrap:border-top)"; '
+            "else "
+            'printf "change-with-nth(7)+change-preview-window(down:40%%:wrap:border-top)"; fi'
+        )
+        cmd.extend([
+            f"--preview={preview_cmd}",
+            f"--preview-window={preview_window}",
+            f"--bind=focus:transform:{focus_fallback}",
+            f"--bind=ctrl-f:transform:{toggle_fmt_cmd}",
+            f"--bind=multi:transform:{multi_fallback}",
+            f"--bind=zero:transform:{zero_fallback}",
+            f"--bind=esc:transform:{esc_fallback}",
+            f"--bind=resize:transform:{resize_fallback}",
+        ])
+        if fallback_tab_files and fallback_headers:
+            for key, num, _ in TAB_META:
+                tpath = fallback_tab_files.get(key)
+                thdr = fallback_headers.get(key, initial_header)
+                tft = fallback_footers.get(key) if fallback_footers else None
+                if tpath is not None:
+                    act = "deselect-all+" + tui_picker.reload_action(tpath, pos=1, header=thdr, footer=tft)
+                    cmd.append(f"--bind=alt-{num}:{act}")
+
+    if use_color:
+        cmd.append("--ansi")
+        cmd.append(
+            "--color=16,fg:-1,bg:-1,fg+:-1:reverse,bg+:-1,"
+            "hl:4:bold,hl+:4:reverse:bold,pointer:4:bold,marker:2:bold,prompt:4:bold,"
+            "header:-1,footer:-1,info:-1:dim,border:8,label:4:bold,gutter:-1,"
+            "preview-fg:-1,preview-bg:-1"
+        )
+    else:
+        cmd.append("--color=bw")
+
+    return cmd
 
 
 def main() -> int:
@@ -310,143 +2287,284 @@ def main() -> int:
         if probe.returncode == 0 and "\t" in probe.stdout:
             origin_pane, origin_window = probe.stdout.strip().split("\t", 1)
 
-    sessions_cli = str(ROOT / "bin" / "aipane-sessions")
-    preview_cmd = (
-        f"{shlex.quote(sys.executable)} {shlex.quote(sessions_cli)} "
-        "preview --kind {1} --pane {2} --agent {3} --sid {4}"
-    )
-
     columns = shutil.get_terminal_size((120, 30)).columns
-    preview_window = "right:48%:wrap:border-left" if columns >= 100 else "down:42%:wrap:border-top"
-    footer_ref = "Enter Inject (agent:sid) · ^Y Copy · ^F Format · Tab Multi · ^G Jump · Esc"
-    footer_raw = "Enter Inject (sid) · ^Y Copy (sid) · ^F Format · Tab Multi · ^G Jump · Esc"
+    include_disk = env.get("AIPANE_PICKER_SKIP_DISK", "0") != "1"
+    use_color = tui_picker.color_enabled(env)
 
-    with tempfile.TemporaryDirectory(prefix="aipane-picker-") as tmp_dir:
-        raw_flag = Path(tmp_dir) / "raw"
-        raw_flag_q = shlex.quote(str(raw_flag))
-        toggle_fmt_cmd = (
-            f"if [ -f {raw_flag_q} ]; then "
-            f"rm -f {raw_flag_q}; "
-            f"printf '%s' {shlex.quote(f'change-prompt(› )+change-footer({footer_ref})')}; "
-            f"else "
-            f": > {raw_flag_q}; "
-            f"printf '%s' {shlex.quote(f'change-prompt([RAW] › )+change-footer({footer_raw})')}; "
-            f"fi"
-        )
+    active_proc: list[subprocess.Popen[str] | None] = [None]
+    prev_handlers: dict[int, Any] = {}
 
-        fzf_env = env.copy()
-        fzf_env.pop("FZF_DEFAULT_OPTS", None)
-        fzf_env.pop("FZF_DEFAULT_OPTS_FILE", None)
-        fzf_env["AIPANE_PICKER_RAW_FLAG"] = str(raw_flag)
+    def _on_term_signal(signum: int, _frame: Any) -> None:
+        child = active_proc[0]
+        if child is not None and child.poll() is None:
+            try:
+                child.terminate()
+            except OSError:
+                pass
+        raise SystemExit(128 + signum)
 
-        fzf_args = [
-            fzf_bin,
-            "--ansi",
-            "--no-sort",
-            "--multi",
-            "--layout=reverse",
-            "--border=none",
-            "--info=inline-right",
-            "--delimiter=\t",
-            "--with-nth=6",
-            "--prompt=› ",
-            "--pointer=▸",
-            "--marker=✓",
-            f"--footer={footer_ref}",
-            "--footer-border=none",
-            "--with-shell=/bin/sh -c",
-            "--expect=ctrl-y,ctrl-g",
-            "--bind=esc:abort,ctrl-u:clear-query,tab:toggle+down,btab:toggle+up",
-            f"--bind=ctrl-f:transform:{toggle_fmt_cmd}",
-            f"--preview={preview_cmd}",
-            f"--preview-window={preview_window}",
-        ]
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            prev_handlers[sig] = signal.signal(sig, _on_term_signal)
+        except (OSError, ValueError):
+            pass
 
-        proc = subprocess.Popen(
-            fzf_args,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-            env=fzf_env,
-        )
-        assert proc.stdin is not None and proc.stdout is not None
+    try:
+        with _make_temp_dir_for_socket() as tmp_dir:
+            tmp = Path(tmp_dir)
+            records_file = tmp / "r"
+            raw_flag = tmp / "raw"
 
-        include_disk = env.get("AIPANE_PICKER_SKIP_DISK", "0") != "1"
-        feeder = threading.Thread(
-            target=_stream_candidates,
-            kwargs={
-                "stream": proc.stdin,
-                "origin_pane": origin_pane,
-                "origin_window": origin_window,
-                "env": env,
-                "include_disk": include_disk,
-            },
-            daemon=True,
-        )
-        feeder.start()
+            state = SessionPickerServer(
+                origin_pane=origin_pane,
+                origin_window=origin_window,
+                env=env,
+                include_disk=include_disk,
+                columns=columns,
+                records_file=records_file,
+                raw_flag=raw_flag,
+            )
 
-        stdout_text = proc.stdout.read()
-        returncode = proc.wait()
-        feeder.join(timeout=0.5)
-        raw_mode = raw_flag.is_file()
+            with tui_picker.PickerServer(state, tmp / "s", env=env, concurrent=True) as srv:
+                use_socket = bool(srv.socket_path and srv.nc_executable)
+                fallback_tab_files: dict[str, Path] | None = None
+                fallback_headers: dict[str, str] | None = None
+                fallback_footers: dict[str, str] | None = None
 
-    if returncode in (1, 130):
-        return 0
-    if returncode != 0:
-        _display_message(env, f"Session picker: fzf exited with status {returncode}")
-        return returncode
+                if use_socket:
+                    state.start_background_warm()
+                else:
+                    if include_disk:
+                        try:
+                            entries = _load_disk_entries(list(state.live_panes), env)
+                            state._set_disk_entries(entries)
+                        except Exception:
+                            state._set_disk_entries([])
+                    fallback_tab_files = {}
+                    fallback_headers = {}
+                    fallback_footers = {}
+                    for tkey in TAB_ORDER:
+                        trec, tcnt, (tkind, tpane, tsid) = state.build_records_for_tab(tkey, columns)
+                        tpath = tmp / f"t-{tkey}"
+                        tpath.write_text(trec, encoding="utf-8")
+                        fallback_tab_files[tkey] = tpath
+                        state.active_tab = tkey
+                        fallback_headers[tkey] = state.current_header(columns)
+                        fallback_footers[tkey] = format_footer(
+                            kind=tkind if tcnt > 0 else "",
+                            sid=tsid if tcnt > 0 else "",
+                            select_count=0,
+                            raw_mode=False,
+                            has_query=False,
+                            columns=columns,
+                            is_self=state._is_self_pane(tkind, tpane) if tcnt > 0 else False,
+                            degraded=True,
+                            color=use_color,
+                        )
+                    state.active_tab = "live"
 
-    lines = stdout_text.splitlines()
-    if not lines:
-        return 0
-    action_key = lines[0].strip()
-    selected_rows = [line.split("\t") for line in lines[1:] if line.strip()]
-    if not selected_rows:
-        return 0
+                initial_records, initial_count, (first_kind, first_pane_id, first_sid) = state.build_records_for_tab("live", columns)
+                initial_header = state.current_header(columns)
+                initial_footer = format_footer(
+                    kind=first_kind if initial_count > 0 else "",
+                    sid=first_sid if initial_count > 0 else "",
+                    select_count=0,
+                    raw_mode=False,
+                    has_query=False,
+                    columns=columns,
+                    is_self=state._is_self_pane(first_kind, first_pane_id) if initial_count > 0 else False,
+                    degraded=not use_socket,
+                    color=use_color,
+                )
 
-    if action_key == "ctrl-g":
-        first = selected_rows[0]
-        if first[0] != "live" or not jump_to_pane(first[1], env):
-            _display_message(env, "Selected session is not running in an active tmux pane")
+                fzf_env = {k: v for k, v in env.items() if not k.startswith("FZF_")}
+                fzf_env["AIPANE_PICKER_RAW_FLAG"] = str(raw_flag)
+
+                fzf_args = _build_fzf_command(
+                    fzf_bin=fzf_bin,
+                    columns=columns,
+                    use_color=use_color,
+                    initial_header=initial_header,
+                    initial_footer=initial_footer,
+                    raw_flag=raw_flag,
+                    socket_path=srv.socket_path,
+                    nc_bin=srv.nc_executable,
+                    fallback_tab_files=fallback_tab_files,
+                    fallback_headers=fallback_headers,
+                    fallback_footers=fallback_footers,
+                )
+
+                proc = subprocess.Popen(
+                    fzf_args,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    text=True,
+                    env=fzf_env,
+                )
+                active_proc[0] = proc
+                assert proc.stdin is not None and proc.stdout is not None
+                try:
+                    try:
+                        proc.stdin.write(initial_records)
+                        proc.stdin.flush()
+                    except (BrokenPipeError, OSError):
+                        pass
+                    finally:
+                        try:
+                            proc.stdin.close()
+                        except OSError:
+                            pass
+
+                    stdout_text = proc.stdout.read()
+                    returncode = proc.wait()
+                finally:
+                    if proc.poll() is None:
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=1.0)
+                        except (OSError, subprocess.SubprocessError):
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=1.0)
+                            except (OSError, subprocess.SubprocessError):
+                                pass
+                    active_proc[0] = None
+                raw_mode = state.raw_mode or raw_flag.is_file()
+                origin_cwd_cached = state.origin_cwd()
+
+            if returncode in (1, 130):
+                return 0
+            if returncode != 0:
+                _display_message(env, f"Session picker: fzf exited with status {returncode}")
+                return returncode
+
+            action, selected_rows = _parse_fzf_output(stdout_text)
+            if not selected_rows:
+                return 0
+
+            if action == "jump":
+                first = selected_rows[0]
+                if first[0] != "live":
+                    _display_message(env, "Selected session is not running in an active tmux pane")
+                    return 0
+                if first[1] == origin_pane:
+                    return 0
+                if not jump_to_pane(first[1], env):
+                    _display_message(env, "Selected session is not running in an active tmux pane")
+                return 0
+
+            if action == "copy":
+                if len(selected_rows) == 1 and selected_rows[0][0] == "live" and not selected_rows[0][3]:
+                    coord = selected_rows[0][4] if len(selected_rows[0]) > 4 and selected_rows[0][4] else selected_rows[0][1]
+                    sinks = live_sessions.copy_text_to_clipboard(coord, environment=env)
+                    if not sinks:
+                        _display_message(env, "Session picker: clipboard copy failed")
+                        return 1
+                    _display_message(env, f"Copied pane coord {coord} (no AI session)")
+                    return 0
+
+                valid_rows = [r for r in selected_rows if len(r) >= 4 and r[3]]
+                skipped = len(selected_rows) - len(valid_rows)
+                copy_text = format_copy_payload(selected_rows, raw=raw_mode)
+                if not copy_text:
+                    _display_message(env, "Selected pane(s) have no AI session ID")
+                    return 0
+                sinks = live_sessions.copy_text_to_clipboard(copy_text, environment=env)
+                if not sinks:
+                    _display_message(env, "Session picker: clipboard copy failed")
+                    return 1
+                if len(valid_rows) == 1:
+                    row = valid_rows[0]
+                    sid = row[3]
+                    short_sid = f"{sid[:8]}…{sid[-4:]}" if len(sid) > 15 else sid
+                    loc = row[4] if len(row) > 4 else ""
+                    skip_note = f" (skipped {skipped} without AI SID)" if skipped else ""
+                    if raw_mode:
+                        _display_message(env, f"Copied {short_sid} (raw) [{row[2]} · {loc}]{skip_note}")
+                    else:
+                        _display_message(env, f"Copied {row[2]}:{short_sid} [{loc}]{skip_note}")
+                else:
+                    label = "raw session IDs" if raw_mode else "session refs"
+                    skip_note = f" (skipped {skipped} without AI SID)" if skipped else ""
+                    _display_message(env, f"Copied {len(valid_rows)} {label}{skip_note}")
+                return 0
+
+            if action == "inject":
+                valid_count = sum(1 for r in selected_rows if len(r) >= 4 and r[3])
+                skipped = len(selected_rows) - valid_count
+                payload = format_injection_payload(selected_rows, raw=raw_mode)
+                if not payload:
+                    msg = (
+                        "Selected pane has no AI session ID"
+                        if len(selected_rows) == 1
+                        else "Selected panes have no AI session IDs"
+                    )
+                    _display_message(env, msg)
+                    return 0
+                if inject_into_pane(origin_pane, payload, env):
+                    if skipped:
+                        _display_message(
+                            env,
+                            f"Injected {valid_count} ref(s); skipped {skipped} pane(s) without AI session ID",
+                        )
+                    return 0
+                sinks = live_sessions.copy_text_to_clipboard(payload, environment=env)
+                if sinks:
+                    label = "raw ID(s)" if raw_mode else "ref(s)"
+                    _display_message(
+                        env,
+                        f"Origin pane unavailable for paste; copied {valid_count} {label} to clipboard",
+                    )
+                    return 0
+                _display_message(env, "Session picker: could not inject or copy selection")
+                return 1
+
+            # Default action == "enter" (0 marked rows -> tmux-first jump / resume / IDE copy).
+            first = selected_rows[0]
+            kind = first[0]
+            pane_id = first[1] if len(first) > 1 else ""
+            tag = first[2] if len(first) > 2 else ""
+            sid = first[3] if len(first) > 3 else ""
+            coord = first[4] if len(first) > 4 else ""
+
+            if kind == "live":
+                if pane_id == origin_pane:
+                    return 0
+                if not jump_to_pane(pane_id, env):
+                    _display_message(env, f"Pane {coord or pane_id} is no longer available")
+                return 0
+
+            if kind == "disk" and sid.startswith("ide/"):
+                ref_text = sid if raw_mode else (f"{tag}:{sid}" if tag else sid)
+                sinks = live_sessions.copy_text_to_clipboard(ref_text, environment=env)
+                if not sinks:
+                    _display_message(env, "Session picker: clipboard copy failed")
+                    return 1
+                short_sid = f"{sid[:12]}…{sid[-4:]}" if len(sid) > 19 else sid
+                shown_ref = short_sid if raw_mode else f"{tag}:{short_sid}"
+                _display_message(env, f"Copied {shown_ref} (Antigravity IDE sessions cannot resume in tmux)")
+                return 0
+
+            if kind == "disk":
+                disk_path = state.lookup_disk_path(tag, sid)
+                return resume_disk_session(
+                    tag,
+                    sid,
+                    origin_pane=origin_pane,
+                    origin_window=origin_window,
+                    origin_cwd=origin_cwd_cached,
+                    disk_path=disk_path,
+                    raw_mode=raw_mode,
+                    env=env,
+                )
+
             return 0
-        return 0
-
-    if action_key == "ctrl-y":
-        copy_text = format_copy_payload(selected_rows, raw=raw_mode)
-        if not copy_text:
-            return 0
-        sinks = live_sessions.copy_text_to_clipboard(copy_text, environment=env)
-        if not sinks:
-            _display_message(env, "Session picker: clipboard copy failed")
-            return 1
-        if len(selected_rows) == 1:
-            row = selected_rows[0]
-            sid = row[3]
-            short_sid = f"{sid[:8]}…{sid[-4:]}" if len(sid) > 15 else sid
-            if raw_mode:
-                _display_message(env, f"Copied {short_sid} (raw) [{row[2]} · {row[4]}]")
-            else:
-                _display_message(env, f"Copied {row[2]}:{short_sid} [{row[4]}]")
-        else:
-            label = "raw session IDs" if raw_mode else "session refs"
-            _display_message(env, f"Copied {len(selected_rows)} {label}")
-        return 0
-
-    # Default action (Enter): inject refs (or raw sids when toggled via Ctrl+F) into origin pane.
-    payload = format_injection_payload(selected_rows, raw=raw_mode)
-    if not payload:
-        return 0
-    if inject_into_pane(origin_pane, payload, env):
-        return 0
-
-    # Safe fallback when origin pane is in copy-mode or disappeared: copy instead of losing selection.
-    sinks = live_sessions.copy_text_to_clipboard(payload, environment=env)
-    if sinks:
-        label = "raw ID(s)" if raw_mode else "ref(s)"
-        _display_message(env, f"Origin pane unavailable for paste; copied {len(selected_rows)} {label} to clipboard")
-        return 0
-    _display_message(env, "Session picker: could not inject or copy selection")
-    return 1
+    finally:
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (OSError, ValueError):
+                pass
 
 
 if __name__ == "__main__":

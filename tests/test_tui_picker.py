@@ -326,6 +326,88 @@ class TuiPickerUnitTests(unittest.TestCase):
         self.assertEqual(tui_picker.cell_width("\x1b[1;34m模型\x1b[0m"), 4)
         self.assertEqual(tui_picker.cell_width("e\u0301\u200b"), 1)
 
+    def test_cell_width_and_cell_handle_vs16_emoji_promotion_and_clusters(self):
+        # VS16 (U+FE0F) promotes narrow symbol bases (✈️, ⚙️, ❤️) to 2 terminal cells.
+        self.assertEqual(tui_picker.cell_width("✈️"), 2)
+        self.assertEqual(tui_picker.cell_width("⚙️"), 2)
+        self.assertEqual(tui_picker.cell_width("❤️"), 2)
+        self.assertEqual(tui_picker.cell_width("🔋"), 2)
+        # Already wide emoji + VS16 stays 2 cells (never 3).
+        self.assertEqual(tui_picker.cell_width("⚡\ufe0f"), 2)
+        # Keycap & regional-indicator flag & ZWJ clusters stay 2 cells.
+        self.assertEqual(tui_picker.cell_width("1\ufe0f\u20e3"), 2)
+        self.assertEqual(tui_picker.cell_width("🇯🇵"), 2)
+        self.assertEqual(tui_picker.cell_width("👨\u200d💻"), 2)
+        self.assertEqual(tui_picker.cell_width("🏳\ufe0f\u200d🌈"), 2)
+        # display_text() preserves ZWJ emoji clusters intact (never splits into 5 cells).
+        self.assertEqual(tui_picker.display_text("👨\u200d💻 dev"), "👨\u200d💻 dev")
+        self.assertEqual(tui_picker.cell_width(tui_picker.display_text("👨\u200d💻")), 2)
+        self.assertEqual(tui_picker.display_text("🏳\ufe0f\u200d🌈 flag"), "🏳\ufe0f\u200d🌈 flag")
+        self.assertEqual(tui_picker.cell_width(tui_picker.display_text("🏳\ufe0f\u200d🌈")), 2)
+        # Non-emoji ASCII followed by VS16 is NOT promoted.
+        self.assertEqual(tui_picker.cell_width("a\ufe0f"), 1)
+
+        # Exact padding & cluster-atomic truncation (never splits \u2708 from \ufe0f).
+        fitted = tui_picker.cell("1:4.1 ✈️", 8)
+        self.assertEqual(fitted, "1:4.1 ✈️")
+        self.assertEqual(tui_picker.cell_width(fitted), 8)
+        padded = tui_picker.cell("1:4.1 ✈️", 12)
+        self.assertEqual(tui_picker.cell_width(padded), 12)
+        clipped = tui_picker.cell("1:4.1 ✈️", 7)
+        self.assertEqual(tui_picker.cell_width(clipped), 7)
+        self.assertNotIn("\u2708", clipped)
+        self.assertEqual(clipped, "1:4.1 …")
+        clipped_mid = tui_picker.cell("a✈️b", 3)
+        self.assertEqual(tui_picker.cell_width(clipped_mid), 3)
+        self.assertEqual(clipped_mid, "a… ")
+
+    def test_concurrent_picker_server_avoids_head_of_line_blocking(self):
+        import socket as sock_mod
+        import tempfile
+        import threading
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def handler(raw: str) -> str:
+            cmd = raw.strip()
+            if cmd == "slow":
+                started.set()
+                release.wait(timeout=3.0)
+                return "SLOW_DONE"
+            return "FAST_OK"
+
+        def query(sock_path: Path, msg: str) -> str:
+            with sock_mod.socket(sock_mod.AF_UNIX, sock_mod.SOCK_STREAM) as c:
+                c.settimeout(2.0)
+                c.connect(str(sock_path))
+                c.sendall((msg + "\n").encode("utf-8"))
+                chunks: list[bytes] = []
+                while True:
+                    data = c.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+                return b"".join(chunks).decode("utf-8")
+
+        with tempfile.TemporaryDirectory(prefix="tp-", dir="/tmp") as td:
+            sp = Path(td) / "s"
+            with tui_picker.PickerServer(handler, sp, concurrent=True) as srv:
+                if srv.socket_path is None:
+                    self.skipTest("AF_UNIX PickerServer unavailable on this platform")
+                slow_out: list[str] = []
+                t = threading.Thread(target=lambda: slow_out.append(query(sp, "slow")))
+                t.start()
+                self.assertTrue(started.wait(timeout=2.0))
+                t0 = time.monotonic()
+                fast_resp = query(sp, "fast")
+                elapsed = time.monotonic() - t0
+                self.assertEqual(fast_resp, "FAST_OK")
+                self.assertLess(elapsed, 0.5)
+                release.set()
+                t.join(timeout=2.0)
+                self.assertEqual(slow_out, ["SLOW_DONE"])
+
     def test_cell_truncates_and_pads_plain_and_ansi_safely(self):
         padded = tui_picker.cell("模型", 6)
         self.assertEqual(tui_picker.cell_width(padded), 6)

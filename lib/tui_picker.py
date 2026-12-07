@@ -149,7 +149,7 @@ def strip_ansi(text: str) -> str:
 def display_text(value: object) -> str:
     """Normalize arbitrary text for plain-text display (ANSI- and control-safe)."""
     cleaned = strip_ansi(str(value))
-    return " ".join("".join(c if c.isprintable() else " " for c in cleaned).split())
+    return " ".join("".join(c if (c.isprintable() or c == "\u200d") else " " for c in cleaned).split())
 
 
 def style_dim(text: str, *, color: bool = True) -> str:
@@ -172,18 +172,87 @@ def style_warn(text: str, *, color: bool = True) -> str:
     return f"\x1b[33m{text}\x1b[0m" if color and text else text
 
 
-def _char_width(ch: str) -> int:
+def _is_zero_width(ch: str) -> bool:
     if ch in _ZERO_WIDTH_CHARS or unicodedata.combining(ch):
-        return 0
-    if unicodedata.category(ch) in ("Cf", "Mn", "Me"):
+        return True
+    return unicodedata.category(ch) in ("Cf", "Mn", "Me")
+
+
+def _char_width(ch: str) -> int:
+    if _is_zero_width(ch):
         return 0
     return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+
+
+def _is_regional_indicator(ch: str) -> bool:
+    return 0x1F1E6 <= ord(ch) <= 0x1F1FF
+
+
+def _is_vs16_promotable(ch: str) -> bool:
+    return ord(ch) >= 0x2000 or ch in ("\u00a9", "\u00ae")
+
+
+def _next_cluster(text: str, pos: int) -> tuple[str, int, int]:
+    """Read one visible grapheme cluster starting at pos -> (cluster, width, next_pos)."""
+    length = len(text)
+    ch = text[pos]
+    end = pos + 1
+    if _is_zero_width(ch):
+        return ch, 0, end
+
+    width = _char_width(ch)
+    if _is_regional_indicator(ch) and end < length and _is_regional_indicator(text[end]):
+        end += 1
+        width = 2
+
+    saw_vs16 = False
+    saw_keycap = False
+    while end < length:
+        nxt = text[end]
+        if nxt == "\x1b":
+            break
+        if nxt == "\ufe0f":
+            saw_vs16 = True
+            end += 1
+            continue
+        if nxt == "\u20e3":
+            saw_keycap = True
+            end += 1
+            continue
+        if nxt == "\u200d":
+            end += 1
+            if end < length and text[end] != "\x1b" and not _is_zero_width(text[end]) and ord(text[end]) >= 0x2000:
+                end += 1
+                width = max(width, 2)
+            continue
+        if 0x1F3FB <= ord(nxt) <= 0x1F3FF and width >= 1 and ord(ch) >= 0x2000:
+            end += 1
+            width = max(width, 2)
+            continue
+        if _is_zero_width(nxt):
+            end += 1
+            continue
+        break
+
+    if width == 1:
+        if saw_vs16 and _is_vs16_promotable(ch):
+            width = 2
+        elif saw_keycap and ch in "#*0123456789":
+            width = 2
+
+    return text[pos:end], width, end
 
 
 def cell_width(text: str) -> int:
     """Measure visible terminal cell width, ignoring ANSI CSI sequences."""
     plain = strip_ansi(text)
-    return sum(_char_width(ch) for ch in plain)
+    pos = 0
+    length = len(plain)
+    total = 0
+    while pos < length:
+        _, step, pos = _next_cluster(plain, pos)
+        total += step
+    return total
 
 
 def cell(text: str, width: int) -> str:
@@ -209,13 +278,12 @@ def cell(text: str, width: int) -> str:
             has_ansi = True
             pos = match.end()
             continue
-        ch = text[pos]
-        pos += 1
-        step = _char_width(ch)
+        cluster, step, next_pos = _next_cluster(text, pos)
+        pos = next_pos
         if used + step > budget:
             done = True
             break
-        parts.append(ch)
+        parts.append(cluster)
         used += step
 
     if has_ansi:
@@ -774,10 +842,18 @@ def socket_client_binary(env: dict[str, str] | None = None) -> str | None:
 class PickerServer:
     """In-process AF_UNIX callback server eliminating per-keystroke Python cold starts."""
 
-    def __init__(self, handler: Any, sock_path: Path, *, env: dict[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        handler: Any,
+        sock_path: Path,
+        *,
+        env: dict[str, str] | None = None,
+        concurrent: bool = False,
+    ) -> None:
         self._handler = handler
         self._requested_path = sock_path
         self._env = os.environ if env is None else env
+        self._concurrent = concurrent
         self.socket_path: Path | None = None
         self.nc_executable: str | None = None
         self._sock: socket.socket | None = None
@@ -792,7 +868,7 @@ class PickerServer:
         try:
             srv.bind(str(self._requested_path))
             os.chmod(self._requested_path, 0o600)
-            srv.listen(16)
+            srv.listen(32 if self._concurrent else 16)
             srv.settimeout(0.2)
         except OSError:
             srv.close()
@@ -811,6 +887,35 @@ class PickerServer:
             return str(dispatch(request) or "")
         return str(self._handler(request) or "")
 
+    def _handle_conn(self, conn: socket.socket) -> None:
+        with conn:
+            conn.settimeout(1.0)
+            chunks: list[bytes] = []
+            total = 0
+            try:
+                while total < 16384:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+                    if b"\n" in chunk:
+                        break
+            except OSError:
+                return
+            if not chunks:
+                return
+            request = b"".join(chunks).decode("utf-8", errors="replace")
+            try:
+                response = self._dispatch(request)
+            except Exception:
+                response = ""
+            if response:
+                try:
+                    conn.sendall(response.encode("utf-8"))
+                except OSError:
+                    pass
+
     def _serve(self) -> None:
         assert self._sock is not None
         while not self._stop.is_set():
@@ -820,33 +925,14 @@ class PickerServer:
                 continue
             except OSError:
                 break
-            with conn:
-                conn.settimeout(1.0)
-                chunks: list[bytes] = []
-                total = 0
-                try:
-                    while total < 16384:
-                        chunk = conn.recv(4096)
-                        if not chunk:
-                            break
-                        chunks.append(chunk)
-                        total += len(chunk)
-                        if b"\n" in chunk:
-                            break
-                except OSError:
-                    continue
-                if not chunks:
-                    continue
-                request = b"".join(chunks).decode("utf-8", errors="replace")
-                try:
-                    response = self._dispatch(request)
-                except Exception:
-                    response = ""
-                if response:
-                    try:
-                        conn.sendall(response.encode("utf-8"))
-                    except OSError:
-                        pass
+            if self._concurrent:
+                threading.Thread(
+                    target=self._handle_conn,
+                    args=(conn,),
+                    daemon=True,
+                ).start()
+            else:
+                self._handle_conn(conn)
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self._stop.set()
