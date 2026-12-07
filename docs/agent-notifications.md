@@ -226,7 +226,7 @@ and sends `SIGKILL` to `-child.pid` after hook exit, the adapter resolves
 `start_new_session=True` delivery worker.
 
 The dedicated sender is `~/Applications/MCode Notifier.app` (Bundle ID
-`com.alfheim.mcode-notifier`, executable `Contents/MacOS/mcode-notifier`),
+`com.alfheim.mcode-notifier.v2`, executable `Contents/MacOS/mcode-notifier`),
 built from shared `native/agent-notifier.m` and [`native/icons/mcode.svg`](../native/icons/mcode.svg)
 via [`bin/build-mcode-notifier`](../bin/build-mcode-notifier). Click-to-focus
 routes through [`bin/aipane-mcode-focus`](../bin/aipane-mcode-focus)

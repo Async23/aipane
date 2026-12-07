@@ -400,7 +400,7 @@ def check_mcode_notifier(audit: Audit, home: Path) -> None:
         )
         return
     if (
-        info.get("CFBundleIdentifier") != "com.alfheim.mcode-notifier"
+        info.get("CFBundleIdentifier") != "com.alfheim.mcode-notifier.v2"
         or info.get("CFBundleExecutable") != "mcode-notifier"
         or not executable.is_file()
         or not os.access(executable, os.X_OK)

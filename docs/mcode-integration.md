@@ -118,7 +118,7 @@ fallback) before generating `mcode --session <id>`.
 
 `bin/aipane-mcode-notify` delivers macOS notifications through the dedicated
 `UNUserNotificationCenter` bundle `~/Applications/MCode Notifier.app`
-(Bundle ID `com.alfheim.mcode-notifier`, executable `Contents/MacOS/mcode-notifier`),
+(Bundle ID `com.alfheim.mcode-notifier.v2`, executable `Contents/MacOS/mcode-notifier`),
 built from shared `native/agent-notifier.m` and `native/icons/mcode.svg`.
 
 | No. | Trigger | Notification |

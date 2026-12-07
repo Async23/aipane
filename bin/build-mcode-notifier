@@ -5,10 +5,10 @@ self_dir="$(cd "$(dirname "$0")" && pwd)"
 repo_root="$(cd "$self_dir/.." && pwd)"
 source_file="$repo_root/native/agent-notifier.m"
 icon_file="$repo_root/native/icons/mcode.svg"
-bundle_id="com.alfheim.mcode-notifier"
+bundle_id="com.alfheim.mcode-notifier.v2"
 output="$HOME/Applications/MCode Notifier.app"
-version="1.0.0"
-build="1"
+version="1.0.2"
+build="3"
 
 while (( $# > 0 )); do
   case "$1" in
@@ -53,7 +53,7 @@ stage_app="$build_root/.stage.noindex/$app_name"
 contents="$stage_app/Contents"
 macos_dir="$contents/MacOS"
 resources="$contents/Resources"
-iconset="$build_root/MCode.iconset"
+iconset="$build_root/MCodePorcelainWave.iconset"
 plist="$contents/Info.plist"
 
 mkdir -p "$macos_dir" "$resources" "$iconset" "$(dirname "$output")"
@@ -88,7 +88,7 @@ for icon_spec in \
   /usr/bin/sips -z "$pixels" "$pixels" "$build_root/mcode-icon-1024.png" \
     --out "$iconset/$filename" >/dev/null
 done
-/usr/bin/iconutil --convert icns --output "$resources/MCode.icns" "$iconset"
+/usr/bin/iconutil --convert icns --output "$resources/MCodePorcelainWave.icns" "$iconset"
 
 /usr/bin/plutil -create xml1 "$plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleIdentifier string $bundle_id" "$plist"
@@ -98,7 +98,7 @@ done
 /usr/libexec/PlistBuddy -c "Add :CFBundlePackageType string APPL" "$plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $version" "$plist"
 /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string $build" "$plist"
-/usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string MCode" "$plist"
+/usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string MCodePorcelainWave" "$plist"
 /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "$plist"
 /usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "$plist"
 /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 13.0" "$plist"

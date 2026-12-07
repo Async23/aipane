@@ -700,13 +700,13 @@ class AipaneDoctorTests(unittest.TestCase):
         with (app / "Info.plist").open("wb") as stream:
             plistlib.dump(
                 {
-                    "CFBundleIdentifier": "com.alfheim.mcode-notifier",
+                    "CFBundleIdentifier": "com.alfheim.mcode-notifier.v2",
                     "CFBundleExecutable": "mcode-notifier",
-                    "CFBundleIconFile": "MCode",
+                    "CFBundleIconFile": "MCodePorcelainWave",
                 },
                 stream,
             )
-        (app / "Resources/MCode.icns").write_bytes(b"icns")
+        (app / "Resources/MCodePorcelainWave.icns").write_bytes(b"icns")
         (mcode_dir / "config.yaml").write_text(
             "defaultModel: minimax/MiniMax-M4\nprovider:\n  minimax:\n    apiKey: sk-secret-never-echo\n",
             encoding="utf-8",
