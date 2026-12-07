@@ -147,6 +147,12 @@ bin/build-mcode-notifier --output '/path/to/.stage.noindex/MCode Notifier.app'
 ~/.local/bin/aipane-mcode-notify --test-notification
 ```
 
+If `-status` reports `denied`, enable MCode Notifier in **System Settings → Notifications**.
+The test command exits with a nonzero status when delivery fails. On success,
+look for a banner titled `MCode 通知验收 · 等待回答` (prefixed with the tmux
+coordinates when available). Check its icon and click it to verify the return
+to the originating pane.
+
 Preview notification formatting without writing state or sending banners:
 
 ```bash

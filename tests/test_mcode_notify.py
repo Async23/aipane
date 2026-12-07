@@ -263,6 +263,28 @@ class McodeNotifyCLITests(unittest.TestCase):
         self.assertIn("aipane-mcode-focus", data["notification"]["action"])
         self.assertIn("/private/tmp/tmux-501/default", data["notification"]["action"])
 
+    def test_test_notification_exit_status_tracks_sender(self) -> None:
+        app = self.home / "Test Notifier.app"
+        env = {"AIPANE_MCODE_NOTIFIER_APP": str(app)}
+        args = ["--test-notification"]
+        missing = self.run_notify(None, args, env)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertEqual(json.loads(missing.stdout)["channel"], "sender-missing")
+
+        binary = app / "Contents/MacOS/mcode-notifier"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("#!/bin/sh\nexit 7\n", encoding="utf-8")
+        binary.chmod(0o755)
+        denied = self.run_notify(None, args, env)
+        self.assertNotEqual(denied.returncode, 0)
+        self.assertEqual(json.loads(denied.stdout)["channel"], "sender-exit-7")
+        self.assertIn("System Settings", denied.stderr)
+
+        binary.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        accepted = self.run_notify(None, args, env)
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(json.loads(accepted.stdout)["channel"], "custom-app")
+
     def test_async_worker_survives_mcode_pgid_sigkill_and_delivers_resolved_tmux(self) -> None:
         # Install a fake MCode Notifier.app that sleeps past the hook's PGID reap
         # and writes all received CLI arguments to a marker file.

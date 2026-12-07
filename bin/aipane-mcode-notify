@@ -155,7 +155,12 @@ def main(argv: list[str] | None = None) -> int:
                 sort_keys=True,
             )
         )
-        return 0
+        if result.channel == "sender-exit-7":
+            print(
+                "Allow notifications for MCode Notifier in System Settings > Notifications.",
+                file=sys.stderr,
+            )
+        return 0 if result.outcome in {"delivered", "previewed"} else 1
 
     payload = _read_stdin_payload()
     if WORKER_FLAG in args:
@@ -190,5 +195,8 @@ def main(argv: list[str] | None = None) -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except Exception:
+    except Exception as error:
+        if "--test-notification" in sys.argv[1:]:
+            print(f"MCode notification test failed ({type(error).__name__}).", file=sys.stderr)
+            raise SystemExit(1)
         raise SystemExit(0)
