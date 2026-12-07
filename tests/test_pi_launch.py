@@ -18,11 +18,13 @@ import tempfile
 import termios
 import time
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 import pi_launch
+import tui_picker
 
 
 LAUNCHER = ROOT / "bin/aipane-pi-launch"
@@ -301,6 +303,282 @@ class PiCatalogUnitTests(unittest.TestCase):
         p_list = pi_launch.parse_args(["--list-models", "deepseek"])
         self.assertTrue(p_list.passthrough)
 
+    def test_layout_responsive_widths_openrouter_trim_and_seven_level_bar(self):
+        models = {
+            "providers": {
+                "aiproxy": {
+                    "name": "CLIProxyAPI (local)",
+                    "models": [
+                        {
+                            "id": "openrouter/claude-opus-5.5",
+                            "name": "Claude Opus 5.5 · OpenRouter",
+                            "reasoning": True,
+                            "input": ["text", "image"],
+                            "contextWindow": 1000000,
+                            "maxTokens": 128000,
+                            "thinkingLevelMap": {
+                                "off": "none",
+                                "minimal": None,
+                                "low": "low",
+                                "medium": "medium",
+                                "high": "high",
+                                "xhigh": None,
+                                "max": "max",
+                            },
+                        },
+                        {
+                            "id": "seven-level",
+                            "name": "Seven Level Ultra",
+                            "reasoning": True,
+                            "input": ["text", "image"],
+                            "contextWindow": 500000,
+                            "maxTokens": 128000,
+                            "thinkingLevelMap": {
+                                "off": "none",
+                                "minimal": "min",
+                                "low": "low",
+                                "medium": "medium",
+                                "high": "high",
+                                "xhigh": "xhigh",
+                                "max": "max",
+                            },
+                        },
+                        {
+                            "id": "minimax-m4",
+                            "name": "MiniMax M4",
+                            "reasoning": True,
+                            "input": ["text", "image"],
+                            "contextWindow": 1000000,
+                            "maxTokens": 262144,
+                            "thinkingLevelMap": {
+                                "off": None,
+                                "minimal": None,
+                                "low": "low",
+                                "medium": "medium",
+                                "high": "high",
+                                "xhigh": "xhigh",
+                                "max": "max",
+                            },
+                        },
+                    ],
+                }
+            }
+        }
+        settings = {
+            "defaultProvider": "aiproxy",
+            "defaultModel": "minimax-m4",
+            "defaultThinkingLevel": "max",
+        }
+        billing = {
+            "models": {
+                "openrouter/claude-opus-5.5": {"billing_source": "OpenRouter API"},
+                "seven-level": {"billing_source": "OpenAI Codex 订阅"},
+                "minimax-m4": {"billing_source": "MiniMax M Plan（中国区）"},
+            }
+        }
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            agent = tmp / "agent"
+            agent.mkdir()
+            (agent / "models.json").write_text(json.dumps(models), encoding="utf-8")
+            (agent / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+            billing_path = tmp / "billing.json"
+            billing_path.write_text(json.dumps(billing), encoding="utf-8")
+            cat = pi_launch.load_pi_catalog(
+                agent,
+                environment={"AIPANE_PI_BILLING_METADATA": str(billing_path)},
+            )
+            thinking = {m.key: "max" for m in cat.models}
+            for cols in (78, 80, 90, 100, 110):
+                for view in ("model", "flat"):
+                    page = pi_launch.build_picker_page(
+                        cat,
+                        view=view,
+                        thinking_by_model=thinking,
+                        default_key="aiproxy/minimax-m4",
+                        thinking_lock="bogus",
+                        columns=cols,
+                        color=True,
+                    )
+                    budget = cols - 8
+                    self.assertLessEqual(tui_picker.cell_width(page.header_wide), budget)
+                    self.assertLessEqual(tui_picker.cell_width(page.header_narrow), 36)
+                    self.assertIn("标记", page.header_wide)
+                    self.assertNotIn("bogus", page.subtitle)
+                    self.assertLessEqual(tui_picker.cell_width(page.ghost), 27)
+                    for row in page.rows:
+                        self.assertLessEqual(tui_picker.cell_width(row.wide_summary), budget)
+                        self.assertLessEqual(tui_picker.cell_width(row.narrow_summary), 36)
+                        for line in row.details.splitlines():
+                            self.assertLessEqual(tui_picker.cell_width(line), 72)
+                    if view == "model":
+                        self.assertIn("思考档位 (←/→)", page.header_wide)
+                        opus_row = next(r for r in page.rows if r.key.endswith("claude-opus-5.5"))
+                        opus_plain = tui_picker.strip_ansi(opus_row.wide_summary)
+                        self.assertIn("Claude Opus 5.5", opus_plain)
+                        self.assertNotIn("· OpenR", opus_plain)
+                        # 7-level bar never clips mid-bracket (complete [MAX] pill always intact).
+                        seven_row = next(r for r in page.rows if r.key.endswith("seven-level"))
+                        self.assertIn("[MAX]", tui_picker.strip_ansi(seven_row.wide_summary))
+
+            for wide_footer in (
+                pi_launch.FOOTER_MODEL_EMPTY_WIDE,
+                pi_launch.FOOTER_MODEL_ACTIVE_WIDE,
+                pi_launch.FOOTER_FLAT_EMPTY_WIDE,
+                pi_launch.FOOTER_FLAT_ACTIVE_WIDE,
+            ):
+                self.assertLessEqual(tui_picker.cell_width(wide_footer), 70)
+            for narrow_footer in (
+                pi_launch.FOOTER_MODEL_EMPTY_NARROW,
+                pi_launch.FOOTER_MODEL_ACTIVE_NARROW,
+                pi_launch.FOOTER_FLAT_EMPTY_NARROW,
+                pi_launch.FOOTER_FLAT_ACTIVE_NARROW,
+            ):
+                self.assertLessEqual(tui_picker.cell_width(narrow_footer), 36)
+
+            # Without billing metadata, OpenRouter suffix is preserved in row display name.
+            cat_nobill = pi_launch.load_pi_catalog(
+                agent,
+                environment={"AIPANE_PI_BILLING_METADATA": str(tmp / "missing.json")},
+            )
+            opus = cat_nobill.by_key()["aiproxy/openrouter/claude-opus-5.5"]
+            self.assertEqual(pi_launch._row_display_name(opus), "Claude Opus 5.5 · OpenRouter")
+
+    def test_should_auto_flat_distinguishes_model_names_from_thinking_tokens(self):
+        models = json.loads(json.dumps(SAMPLE_MODELS))
+        models["providers"]["aiproxy"]["models"].extend([
+            {
+                "id": "openrouter/claude-opus-5.5",
+                "name": "Claude Opus 5.5 · OpenRouter",
+                "reasoning": True,
+                "thinkingLevelMap": {"off": "none", "minimal": None, "low": "low", "medium": "medium", "high": "high", "xhigh": None, "max": "max"},
+            },
+            {
+                "id": "gpt-6.2-sol",
+                "name": "GPT-6.2 Sol",
+                "reasoning": True,
+                "thinkingLevelMap": {"off": None, "minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+            },
+            {
+                "id": "qwen3.8-max",
+                "name": "Qwen 3.8 Max",
+                "reasoning": True,
+                "thinkingLevelMap": {"off": "none", "minimal": None, "low": "low", "medium": "medium", "high": None, "xhigh": "xhigh", "max": None},
+            },
+            {
+                "id": "qwen3.8-flash",
+                "name": "Qwen 3.8 Flash",
+                "reasoning": True,
+                "thinkingLevelMap": {"off": "none", "minimal": None, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+            },
+        ])
+        with tempfile.TemporaryDirectory() as raw:
+            agent = Path(raw)
+            (agent / "models.json").write_text(json.dumps(models), encoding="utf-8")
+            (agent / "settings.json").write_text("{}", encoding="utf-8")
+            cat = pi_launch.load_pi_catalog(agent, environment={"AIPANE_PI_BILLING_METADATA": ""})
+            for stay_model in ("claude opus", "gpt sol", "deepseek flash", "qwen max", "qwen 3.8 max", "plain high", "max"):
+                with self.subTest(stay_model=stay_model):
+                    self.assertFalse(pi_launch.should_auto_flat(cat, stay_model))
+            for go_flat in ("deepseek max", "opus high", "kimi off", "argon low", "grok xh", "qwen max xh"):
+                with self.subTest(go_flat=go_flat):
+                    self.assertTrue(pi_launch.should_auto_flat(cat, go_flat))
+
+    def test_locate_session_file_fast_path_avoids_reading_unrelated_headers(self):
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw).resolve()
+            agent = tmp / "agent"
+            cwd = tmp / "proj"
+            cwd.mkdir(parents=True)
+            other_dir = agent / "sessions" / "--other-project--"
+            other_dir.mkdir(parents=True)
+            for idx in range(20):
+                (other_dir / f"2026-12-07T00-00-{idx:02d}-000Z_aaaaaaaa-0000-4000-8000-{idx:012d}.jsonl").write_text(
+                    json.dumps({"type": "session", "id": f"aaaaaaaa-0000-4000-8000-{idx:012d}", "cwd": "/other", "timestamp": "2026-12-07T00:00:00Z"}) + "\n",
+                    encoding="utf-8",
+                )
+            encoded = agent / "sessions" / pi_launch._encoded_cwd_dir(cwd)
+            encoded.mkdir(parents=True)
+            target = encoded / f"2026-12-07T01-00-00-000Z_{SID}.jsonl"
+            target.write_text(
+                json.dumps({"type": "session", "id": SID, "cwd": str(cwd), "timestamp": "2026-12-07T01:00:00Z"}) + "\n",
+                encoding="utf-8",
+            )
+
+            real_reader = pi_launch._read_session_header
+            with mock.patch.object(pi_launch, "_read_session_header", wraps=real_reader) as spy:
+                # Fresh unknown UUID only scans encoded_dir (1 file), never opens 20 unrelated project files!
+                fresh_uuid = "99999999-9999-4999-8999-999999999999"
+                miss = pi_launch._locate_session_file(
+                    cwd=cwd, agent_dir=agent, settings={}, session_ref=None,
+                    session_id=fresh_uuid, fork_ref=None, continue_session=False,
+                    cli_session_dir=None, environment={},
+                )
+                self.assertIsNone(miss)
+                self.assertLessEqual(spy.call_count, 1)
+
+            with mock.patch.object(pi_launch, "_read_session_header", wraps=real_reader) as spy2:
+                hit = pi_launch._locate_session_file(
+                    cwd=cwd, agent_dir=agent, settings={}, session_ref=None,
+                    session_id=SID, fork_ref=None, continue_session=False,
+                    cli_session_dir=None, environment={},
+                )
+                self.assertEqual(hit, target)
+                self.assertEqual(spy2.call_count, 1)
+
+    def test_filter_catalog_by_provider_and_refresh_hardening(self):
+        models = json.loads(json.dumps(SAMPLE_MODELS))
+        models["providers"]["direct"] = {
+            "name": "Direct API",
+            "models": [{"id": "direct-one", "name": "Direct One", "reasoning": False, "contextWindow": 128000, "maxTokens": 16384}],
+        }
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            agent = tmp / "agent"
+            agent.mkdir()
+            (agent / "models.json").write_text(json.dumps(models), encoding="utf-8")
+            (agent / "settings.json").write_text(json.dumps({"defaultThinkingLevel": "high"}), encoding="utf-8")
+            cat = pi_launch.load_pi_catalog(agent, environment={"AIPANE_PI_BILLING_METADATA": ""})
+            filtered = pi_launch.filter_catalog_by_provider(cat, "direct")
+            self.assertEqual([m.key for m in filtered.models], ["direct/direct-one"])
+            with self.assertRaises(ValueError) as ctx:
+                pi_launch.filter_catalog_by_provider(cat, "unknown")
+            self.assertIn("direct", str(ctx.exception))
+
+            # Harden refresh(): broken JSON in subprocess mode (self._catalog=None) must not crash.
+            state_file = tmp / "ui-state.json"
+            records_file = tmp / "r.dat"
+            records_file.write_text("cached-records\0", encoding="utf-8")
+            ui_state = {
+                "view": "model",
+                "thinking": {"aiproxy/deepseek-flash": "high"},
+                "settings_defaults": {"aiproxy/deepseek-flash": "high"},
+                "stepped_keys": [],
+                "default_key": "aiproxy/deepseek-flash",
+                "agent_dir": str(agent),
+                "thinking_lock": None,
+                "provider_filter": None,
+                "columns": 100,
+                "color": False,
+                "auto_flat_flag": str(tmp / "auto.flag"),
+                "manual_flat_flag": str(tmp / "manual.flag"),
+                "family_label_file": str(tmp / "fam.txt"),
+                "flat_label_file": str(tmp / "flat.txt"),
+                "records_file": str(records_file),
+            }
+            (agent / "models.json").write_text("{broken json", encoding="utf-8")
+            session = pi_launch._PiPickerSession(state_file=state_file, ui_state=ui_state, env={"AIPANE_PI_BILLING_METADATA": ""}, catalog=None)
+            self.assertEqual(session.refresh(), "cached-records\0")
+
+            # Restore valid models.json and update settings.json modelThinkingLevels: refresh syncs unstepped defaults.
+            (agent / "models.json").write_text(json.dumps(SAMPLE_MODELS), encoding="utf-8")
+            updated_settings = json.loads(json.dumps(SAMPLE_SETTINGS))
+            updated_settings["modelThinkingLevels"]["aiproxy/deepseek-flash"] = "max"
+            (agent / "settings.json").write_text(json.dumps(updated_settings), encoding="utf-8")
+            refreshed = session.refresh()
+            self.assertIn("[MAX]", refreshed)
+            self.assertEqual(session.ui_state["thinking"]["aiproxy/deepseek-flash"], "max")
+
 
 class PiLauncherEndToEndTests(unittest.TestCase):
     def setUp(self):
@@ -507,33 +785,40 @@ class PiLauncherEndToEndTests(unittest.TestCase):
             ["--provider", "aiproxy", "--model", "gcp/gemini-4-argon", "--thinking", "low"],
         )
 
-        # 3. Non-reasoning model omits --thinking; Ctrl+R reloads newly added model from models.json.
-        proc3, master3 = self.spawn_pty([])
-        _read_until(master3, b"Gemini 4 Argon")
-        updated_models = json.loads((self.agent / "models.json").read_text(encoding="utf-8"))
-        updated_models["providers"]["aiproxy"]["models"].append({
-            "id": "fresh-zero",
-            "name": "Fresh Zero",
-            "reasoning": False,
-            "input": ["text"],
-            "contextWindow": 200000,
-            "maxTokens": 32768,
-        })
-        (self.agent / "models.json").write_text(json.dumps(updated_models), encoding="utf-8")
-        updated_settings = json.loads((self.agent / "settings.json").read_text(encoding="utf-8"))
-        updated_settings["enabledModels"].append("aiproxy/fresh-zero")
-        (self.agent / "settings.json").write_text(json.dumps(updated_settings), encoding="utf-8")
-        os.write(master3, b"\x12")  # Ctrl+R reload
-        _read_until(master3, b"Fresh Zero")
-        os.write(master3, b"Fresh")
-        _read_until(master3, b"1/7")
-        os.write(master3, b"\r")
-        rc3, out3 = self._finish_pty(proc3, master3)
-        self.assertEqual(rc3, 0, out3)
-        self.assertEqual(
-            self._extract_native(out3)["args"],
-            ["--provider", "aiproxy", "--model", "fresh-zero"],
-        )
+        # 3. Non-reasoning model omits --thinking; Ctrl+R reloads newly added model in BOTH socket and no-socket modes.
+        for disable_socket, model_id, display_name in (
+            (False, "fresh-zero", "Fresh Zero"),
+            (True, "brand-new-nosock", "Brand New NoSock"),
+        ):
+            with self.subTest(disable_socket=disable_socket, model_id=model_id):
+                extra = {"AIPANE_PICKER_NO_SOCKET": "1"} if disable_socket else {}
+                proc3, master3 = self.spawn_pty([], **extra)
+                _read_until(master3, "←/→ 调档".encode("utf-8"))
+                updated_models = json.loads((self.agent / "models.json").read_text(encoding="utf-8"))
+                updated_models["providers"]["aiproxy"]["models"].append({
+                    "id": model_id,
+                    "name": display_name,
+                    "reasoning": False,
+                    "input": ["text"],
+                    "contextWindow": 200000,
+                    "maxTokens": 32768,
+                })
+                (self.agent / "models.json").write_text(json.dumps(updated_models), encoding="utf-8")
+                updated_settings = json.loads((self.agent / "settings.json").read_text(encoding="utf-8"))
+                updated_settings["enabledModels"].append(f"aiproxy/{model_id}")
+                (self.agent / "settings.json").write_text(json.dumps(updated_settings), encoding="utf-8")
+                expected_total = len(updated_settings["enabledModels"]) - 1  # minus forbidden antigravity
+                os.write(master3, b"\x12")  # Ctrl+R reload
+                _read_until(master3, display_name.encode("utf-8"))
+                os.write(master3, display_name.split()[0].encode("utf-8"))
+                _read_until(master3, f"1/{expected_total}".encode("utf-8"))
+                os.write(master3, b"\r")
+                rc3, out3 = self._finish_pty(proc3, master3)
+                self.assertEqual(rc3, 0, out3)
+                self.assertEqual(
+                    self._extract_native(out3)["args"],
+                    ["--provider", "aiproxy", "--model", model_id],
+                )
 
     def _run_text_pty(self, args: list[str], send_line: bytes, **extra_env) -> dict:
         proc, master = self.spawn_pty(args, TERM="dumb", **extra_env)
@@ -596,6 +881,352 @@ class PiLauncherEndToEndTests(unittest.TestCase):
         saved = json.loads((self.state / "pi/picker-state.json").read_text(encoding="utf-8"))
         # Untouched grok-4.7 keeps xhigh!
         self.assertEqual(saved["thinking_by_model"]["aiproxy/grok-4.7"], "xhigh")
+
+    def test_pty_arrow_keys_empty_and_filtered_clamping_and_footer(self):
+        if not shutil.which("fzf"):
+            self.skipTest("fzf not installed")
+        # 1. Empty query: default GPT-6.2 Astra starts at [MAX] (upper bound); Right clamps (no wrap to min!),
+        # Left steps to [XH]. Then type "deepseek" (filtered!), Down to Flash (default high), Right x2 clamps at max,
+        # Left x3 clamps at low, Enter -> launches deepseek-flash --thinking low.
+        proc, master = self.spawn_pty([])
+        initial = _read_until(master, "←/→ 调档".encode("utf-8"))
+        plain_init = ANSI_RE.sub(b"", initial).decode("utf-8", errors="replace")
+        self.assertIn("←/→ 调档", plain_init)
+        self.assertIn("↑/↓ 选", plain_init)
+        # At upper bound MAX -> Right arrow must clamp (not wrap to minimal).
+        os.write(master, b"\x1b[C\x1b[C")
+        time.sleep(0.2)
+        os.write(master, b"\x1b[D")  # Left -> xhigh
+        _read_until(master, b"[XH]")
+        # Now filter by "deepseek" (non-empty query) -> arrow keys must STILL step thinking!
+        os.write(master, b"deepseek")
+        _read_until(master, b"1/6")
+        os.write(master, b"\x1b[C\x1b[C")  # high -> max -> clamped at max
+        _read_until(master, b"[MAX]")
+        os.write(master, b"\x1b[D\x1b[D\x1b[D")  # max -> high -> low -> clamped at low
+        _read_until(master, b"[LOW]")
+        os.write(master, b"\r")
+        rc, out = self._finish_pty(proc, master)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(
+            self._extract_native(out)["args"],
+            ["--provider", "aiproxy", "--model", "deepseek-flash", "--thinking", "low"],
+        )
+
+    def test_pty_multiword_model_names_stay_in_model_view_and_deepseek_max_auto_flats(self):
+        if not shutil.which("fzf"):
+            self.skipTest("fzf not installed")
+        models = json.loads(json.dumps(SAMPLE_MODELS))
+        models["providers"]["aiproxy"]["models"].extend([
+            {
+                "id": "openrouter/claude-opus-5.5",
+                "name": "Claude Opus 5.5 · OpenRouter",
+                "reasoning": True,
+                "input": ["text", "image"],
+                "contextWindow": 1000000,
+                "maxTokens": 128000,
+                "thinkingLevelMap": {"off": "none", "minimal": None, "low": "low", "medium": "medium", "high": "high", "xhigh": None, "max": "max"},
+            },
+            {
+                "id": "gpt-6.2-sol",
+                "name": "GPT-6.2 Sol",
+                "reasoning": True,
+                "input": ["text", "image"],
+                "contextWindow": 500000,
+                "maxTokens": 128000,
+                "thinkingLevelMap": {"off": None, "minimal": "low", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+            },
+            {
+                "id": "qwen3.8-max",
+                "name": "Qwen 3.8 Max",
+                "reasoning": True,
+                "input": ["text", "image"],
+                "contextWindow": 1000000,
+                "maxTokens": 131072,
+                "thinkingLevelMap": {"off": "none", "minimal": None, "low": "low", "medium": "medium", "high": None, "xhigh": "xhigh", "max": None},
+            },
+        ])
+        settings = json.loads(json.dumps(SAMPLE_SETTINGS))
+        settings["enabledModels"].extend([
+            "aiproxy/openrouter/claude-opus-5.5",
+            "aiproxy/gpt-6.2-sol",
+            "aiproxy/qwen3.8-max",
+        ])
+        settings["modelThinkingLevels"].update({
+            "aiproxy/openrouter/claude-opus-5.5": "high",
+            "aiproxy/gpt-6.2-sol": "max",
+            "aiproxy/qwen3.8-max": "xhigh",
+        })
+        billing = json.loads(json.dumps(SAMPLE_BILLING))
+        billing["models"]["openrouter/claude-opus-5.5"] = {"billing_source": "OpenRouter API"}
+        billing["models"]["qwen3.8-max"] = {"billing_source": "百炼 API（北京）"}
+        (self.agent / "models.json").write_text(json.dumps(models), encoding="utf-8")
+        (self.agent / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+        (self.claude_dir / "model-routing.json").write_text(json.dumps(billing), encoding="utf-8")
+
+        # 1. "claude opus" stays in model view and preserves configured high (NOT downgraded to off).
+        p1, m1 = self.spawn_pty([])
+        _read_until(m1, b"GPT-6.2 Astra")
+        os.write(m1, b"claude opus")
+        _read_until(m1, b"1/9")
+        time.sleep(0.15)
+        os.write(m1, b"\r")
+        rc1, out1 = self._finish_pty(p1, m1)
+        self.assertEqual(rc1, 0, out1)
+        self.assertEqual(
+            self._extract_native(out1)["args"],
+            ["--provider", "aiproxy", "--model", "openrouter/claude-opus-5.5", "--thinking", "high"],
+        )
+
+        # 2. "gpt sol" stays in model view and preserves max (NOT downgraded to minimal).
+        p2, m2 = self.spawn_pty([])
+        _read_until(m2, b"GPT-6.2 Sol")
+        os.write(m2, b"gpt sol")
+        _read_until(m2, b"1/9")
+        time.sleep(0.15)
+        os.write(m2, b"\r")
+        rc2, out2 = self._finish_pty(p2, m2)
+        self.assertEqual(rc2, 0, out2)
+        self.assertEqual(
+            self._extract_native(out2)["args"],
+            ["--provider", "aiproxy", "--model", "gpt-6.2-sol", "--thinking", "max"],
+        )
+
+        # 3. "qwen max" stays in model view (Qwen 3.8 Max has no max thinking) AND Left arrow steps xhigh -> medium.
+        p3, m3 = self.spawn_pty([])
+        _read_until(m3, b"Qwen 3.8 Max")
+        os.write(m3, b"qwen max")
+        _read_until(m3, b"1/9")
+        time.sleep(0.15)
+        os.write(m3, b"\x1b[D")  # xhigh -> medium
+        _read_until(m3, b"[MED]")
+        os.write(m3, b"\r")
+        rc3, out3 = self._finish_pty(p3, m3)
+        self.assertEqual(rc3, 0, out3)
+        self.assertEqual(
+            self._extract_native(out3)["args"],
+            ["--provider", "aiproxy", "--model", "qwen3.8-max", "--thinking", "medium"],
+        )
+
+        # 4. "deepseek max" auto-expands to flat view and selects DeepSeek V4.1 Flash (max).
+        p4, m4 = self.spawn_pty([])
+        _read_until(m4, b"GPT-6.2 Astra")
+        os.write(m4, b"deepseek max")
+        _read_until(m4, "全部档位".encode("utf-8"))
+        _read_until(m4, b"DeepSeek V4.1 Flash (max)")
+        os.write(m4, b"\r")
+        rc4, out4 = self._finish_pty(p4, m4)
+        self.assertEqual(rc4, 0, out4)
+        self.assertEqual(
+            self._extract_native(out4)["args"],
+            ["--provider", "aiproxy", "--model", "deepseek-flash", "--thinking", "max"],
+        )
+
+    def test_pty_hidden_search_text_wide_and_narrow(self):
+        if not shutil.which("fzf"):
+            self.skipTest("fzf not installed")
+        billing = json.loads(json.dumps(SAMPLE_BILLING))
+        billing["models"]["kimi-k3"] = {"billing_source": "百炼 API（北京）"}
+        (self.claude_dir / "model-routing.json").write_text(json.dumps(billing), encoding="utf-8")
+
+        # Wide (110 cols): "gcp" matches hidden model_id `gcp/gemini-4-argon`;
+        # "aiproxy", "medium", and "xhigh" also match via hidden search_text.
+        p1, m1 = self.spawn_pty([], columns=110)
+        _read_until(m1, "←/→ 调档".encode("utf-8"))
+        os.write(m1, b"gcp")
+        _read_until(m1, b"1/6")
+        os.write(m1, b"\r")
+        rc1, out1 = self._finish_pty(p1, m1)
+        self.assertEqual(rc1, 0, out1)
+        self.assertEqual(self._extract_native(out1)["args"][3], "gcp/gemini-4-argon")
+
+        p1b, m1b = self.spawn_pty([], columns=110)
+        _read_until(m1b, "←/→ 调档".encode("utf-8"))
+        os.write(m1b, b"aiproxy")
+        _read_until(m1b, b"6/6")
+        os.write(m1b, b"\x15medium")  # Ctrl+U clear, then search full level name "medium"
+        _read_until(m1b, b"3/6")
+        os.write(m1b, b"\x15xhigh")   # Ctrl+U clear, then search full level name "xhigh"
+        _read_until(m1b, b"2/6")
+        os.write(m1b, b"\r")
+        rc1b, out1b = self._finish_pty(p1b, m1b)
+        self.assertEqual(rc1b, 0, out1b)
+        self.assertIn(self._extract_native(out1b)["args"][3], ("gpt-6.2-astra", "grok-4.7"))
+
+        # Narrow (60 cols): "codex" and "百炼" match via hidden search_text even though narrow row hides provider!
+        p2, m2 = self.spawn_pty([], columns=60)
+        _read_until(m2, "←/→ 调档".encode("utf-8"))
+        os.write(m2, b"codex")
+        _read_until(m2, b"1/6")
+        os.write(m2, b"\r")
+        rc2, out2 = self._finish_pty(p2, m2)
+        self.assertEqual(rc2, 0, out2)
+        self.assertEqual(self._extract_native(out2)["args"][3], "gpt-6.2-astra")
+
+        p3, m3 = self.spawn_pty([], columns=60)
+        _read_until(m3, "←/→ 调档".encode("utf-8"))
+        os.write(m3, "百炼".encode("utf-8"))
+        _read_until(m3, b"1/6")
+        os.write(m3, b"\r")
+        rc3, out3 = self._finish_pty(p3, m3)
+        self.assertEqual(rc3, 0, out3)
+        self.assertEqual(self._extract_native(out3)["args"][3], "kimi-k3")
+
+    def test_pty_layered_esc_from_ctrl_t_and_flat_toggle_records_stepped_keys(self):
+        if not shutil.which("fzf"):
+            self.skipTest("fzf not installed")
+        # 1. Ctrl+T -> manual flat view -> Esc collapses to model view (does NOT abort!) -> second Esc cancels cleanly.
+        p1, m1 = self.spawn_pty([])
+        _read_until(m1, "←/→ 调档".encode("utf-8"))
+        os.write(m1, b"\x14")  # Ctrl+T -> flat view
+        flat_buf = _read_until(m1, "Esc 返回".encode("utf-8"))
+        flat_plain = ANSI_RE.sub(b"", flat_buf).decode("utf-8", errors="replace")
+        self.assertIn("全部档位", flat_plain)
+        self.assertNotIn("←/→ 调档", flat_plain)
+        os.write(m1, b"\x1b")  # First Esc collapses back to model view
+        back_buf = _read_until(m1, "←/→ 调档".encode("utf-8"))
+        self.assertIn("按模型", ANSI_RE.sub(b"", back_buf).decode("utf-8", errors="replace"))
+        os.write(m1, b"\x1b")  # Second Esc cancels
+        rc1, out1 = self._finish_pty(p1, m1)
+        self.assertEqual(rc1, 130)
+        self.assertIn("已取消启动。", out1)
+        self.assertNotIn("\r\n\r\n已取消启动。", out1)
+
+        # 2. Ctrl+T -> navigate to GPT-6.2 Astra (xhigh) -> Ctrl+T back to model -> move down to DeepSeek -> Enter.
+        # Verify GPT-6.2 Astra's level change via flat->model toggle is recorded in stepped_keys & saved!
+        p2, m2 = self.spawn_pty([])
+        _read_until(m2, "←/→ 调档".encode("utf-8"))
+        os.write(m2, b"\x14")  # Ctrl+T -> focuses GPT-6.2 Astra (max)
+        _read_until(m2, "思考档位：max".encode("utf-8"))
+        os.write(m2, b"\x1b[A")  # Up -> GPT-6.2 Astra (xhigh)
+        _read_until(m2, "思考档位：xhigh".encode("utf-8"))
+        os.write(m2, b"\x14")  # Ctrl+T back to model view (should record gpt-6.2-astra -> xhigh)
+        _read_until(m2, b"[XH]")
+        os.write(m2, b"\x1b[B")  # Down -> DeepSeek V4.1 Flash
+        _read_until(m2, b"DeepSeek V4.1 Flash")
+        time.sleep(0.1)
+        os.write(m2, b"\r")
+        rc2, out2 = self._finish_pty(p2, m2)
+        self.assertEqual(rc2, 0, out2)
+        self.assertEqual(self._extract_native(out2)["args"][3], "deepseek-flash")
+        saved = json.loads((self.state / "pi/picker-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved["thinking_by_model"]["aiproxy/gpt-6.2-astra"], "xhigh")
+
+    def test_pty_provider_filter_oneshot_thinking_persistence_and_invalid_thinking(self):
+        if not shutil.which("fzf"):
+            self.skipTest("fzf not installed")
+        models = json.loads(json.dumps(SAMPLE_MODELS))
+        models["providers"]["direct"] = {
+            "name": "Direct API",
+            "models": [
+                {
+                    "id": "direct-fast",
+                    "name": "Direct Fast",
+                    "reasoning": True,
+                    "input": ["text"],
+                    "contextWindow": 200000,
+                    "maxTokens": 32768,
+                    "thinkingLevelMap": {"off": None, "minimal": None, "low": "low", "medium": None, "high": "high", "xhigh": None, "max": None},
+                }
+            ],
+        }
+        settings = json.loads(json.dumps(SAMPLE_SETTINGS))
+        settings["enabledModels"].append("direct/direct-fast")
+        (self.agent / "models.json").write_text(json.dumps(models), encoding="utf-8")
+        (self.agent / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+
+        # 1. --provider direct filters picker to only direct models.
+        p1, m1 = self.spawn_pty(["--provider", "direct"])
+        _read_until(m1, b"Direct Fast")
+        os.write(m1, b"\r")
+        rc1, out1 = self._finish_pty(p1, m1)
+        self.assertEqual(rc1, 0, out1)
+        self.assertEqual(
+            self._extract_native(out1)["args"],
+            ["--provider", "direct", "--model", "direct-fast", "--thinking", "high"],
+        )
+
+        # 2. Unknown --provider fails fast with clear error in PTY.
+        p_bad_prov, m_bad_prov = self.spawn_pty(["--provider", "nonexistent"])
+        rc_bp, out_bp = self._finish_pty(p_bad_prov, m_bad_prov)
+        self.assertEqual(rc_bp, 1)
+        self.assertIn("nonexistent", out_bp)
+
+        # 3. Invalid --thinking fails fast with clear error in PTY.
+        p_bad_th, m_bad_th = self.spawn_pty(["--thinking", "bogus"])
+        rc_bt, out_bt = self._finish_pty(p_bad_th, m_bad_th)
+        self.assertEqual(rc_bt, 1)
+        self.assertIn("bogus", out_bt)
+
+        # 4. One-shot --thinking low does NOT overwrite chosen model's saved thinking unless stepped.
+        state_path = self.state / "pi/picker-state.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state_path.write_text(json.dumps({
+            "version": 1,
+            "last_model": "aiproxy/deepseek-flash",
+            "thinking_by_model": {"aiproxy/deepseek-flash": "max", "aiproxy/grok-4.7": "xhigh"},
+            "last_seen_settings_model": "aiproxy/gpt-6.2-astra",
+            "last_seen_settings_thinking": "max",
+        }), encoding="utf-8")
+
+        p2, m2 = self.spawn_pty(["--thinking", "low"])
+        _read_until(m2, b"DeepSeek V4.1 Flash")
+        os.write(m2, b"\r")
+        rc2, out2 = self._finish_pty(p2, m2)
+        self.assertEqual(rc2, 0, out2)
+        self.assertEqual(
+            self._extract_native(out2)["args"],
+            ["--provider", "aiproxy", "--model", "deepseek-flash", "--thinking", "low"],
+        )
+        saved_after_lock = json.loads(state_path.read_text(encoding="utf-8"))
+        # Saved thinking for chosen deepseek-flash MUST stay "max"!
+        self.assertEqual(saved_after_lock["thinking_by_model"]["aiproxy/deepseek-flash"], "max")
+        self.assertEqual(saved_after_lock["thinking_by_model"]["aiproxy/grok-4.7"], "xhigh")
+
+        # 4b. Stepping away and back onto locked level still preserves saved memory ("max").
+        p2b, m2b = self.spawn_pty(["--thinking", "low"])
+        _read_until(m2b, "←/→ 调档".encode("utf-8"))
+        os.write(m2b, b"\x1b[C")  # low -> high
+        _read_until(m2b, b"[HIGH]")
+        os.write(m2b, b"\x1b[D")  # high -> back to low
+        _read_until(m2b, b"[LOW]")
+        os.write(m2b, b"\r")
+        rc2b, out2b = self._finish_pty(p2b, m2b)
+        self.assertEqual(rc2b, 0, out2b)
+        self.assertEqual(
+            self._extract_native(out2b)["args"],
+            ["--provider", "aiproxy", "--model", "deepseek-flash", "--thinking", "low"],
+        )
+        saved_after_roundtrip = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_after_roundtrip["thinking_by_model"]["aiproxy/deepseek-flash"], "max")
+
+        # 5. Explicitly stepping during --thinking low DOES persist the newly stepped level.
+        p3, m3 = self.spawn_pty(["--thinking", "low"])
+        _read_until(m3, b"DeepSeek V4.1 Flash")
+        os.write(m3, b"\x1b[C")  # low -> high
+        _read_until(m3, b"[HIGH]")
+        os.write(m3, b"\r")
+        rc3, out3 = self._finish_pty(p3, m3)
+        self.assertEqual(rc3, 0, out3)
+        self.assertEqual(
+            self._extract_native(out3)["args"],
+            ["--provider", "aiproxy", "--model", "deepseek-flash", "--thinking", "high"],
+        )
+        saved_after_step = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved_after_step["thinking_by_model"]["aiproxy/deepseek-flash"], "high")
+
+        # 6. Text fallback ambiguous thinking query narrows into a numbered variant list.
+        proc_amb, master_amb = self.spawn_pty([], TERM="dumb")
+        _read_until(master_amb, "序号或名称".encode("utf-8"))
+        os.write(master_amb, b"high\n")
+        _read_until(master_amb, "匹配档位".encode("utf-8"))
+        os.write(master_amb, b"2\n")
+        rc_amb, out_amb = self._finish_pty(proc_amb, master_amb)
+        self.assertEqual(rc_amb, 0, out_amb)
+        self.assertEqual(
+            self._extract_native(out_amb)["args"],
+            ["--provider", "aiproxy", "--model", "deepseek-flash", "--thinking", "high"],
+        )
 
 
 if __name__ == "__main__":

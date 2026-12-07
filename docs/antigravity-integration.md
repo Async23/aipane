@@ -9,19 +9,27 @@ The default follows agy's own permission settings.
 layer for both `ai a` and direct `agy` invocations:
 
 - **Model family & inline effort picker**: Collapses `agy models` variants into
-  a compact model-family view (9 families on plan quota) with per-family effort
-  memory, a unified home-row `Ctrl+HJKL` compass (`Ctrl+J`/`Ctrl+K` navigation
-  and `Ctrl+H`/`Ctrl+L` effort stepping in both empty and active queries, while
-  physical Backspace edits the search box; `←`/`→` on empty queries and
-  `Option+h`/`Option+l`, `Option+,`/`Option+.` also remain supported), automatic
-  expansion to flat variants when typing multi-word or effort queries (e.g.
-  `neon xh`, `opus low`), `Ctrl+T` manual view toggle, and `Ctrl+R` live catalog
-  refresh.
+  a compact model-family view with per-family effort memory, ANSI-styled inline
+  effort bars, and a pinned native footer. `↑`/`↓` (plus `Ctrl+J`/`Ctrl+K`,
+  `Tab`/`Shift+Tab`) navigate rows while `←`/`→` (plus `Shift+←`/`→`,
+  `Ctrl+H`/`Ctrl+L`, `Option+h`/`Option+l`, `Option+,`/`Option+.`) step effort
+  unconditionally in both empty and filtered queries, clamping cleanly at
+  min/max boundaries (`Option+←`/`→` and `Ctrl+B`/`Ctrl+F` move the search
+  cursor when needed). Multi-word model names (e.g. `claude opus`,
+  `gemini 3.8 flash`) stay in family view so `←`/`→` stepping keeps working;
+  queries that include a matching effort or variant tag (e.g. `neon xh`,
+  `opus low`, `orchestrator carbon`) automatically expand to flat variants, and
+  hidden slug search works in both wide and narrow panes. `Ctrl+T` toggles flat
+  view while preserving focus, `Esc` is layered (clear query -> collapse flat
+  view -> cancel), and `Ctrl+R` refreshes the catalog quietly in-place while
+  preserving cursor position.
 - **SWR catalog cache & quota display**: Reads the local catalog cache
   (`$AIPANE_STATE_DIR/agy/catalog-*.json`) immediately on launch and refreshes
   stale or version-changed catalogs in a detached single-flight background
-  process. Displays recent quota remaining from `aipane-agy status` snapshots
-  without fabricating values past reset boundaries.
+  process (including on stale `Ctrl+G` route switches). Displays recent quota
+  remaining from `aipane-agy status` snapshots without fabricating values past
+  reset boundaries, highlights exhausted (`0%`) or stale (`待刷新`) buckets, and
+  hides the quota column when unavailable or on pay-as-you-go GCP routes.
 - **Three-way preference reconciliation**: Tracks confirmed selections in
   `$AIPANE_STATE_DIR/agy/picker-state.json` alongside `last_seen_settings_model`,
   so in-session `/model` changes are respected while unrelated `settings.json`

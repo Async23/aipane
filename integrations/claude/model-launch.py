@@ -14,7 +14,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from model_picker import select_model
+from model_picker import ModelSelection, select_model_and_effort
 
 
 HOME = Path.home()
@@ -43,26 +43,83 @@ def read_json(path: Path) -> dict:
     return data
 
 
-def remembered_model(options: list[dict], models: dict) -> str | None:
-    """Only offer a remembered choice that is still in the current menu."""
+def read_picker_state() -> dict:
     try:
-        model = read_json(CONFIG / "model-picker-state.json").get("last_model")
+        return read_json(CONFIG / "model-picker-state.json")
     except ValueError:
-        return None
+        return {}
+
+
+def remembered_model(options: list[dict], models: dict, state: dict | None = None) -> str | None:
+    """Only offer a remembered choice that is still in the current menu."""
+    data = read_picker_state() if state is None else state
+    model = data.get("last_model")
     if (isinstance(model, str) and model in models
             and any(option.get("model") == model for option in options)):
         return model
     return None
 
 
-def remember_model(model: str) -> None:
+def remembered_efforts(state: dict, models: dict) -> tuple[dict[str, str], dict[str, str]]:
+    """Extract valid per-model remembered efforts and their recorded base defaults."""
+    raw_efforts = state.get("effort_by_model")
+    raw_bases = state.get("base_effort_by_model")
+    efforts = (
+        {k: v for k, v in raw_efforts.items() if isinstance(k, str) and isinstance(v, str) and k in models}
+        if isinstance(raw_efforts, dict)
+        else {}
+    )
+    bases = (
+        {k: v for k, v in raw_bases.items() if isinstance(k, str) and isinstance(v, str) and k in models}
+        if isinstance(raw_bases, dict)
+        else {}
+    )
+    return efforts, bases
+
+
+def remember_model(
+    model: str,
+    *,
+    selection: ModelSelection | None = None,
+    is_resume: bool = False,
+    previous_state: dict | None = None,
+) -> None:
     """Atomically replace the last confirmed choice, independently of settings."""
+    state = read_picker_state() if previous_state is None else previous_state
+    raw_efforts = state.get("effort_by_model")
+    raw_bases = state.get("base_effort_by_model")
+    efforts = (
+        {k: v for k, v in raw_efforts.items() if isinstance(k, str) and isinstance(v, str)}
+        if isinstance(raw_efforts, dict)
+        else {}
+    )
+    bases = (
+        {k: v for k, v in raw_bases.items() if isinstance(k, str) and isinstance(v, str)}
+        if isinstance(raw_bases, dict)
+        else {}
+    )
+    if selection is not None and not is_resume:
+        if selection.explicit_effort:
+            chosen = selection.effort or "default"
+            if chosen == selection.base_effort:
+                efforts.pop(model, None)
+                bases.pop(model, None)
+            else:
+                efforts[model] = chosen
+                bases[model] = selection.base_effort
+        elif model in efforts and bases.get(model) != selection.base_effort:
+            efforts.pop(model, None)
+            bases.pop(model, None)
+    payload: dict[str, object] = {"last_model": model}
+    if efforts:
+        payload["effort_by_model"] = efforts
+        payload["base_effort_by_model"] = {k: bases.get(k, "default") for k in efforts}
     temporary = None
     try:
         fd, filename = tempfile.mkstemp(prefix=".model-picker-", suffix=".json", dir=CONFIG)
         temporary = Path(filename)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
-            json.dump({"last_model": model}, stream)
+            json.dump(payload, stream)
             stream.write("\n")
         temporary.replace(CONFIG / "model-picker-state.json")
     except OSError as error:
@@ -154,6 +211,10 @@ def take_option(args: list[str], option: str) -> tuple[list[str], str | None]:
     value = None
     iterator = iter(args)
     for arg in iterator:
+        if arg == "--":
+            result.append(arg)
+            result.extend(iterator)
+            break
         if arg == option:
             try:
                 value = next(iterator)
@@ -311,6 +372,41 @@ def make_overlay(settings: dict, metadata: dict, extra: dict, model: str) -> dic
     return overlay
 
 
+def default_effort_args(model: str, route: dict, args: list[str], extra: dict) -> list[str]:
+    """Supply the model's launch default only when the caller did not choose a level."""
+    level = route.get("default_effort")
+    cli_args = args[:args.index("--")] if "--" in args else args
+    if level is None or any(arg.partition("=")[0] == "--effort" for arg in cli_args):
+        return []
+    per_model = extra.get("modelSettings")
+    selected = per_model.get(model) if isinstance(per_model, dict) else None
+    if "effortLevel" in extra or (isinstance(selected, dict) and "effortLevel" in selected):
+        return []
+    if not isinstance(level, str):
+        raise ValueError(f"{model} 的 default_effort 必须是 --effort 接受的档位名称")
+    return ["--effort", level]
+
+
+def picked_launch_argv(
+    args: list[str],
+    args_without_effort: list[str],
+    model: str,
+    selection: ModelSelection,
+) -> list[str]:
+    """Build native Claude argv from an interactive picker selection without duplicate --effort."""
+    if selection.explicit_effort:
+        argv = [*args_without_effort, "--model", model]
+        if selection.effort:
+            argv.extend(["--effort", selection.effort])
+        return argv
+    if selection.effort_source == "cli":
+        return [*args, "--model", model]
+    argv = [*args_without_effort, "--model", model]
+    if selection.effort_source in ("route", "remembered") and selection.effort:
+        argv.extend(["--effort", selection.effort])
+    return argv
+
+
 def run_with_private_settings(argv: list[str], overlay: dict) -> int:
     # An incoming settings file can contain credentials. Keep it out of argv.
     fd, filename = tempfile.mkstemp(prefix="claude-window-", suffix=".json")
@@ -343,6 +439,7 @@ def main() -> int:
     metadata = read_json(MODEL_METADATA)
     args, requested = take_option(args, "--model")
     args, extra_arg = take_option(args, "--settings")
+    args_without_effort, cli_effort = take_option(args, "--effort")
     extra = load_extra_settings(extra_arg)
     explicit_default = (extra.get("env", {}).get("ANTHROPIC_MODEL")
                         if isinstance(extra.get("env", {}), dict) else None)
@@ -356,33 +453,67 @@ def main() -> int:
         raise ValueError("无法确定恢复会话使用的模型，请通过 --model 指定")
     options = settings.get("modelPicker", {}).get("options", [])
     picked = requested is None and interactive and not automatic_resume
-    remembered = remembered_model(options, metadata["models"]) if picked else None
+    picker_state = read_picker_state() if picked else {}
+    remembered = remembered_model(options, metadata["models"], picker_state) if picked else None
+    if explicit_default:
+        default_badge = "指定"
+    elif resumed:
+        default_badge = "恢复"
+    elif remembered:
+        default_badge = "上次"
+    else:
+        default_badge = "默认"
     default_model = explicit_default or resumed or remembered or settings.get("model", "")
     default = canonical_model(str(default_model), settings)
     model = canonical_model(requested, settings) if requested else default
+    selection: ModelSelection | None = None
     if automatic_resume and requested is None:
         if not resumed:
             raise ValueError("无法确定自动恢复会话的原模型，请通过 --model 指定")
         model = resumed
     elif picked:
-        model = select_model(options, metadata["models"], default)
+        rem_efforts, rem_bases = remembered_efforts(picker_state, metadata["models"])
+        selection = select_model_and_effort(
+            options,
+            metadata["models"],
+            default,
+            settings=settings,
+            extra=extra,
+            cli_effort=cli_effort,
+            remembered_efforts=rem_efforts,
+            remembered_base_efforts=rem_bases,
+            is_resume=is_resume,
+            default_badge=default_badge,
+        )
+        model = selection.model
     if model not in metadata.get("models", {}):
         raise ValueError(f"模型 {model!r} 没有配置窗口，请先在 {MODEL_METADATA} 中配置")
+    route = metadata["models"][model]
+    if selection is not None:
+        argv = picked_launch_argv(args, args_without_effort, model, selection)
+    else:
+        argv = [*args, "--model", model]
+        if not is_resume:
+            argv.extend(default_effort_args(model, route, args, extra))
     overlay = make_overlay(settings, metadata, extra, model)
-    vertex = metadata["models"][model].get("provider") == "vertex"
+    vertex = route.get("provider") == "vertex"
     if vertex:
         # The SDK and status line can inspect the environment before settings load.
         os.environ.update({k: v for k, v in overlay["env"].items() if isinstance(v, str)})
     elif "vertex" in metadata:
         os.environ["CLAUDE_CODE_USE_VERTEX"] = "0"
     if picked:
-        remember_model(model)
+        remember_model(
+            model,
+            selection=selection,
+            is_resume=is_resume,
+            previous_state=picker_state,
+        )
     if metadata.get("auto_trust_workspace") is True and interactive:
         try:
             remember_workspace_trust()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"claude-window: 无法记录目录信任（{error}）；继续由 Claude 确认", file=sys.stderr)
-    argv = [*args, "--model", model]
     if extra_arg is not None or vertex:
         return run_with_private_settings(argv, overlay)
     os.execv(NATIVE_CLAUDE, ["claude", *argv, "--settings", json.dumps(overlay, ensure_ascii=False)])
@@ -396,5 +527,5 @@ if __name__ == "__main__":
         print(f"claude-window: {error}", file=sys.stderr)
         raise SystemExit(1)
     except KeyboardInterrupt:
-        print("\n已取消启动。", file=sys.stderr)
+        print("已取消启动。", file=sys.stderr)
         raise SystemExit(130)

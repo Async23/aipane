@@ -4,10 +4,10 @@
 
 ## 交互方式
 
-- **无模式筛选**：搜索框始终保持可见，直接输入文字实时筛选。
-- **主行导航罗盘**：`↑`/`↓`、`Ctrl+J`/`Ctrl+K`、`Ctrl+N`/`Ctrl+P` 或 `Tab`/`Shift+Tab` 切换模型；`Ctrl+H`/`Ctrl+L`（空搜索框下也支持 `←`/`→`，以及 `Option+h`/`Option+l`、`Option+,`/`Option+.`）原地调节当前模型的思考档位。
-- **按模型 / 全部档位双视图**：默认按模型单行展示各模型实际支持的思考档位（如 `low · [HIGH] · max`），每个模型仅展示其在 `models.json` `thinkingLevelMap` 中真正支持的档位。输入多词或档位关键字（如 `deepseek max`、`grok xh`、`kimi off`）时自动展开为全部档位列表；按 `Ctrl+T` 手动切换视图，`Ctrl+R` 重载本机 `models.json` / `settings.json`。
-- **确认与取消**：按 `Enter` 立即以空格分隔的 `--provider <p> --model <id> --thinking <lvl>` 启动（非思考模型省略 `--thinking`）；按 `Esc` 逐层回退（非空时先清空筛选并折叠回按模型视图，空时取消启动，退出码 130）；`Ctrl+C` 直接取消。
+- **无模式筛选与隐藏元数据匹配**：搜索框始终保持可见，直接输入文字实时筛选；除可见列外，同时支持按隐藏元数据（提供方、`model_id`、计费来源、完整或缩写思考档位如 `gcp`、`aiproxy`、`medium`、`xhigh`、`codex`）匹配，宽屏与窄屏均可检索。
+- **主行导航与原地调档**：`↑`/`↓`（以及 `Ctrl+J`/`Ctrl+K`、`Ctrl+N`/`Ctrl+P`、`Tab`/`Shift+Tab`）切换模型；**无论搜索框是否为空**，`←`/`→`（以及 `Shift+←`/`Shift+→`、`Ctrl+H`/`Ctrl+L`、`Option+h`/`Option+l`、`Option+,`/`Option+.`）均原地调节当前模型的思考档位，到达最小或最大支持档位时夹紧不回绕（零多余重绘）。如需移动搜索框内光标，可使用 `Option+←`/`Option+→` 或 `Ctrl+B`/`Ctrl+F`。
+- **按模型 / 全部档位双视图**：默认按模型单行展示各模型在 `models.json` `thinkingLevelMap` 中实际支持的思考档位（如 `low · [HIGH] · max`，窄宽分屏下自动围绕当前档位开窗且不截断标签），快捷键提示固定显示在底部栏不被预览截断。多词模型名筛选（如 `claude opus`、`gpt sol`、`qwen max`）保持在按模型视图与记忆档位；仅当查询包含匹配模型实际支持的档位关键字（如 `deepseek max`、`opus high`、`kimi off`、`grok xh`）时自动展开为全部档位列表。按 `Ctrl+T` 手动切换视图，`Ctrl+R` 重载本机 `models.json` / `settings.json`（保留当前行位置并同步未手动改动模型的配置默认值）。
+- **确认与分层回退**：按 `Enter` 立即以空格分隔的 `--provider <p> --model <id> --thinking <lvl>` 启动（非思考模型省略 `--thinking`）；按 `Esc` 逐层回退（非空筛选先清空 → 处于全部档位视图时折叠回按模型视图 → 空搜索框且按模型视图下取消启动，退出码 130）；`Ctrl+C` 随时直接取消。
 
 ## 安装与启用
 
@@ -39,7 +39,9 @@ pi() { command "$HOME/.local/bin/aipane-pi-launch" "$@"; }
    - 手动 `--session` / `--fork` / `--continue` / 已存在 `--session-id` 对应会话 JSONL 中最近一次 `model_change` 与 `thinking_level_change`
    - 三方协调记忆：对比 `settings.json` 当前默认模型/档位与 `last_seen_settings_*`；在 Pi 会话内执行 `/model` 修改 `settings.json` 默认值时自动采用新值，而无关配置写入不会覆盖启动器记忆
    - `settings.json` 中的 `defaultProvider`/`defaultModel` 与 `modelThinkingLevels` / `defaultThinkingLevel`
-4. **单次档位覆盖**：传入 `--thinking <level>` 但未传 `--model` 时，菜单会将各支持模型临时预定位到该档位，且不覆写其他未改动模型的记忆档位。
+4. **单次档位覆盖与提供方筛选**：
+   - 传入 `--thinking <level>` 但未传 `--model` 时，启动器会先校验并规范化档位（支持 `off`/`minimal`/`low`/`medium`/`high`/`xhigh`/`max` 及 `min`/`med`/`xh` 等别名，无效值直接报错），菜单将各支持模型临时预定位到该档位；若直接确认启动而不额外调档，不会覆写所选模型及未改动模型在 `picker-state.json` 中已记住的思考档位；若在菜单内手动调档，则记录新档位。
+   - 传入 `--provider <provider>` 但未传 `--model` 时，菜单仅展示该提供方下的可用模型（`Ctrl+R` 重载时同样保持该筛选），若该提供方无可用模型则直接给出可用提供方提示并报错。
 
 ## 透传与环境隔离
 

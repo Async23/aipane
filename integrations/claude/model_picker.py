@@ -1,184 +1,1148 @@
-"""Terminal model selection for the Claude context-window launcher."""
+"""Terminal model and reasoning-effort picker for the Claude Code launcher.
+
+Adapts Claude's model routing, settings.json effort defaults, and per-model
+effort stepping onto the shared ``lib/tui_picker.py`` fzf 0.70+ TUI core.
+"""
 
 from __future__ import annotations
 
+import argparse
+from collections.abc import Mapping
+from dataclasses import dataclass
+import json
 import os
+from pathlib import Path
+import re
 import shutil
-import subprocess
 import sys
-import unicodedata
+import tempfile
+from typing import Any
+
+_LIB_DIR = str(Path(__file__).resolve().parents[2] / "lib")
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+
+import tui_picker
+from tui_picker import cell, cell_width, display_text
 
 
-def display_text(value: object) -> str:
-    return " ".join("".join(c if c.isprintable() else " " for c in str(value)).split())
+STANDARD_EFFORT_LEVELS: tuple[str, ...] = (
+    "default",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+)
+EFFORT_SHORT_MAP: dict[str, str] = {
+    "default": "默认",
+    "minimal": "min",
+    "medium": "med",
+    "xhigh": "xh",
+    "extra_high": "xh",
+}
+EFFORT_ALIASES: dict[str, str] = {
+    "default": "default",
+    "auto": "default",
+    "默认": "default",
+    "low": "low",
+    "med": "medium",
+    "medium": "medium",
+    "high": "high",
+    "xh": "xhigh",
+    "xhigh": "xhigh",
+    "extra": "xhigh",
+    "extra_high": "xhigh",
+    "max": "max",
+}
+EFFORT_SEARCH_SYNONYMS: dict[str, str] = {
+    "default": "default auto 默认",
+    "low": "low",
+    "medium": "medium med",
+    "high": "high",
+    "xhigh": "xhigh xh extra",
+    "max": "max",
+}
+AUTO_FLAT_TOKENS: tuple[str, ...] = (
+    "default",
+    "auto",
+    "low",
+    "med",
+    "medium",
+    "high",
+    "xh",
+    "xhigh",
+    "extra",
+    "max",
+)
+SOURCE_LABELS: dict[str, str] = {
+    "cli": "CLI --effort",
+    "extra": "--settings",
+    "manual": "本次手动",
+    "remembered": "上次选择",
+    "route": "路由默认",
+    "settings": "settings.json",
+    "resume": "跟随会话",
+    "auto": "跟随 Claude Code",
+    "fixed": "固定档位",
+}
+
+BORDER_LABEL_MODEL = " Claude Code · 选择模型 "
+BORDER_LABEL_FLAT = " Claude Code · 全部档位 "
+GHOST_TEXT = "名称或档位，如 kimi max"
+
+EMPTY_HINT_WIDE = "↑/↓ 选 · ←/→ 调档 · Ctrl+T 展开 · Enter 启动 · Esc 取消"
+EMPTY_HINT_NARROW = "↑/↓ 选 · ←/→ 调档 · Enter · Esc"
+ACTIVE_HINT_WIDE = "↑/↓ 选 · ←/→ 调档 · Enter 启动 · Esc 清空 · Ctrl+C 取消"
+ACTIVE_HINT_NARROW = "↑/↓ 选 · ←/→ 调档 · Esc 清空 · Enter"
+FLAT_EMPTY_HINT_WIDE = "↑/↓ 选 · Ctrl+T 返回 · Enter 启动 · Esc 返回"
+FLAT_EMPTY_HINT_NARROW = "↑/↓ 选 · Enter 启动 · Esc 返回"
+FLAT_ACTIVE_HINT_WIDE = "↑/↓ 选 · Enter 启动 · Esc 清空 · Ctrl+C 取消"
+FLAT_ACTIVE_HINT_NARROW = "↑/↓ 选 · Esc 清空 · Enter 启动"
 
 
-def cell_width(text: str) -> int:
-    return sum(0 if unicodedata.combining(c) else
-               2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in text)
+@dataclass(frozen=True)
+class ModelSelection:
+    model: str
+    effort: str | None = None
+    effort_source: str = "auto"
+    explicit_effort: bool = False
+    base_effort: str = "default"
 
 
-def cell(text: str, width: int) -> str:
-    if cell_width(text) > width:
-        result = ""
-        for character in text:
-            if cell_width(result + character) > width - 1:
-                break
-            result += character
-        text = result + "…"
-    return text + " " * max(0, width - cell_width(text))
+@dataclass(frozen=True)
+class ModelEntry:
+    index: int
+    model: str
+    label: str
+    description: str
+    context_tokens: int
+    auto_compact_window: int | None
+    billing_source: str
+    provider: str
+    levels: tuple[str, ...]
+    initial_effort: str
+    initial_source: str
+    base_effort: str
 
 
 def compact_tokens(value: int) -> str:
-    # The locally configured 1M tier uses 1,048,576 tokens. Show its exact
-    # capacity in the details, while keeping the list easy to scan.
-    if value == 1_048_576:
-        return "1M"
+    # Binary-configured tiers (e.g. 1,048,576 = 1M, 524,288 = 512K) display as
+    # clean labels in the list while exact counts stay visible in the preview.
+    if value >= 1_048_576 and value % 1_048_576 == 0:
+        return f"{value // 1_048_576}M"
     if value >= 1_000_000:
         return f"{value / 1_000_000:g}M"
+    if value >= 1_024 and value % 1_024 == 0 and value % 1_000 != 0:
+        return f"{value // 1_024}K"
     if value >= 1_000:
         return f"{value / 1_000:g}K"
     return str(value)
 
 
-def picker_records(choices: list[dict], models: dict, default: str) -> str:
-    labels = [display_text(option.get("label") or option["model"]) for option in choices]
-    name_width = min(30, max(12, *(cell_width(label) for label in labels)))
-
-    def row(label: str, context: str, source: str = "", badge: str = "", *, wide: bool) -> str:
-        result = f"{cell(label, name_width)}  {cell(context, 6)}"
-        if wide:
-            result += f"  {cell(source, 18)}"
-        return result + (f"  {badge}" if badge else "")
-
-    records = ["\t" + row("模型", "上下文", "用量来源", wide=True) + "\t" +
-               row("模型", "上下文", wide=False) + "\t"]
-    for index, (option, label) in enumerate(zip(choices, labels), 1):
-        model = option["model"]
-        metadata = models[model]
-        context = metadata["context_tokens"]
-        source = display_text(metadata.get("billing_source") or "未配置用量来源")
-        badge = "默认" if model == default else ""
-        summary = row(label, compact_tokens(context), source, badge, wide=True)
-        short_summary = row(label, compact_tokens(context), source, badge, wide=False)
-        details = [
-            display_text(model),
-            f"容量 {context:,} tokens · {source}",
-            "更换上下文容量需重新启动。",
-        ]
-        records.append(f"{index}\t{summary}\t{short_summary}\t" + "\n".join(details))
-    return "\0".join(records) + "\0"
+def canonical_effort(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    lowered = cleaned.casefold()
+    return EFFORT_ALIASES.get(lowered, lowered)
 
 
-def select_with_fzf(choices: list[dict], models: dict, default: str, executable: str) -> str:
-    columns, _ = shutil.get_terminal_size()
-    default_index = next((i for i, option in enumerate(choices, 1)
-                          if option["model"] == default), 1)
-    preview = (
-        "if [ -n {1} ]; then printf '%s\\n' {4}; "
-        "else printf '%s\\n' '没有匹配的模型' '按 Esc 或 Ctrl+U 清空筛选。' ''; fi; "
-        'if [ -n "$FZF_QUERY" ]; then '
-        'if [ "$FZF_PREVIEW_COLUMNS" -ge 72 ]; then '
-        "printf '\\n%s' '↑/↓ 或 Ctrl+J/K 选择 · 回车启动 · Esc 清空筛选 · Ctrl+C 取消'; "
-        "else printf '\\n%s\\n' '↑/↓ 或 Ctrl+J/K 选择 · 回车启动' 'Esc 清空筛选 · Ctrl+C 取消'; fi; "
-        "else "
-        'if [ "$FZF_PREVIEW_COLUMNS" -ge 72 ]; then '
-        "printf '\\n%s' '输入名称筛选 · ↑/↓ 或 Ctrl+J/K 选择 · 回车启动 · Esc 取消'; "
-        "else printf '\\n%s\\n' '输入名称筛选 · ↑/↓ 或 Ctrl+J/K 选择' '回车启动 · Esc 取消'; fi; fi; "
-        ": {q}"
-    )
-    # Keep the launcher modeless: the query input stays visible so filter state
-    # is never hidden, Enter launches immediately, and Esc pops one level at a
-    # time (clear query first, then abort when already empty).
-    command = [
-        executable, "--read0", "--print0", "--delimiter=\t",
-        "--with-nth=" + ("2" if columns >= 78 else "3"),
-        "--accept-nth=1", "--header-lines=1", "--no-multi-line", "--no-multi",
-        "--layout=reverse", "--height=~" + str(min(len(choices), 10) + 15),
-        "--border=sharp", "--border-label= Claude Code · 选择模型 ",
-        "--border-label-pos=3", "--padding=0,1", "--header-first",
-        "--header=本次启动使用所选模型", "--prompt=搜索 › ",
-        "--ghost=输入名称筛选，如 opus / argon / sol", "--info=inline-right",
-        "--no-sort", "--cycle", "--no-hscroll", "--highlight-line", "--pointer=›", "--gutter= ",
-        "--preview=" + preview, "--preview-window=down,6,wrap,border-top",
-        "--sync", "--no-tty-default",
-        "--with-shell=/bin/sh -c",
-        "--bind=load:pos(" + str(default_index) + "),"
-        "enter:accept-non-empty,double-click:accept-non-empty,ctrl-c:abort,"
-        "ctrl-j:down,ctrl-k:up,ctrl-n:down,ctrl-p:up,tab:down,shift-tab:up,ctrl-u:clear-query",
-        '--bind=esc:transform:if [ -n "$FZF_QUERY" ]; then '
-        "printf '%s' 'clear-query'; else printf '%s' 'abort'; fi",
-        '--bind=resize:transform:if [ "$FZF_COLUMNS" -ge 78 ]; then '
-        "printf '%s' 'change-with-nth(2)'; else printf '%s' 'change-with-nth(3)'; fi",
-    ]
-    if "NO_COLOR" in os.environ:
-        command.append("--color=bw")
+def model_effort_levels(route: Mapping[str, Any]) -> tuple[str, ...]:
+    raw = route.get("effort_levels")
+    if raw is None:
+        return STANDARD_EFFORT_LEVELS
+    if not isinstance(raw, (list, tuple)):
+        return STANDARD_EFFORT_LEVELS
+    levels: list[str] = []
+    for item in raw:
+        canon = canonical_effort(item)
+        if canon and canon not in levels:
+            levels.append(canon)
+    if not levels:
+        return ()
+    if "default" not in levels:
+        levels.insert(0, "default")
+    return tuple(levels)
+
+
+def _extract_effort_from_settings(
+    data: Mapping[str, Any] | None,
+    model: str,
+) -> tuple[bool, str | None]:
+    """Return (explicitly_present, canonical_level_or_None) for model in settings/extra."""
+    if not isinstance(data, Mapping):
+        return False, None
+    per_model = data.get("modelSettings")
+    selected = per_model.get(model) if isinstance(per_model, Mapping) else None
+    if isinstance(selected, Mapping) and "effortLevel" in selected:
+        return True, canonical_effort(selected.get("effortLevel"))
+    if "effortLevel" in data:
+        return True, canonical_effort(data.get("effortLevel"))
+    return False, None
+
+
+def resolve_model_effort(
+    model: str,
+    route: Mapping[str, Any],
+    *,
+    settings: Mapping[str, Any] | None = None,
+    extra: Mapping[str, Any] | None = None,
+    cli_effort: str | None = None,
+    remembered_efforts: Mapping[str, str] | None = None,
+    remembered_base_efforts: Mapping[str, str] | None = None,
+    is_resume: bool = False,
+) -> tuple[tuple[str, ...], str, str, str]:
+    """Resolve (levels, initial_effort, initial_source, base_effort) for a model."""
+    levels = list(model_effort_levels(route))
+    if not levels:
+        return (), "", "fixed", "default"
+
+    raw_route_default = route.get("default_effort")
+    if raw_route_default is not None and not isinstance(raw_route_default, str):
+        raise ValueError(f"{model} 的 default_effort 必须是 --effort 接受的档位名称")
+    route_default = canonical_effort(raw_route_default)
+
+    _, settings_level = _extract_effort_from_settings(settings, model)
+
+    if route_default is not None:
+        base_effort, base_source = route_default, "route"
+    elif settings_level is not None:
+        base_effort, base_source = settings_level, "settings"
     else:
-        # Use the terminal's own palette/default background in both light and
-        # dark themes. Reverse video keeps the selection visible in either.
-        command.append("--color=16,fg:-1,bg:-1,fg+:-1:reverse,bg+:-1,"
-                       "hl:4:bold,hl+:4:reverse:bold,pointer:4:bold,prompt:4:bold,"
-                       "header:-1:dim,footer:-1,info:-1:dim,border:4,label:4:bold,gutter:-1,"
-                       "preview-fg:-1,preview-bg:-1")
-    env = {key: value for key, value in os.environ.items() if not key.startswith("FZF_")}
-    result = subprocess.run(command, input=picker_records(choices, models, default),
-                            stdout=subprocess.PIPE, text=True, env=env)
-    if result.returncode in (1, 130, -2):
-        raise KeyboardInterrupt
-    if result.returncode != 0:
-        raise ValueError(f"模型选择器退出（状态 {result.returncode}）；可通过 --model 指定模型")
-    selected = result.stdout.rstrip("\0\n")
-    if not selected.isdecimal() or not 1 <= int(selected) <= len(choices):
-        raise ValueError("模型选择器没有返回有效选项")
-    return choices[int(selected) - 1]["model"]
+        base_effort, base_source = "default", "auto"
+
+    extra_present, extra_level = _extract_effort_from_settings(extra, model)
+    cli_canon = canonical_effort(cli_effort)
+
+    if cli_canon is not None:
+        initial, source = cli_canon, "cli"
+    elif extra_present:
+        initial, source = (extra_level or "default"), "extra"
+    elif is_resume:
+        initial, source = "default", "resume"
+    else:
+        rem = canonical_effort((remembered_efforts or {}).get(model))
+        rem_base = canonical_effort((remembered_base_efforts or {}).get(model))
+        if rem is not None and rem_base == base_effort and rem in levels:
+            initial, source = rem, "remembered"
+        else:
+            initial, source = base_effort, base_source
+
+    if initial and initial not in levels:
+        levels.append(initial)
+    if base_effort and base_effort not in levels:
+        levels.append(base_effort)
+    return tuple(levels), initial, source, base_effort
 
 
-def select_with_text(choices: list[dict], models: dict, default: str) -> str:
-    """Readable fallback for a small/dumb terminal or a missing fzf."""
-    default_index = next((i for i, option in enumerate(choices, 1)
-                          if option["model"] == default), 1)
-    label = display_text(choices[default_index - 1].get("label") or default)
-    print("\nClaude Code · 选择模型", file=sys.stderr)
-    for index, option in enumerate(choices, 1):
+def _build_entries(
+    choices: list[dict],
+    models: Mapping[str, Mapping[str, Any]],
+    *,
+    settings: Mapping[str, Any] | None = None,
+    extra: Mapping[str, Any] | None = None,
+    cli_effort: str | None = None,
+    remembered_efforts: Mapping[str, str] | None = None,
+    remembered_base_efforts: Mapping[str, str] | None = None,
+    is_resume: bool = False,
+) -> tuple[ModelEntry, ...]:
+    entries: list[ModelEntry] = []
+    for idx, option in enumerate(choices, 1):
         model = option["model"]
-        name = display_text(option.get("label") or model)
-        badge = " · 默认" if index == default_index else ""
-        print(f"  {index:>2}. {name} · {compact_tokens(models[model]['context_tokens'])}{badge}",
-              file=sys.stderr)
-    while True:
-        print(f"序号或名称 · 回车选 {label} · q 取消: ", end="", file=sys.stderr, flush=True)
-        value = sys.stdin.readline()
-        if not value:
-            raise KeyboardInterrupt
-        value = value.strip()
-        if value.casefold() in ("q", "quit", "exit") or value == "\x1b":
-            raise KeyboardInterrupt
-        if not value:
-            return choices[default_index - 1]["model"]
-        if value.isdecimal() and 1 <= int(value) <= len(choices):
-            return choices[int(value) - 1]["model"]
-        matches = [option for option in choices if value.casefold() in
-                   (option["model"] + " " + str(option.get("label", ""))).casefold()]
+        route = models[model]
+        levels, initial, source, base_effort = resolve_model_effort(
+            model,
+            route,
+            settings=settings,
+            extra=extra,
+            cli_effort=cli_effort,
+            remembered_efforts=remembered_efforts,
+            remembered_base_efforts=remembered_base_efforts,
+            is_resume=is_resume,
+        )
+        raw_compact = route.get("auto_compact_window")
+        auto_compact = int(raw_compact) if isinstance(raw_compact, int) and raw_compact > 0 else None
+        entries.append(
+            ModelEntry(
+                index=idx,
+                model=model,
+                label=display_text(option.get("label") or model),
+                description=display_text(option.get("description") or ""),
+                context_tokens=int(route["context_tokens"]),
+                auto_compact_window=auto_compact,
+                billing_source=display_text(route.get("billing_source") or "未配置用量来源"),
+                provider=display_text(route.get("provider") or ""),
+                levels=levels,
+                initial_effort=initial,
+                initial_source=source,
+                base_effort=base_effort,
+            )
+        )
+    return tuple(entries)
+
+
+def _effort_display_token(level: str) -> str:
+    short = EFFORT_SHORT_MAP.get(level, level)
+    return short.upper() if short.isascii() else short
+
+
+def _wide_column_widths(
+    entries: tuple[ModelEntry, ...],
+    *,
+    columns: int,
+    view: str,
+) -> tuple[int, int, int, int, int]:
+    """Return (name_w, effort_w, ctx_w, source_w, badge_w) guaranteed to fit wide panes."""
+    wide_avail = max(tui_picker.WIDE_THRESHOLD, columns) - 8  # empirical fzf inner chrome
+    ctx_w = 6
+    badge_w = 4
+    gaps = 8  # 4 x "  "
+    rem = max(42, wide_avail - ctx_w - badge_w - gaps)
+
+    max_name = min(30, max(12, *(cell_width(e.label) for e in entries)))
+    max_source = min(28, max(8, *(cell_width(e.billing_source) for e in entries)))
+
+    if view == "flat":
+        effort_w = 8
+        name_w = min(max_name, 18)
+        source_w = min(max_source, 16)
+        extra = max(0, rem - (name_w + effort_w + source_w))
+        grow = min(extra, max(0, min(max_name, 26) - name_w))
+        name_w += grow
+        extra -= grow
+        grow = min(extra, max(0, max_source - source_w))
+        source_w += grow
+        extra -= grow
+        grow = min(extra, max(0, max_name - name_w))
+        name_w += grow
+        return name_w, effort_w, ctx_w, source_w, badge_w
+
+    max_effort = 10  # width of "推理 (←/→)"
+    for entry in entries:
+        if entry.levels:
+            plain = tui_picker.format_effort_bar(
+                entry.levels,
+                entry.levels[0],
+                wide=True,
+                short_map=EFFORT_SHORT_MAP,
+                color=False,
+            )
+            max_effort = max(max_effort, cell_width(plain))
+
+    name_w = min(max_name, 16)
+    effort_w = min(max_effort, 22)
+    source_w = min(max_source, 14)
+    extra = max(0, rem - (name_w + effort_w + source_w))
+
+    grow = min(extra, max(0, min(max_name, 24) - name_w))
+    name_w += grow
+    extra -= grow
+
+    grow = min(extra, max(0, max_effort - effort_w))
+    effort_w += grow
+    extra -= grow
+
+    grow = min(extra, max(0, max_source - source_w))
+    source_w += grow
+    extra -= grow
+
+    grow = min(extra, max(0, max_name - name_w))
+    name_w += grow
+    return name_w, effort_w, ctx_w, source_w, badge_w
+
+
+class ClaudePickerSession:
+    """In-memory and helper-serializable state machine for the Claude model picker."""
+
+    def __init__(
+        self,
+        entries: tuple[ModelEntry, ...],
+        default_model: str,
+        *,
+        default_badge: str = "默认",
+        is_resume: bool = False,
+        cli_effort: str | None = None,
+        columns: int | None = None,
+        color: bool | None = None,
+        workdir: Path | None = None,
+        active_efforts: dict[str, str] | None = None,
+        stepped_models: set[str] | None = None,
+    ) -> None:
+        self.entries = entries
+        self.by_index = {e.index: e for e in entries}
+        self.by_model = {e.model: e for e in entries}
+        self.default_model = default_model if default_model in self.by_model else entries[0].model
+        self.default_badge = display_text(default_badge) or "默认"
+        self.is_resume = is_resume
+        self.cli_effort = cli_effort
+        self.columns = columns if columns is not None else shutil.get_terminal_size().columns
+        self.color = tui_picker.color_enabled() if color is None else color
+        self.workdir = workdir
+        self.state_file = workdir / "state.json" if workdir else None
+        self.records_file = workdir / "records.dat" if workdir else None
+        self.auto_flat_flag = workdir / "auto_flat.flag" if workdir else None
+        self.manual_flat_flag = workdir / "manual_flat.flag" if workdir else None
+        self.family_label_file = workdir / "label_model.txt" if workdir else None
+        self.flat_label_file = workdir / "label_flat.txt" if workdir else None
+        self.active_efforts: dict[str, str] = (
+            dict(active_efforts)
+            if active_efforts is not None
+            else {e.model: e.initial_effort for e in entries}
+        )
+        self.stepped_models: set[str] = set(stepped_models or ())
+
+    def init_workdir_files(self) -> None:
+        assert self.family_label_file is not None
+        assert self.flat_label_file is not None
+        self.family_label_file.write_text(BORDER_LABEL_MODEL, encoding="utf-8")
+        self.flat_label_file.write_text(BORDER_LABEL_FLAT, encoding="utf-8")
+        self.save_state()
+
+    def save_state(self) -> None:
+        if self.state_file is None:
+            return
+        payload = {
+            "entries": [
+                {
+                    "index": e.index,
+                    "model": e.model,
+                    "label": e.label,
+                    "description": e.description,
+                    "context_tokens": e.context_tokens,
+                    "auto_compact_window": e.auto_compact_window,
+                    "billing_source": e.billing_source,
+                    "provider": e.provider,
+                    "levels": list(e.levels),
+                    "initial_effort": e.initial_effort,
+                    "initial_source": e.initial_source,
+                    "base_effort": e.base_effort,
+                }
+                for e in self.entries
+            ],
+            "default_model": self.default_model,
+            "default_badge": self.default_badge,
+            "is_resume": self.is_resume,
+            "cli_effort": self.cli_effort,
+            "columns": self.columns,
+            "color": self.color,
+            "active_efforts": self.active_efforts,
+            "stepped_models": sorted(self.stepped_models),
+        }
+        tmp = self.state_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.state_file)
+
+    def reload_mutable_state(self) -> None:
+        if self.state_file is None or not self.state_file.exists():
+            return
+        data = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.active_efforts = dict(data.get("active_efforts", self.active_efforts))
+        self.stepped_models = set(data.get("stepped_models", ()))
+
+    @classmethod
+    def load_state(cls, state_file: Path) -> ClaudePickerSession:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        entries = tuple(
+            ModelEntry(
+                index=int(item["index"]),
+                model=str(item["model"]),
+                label=str(item["label"]),
+                description=str(item["description"]),
+                context_tokens=int(item["context_tokens"]),
+                auto_compact_window=item["auto_compact_window"],
+                billing_source=str(item["billing_source"]),
+                provider=str(item["provider"]),
+                levels=tuple(item["levels"]),
+                initial_effort=str(item["initial_effort"]),
+                initial_source=str(item["initial_source"]),
+                base_effort=str(item["base_effort"]),
+            )
+            for item in data["entries"]
+        )
+        return cls(
+            entries,
+            str(data["default_model"]),
+            default_badge=str(data.get("default_badge", "默认")),
+            is_resume=bool(data.get("is_resume", False)),
+            cli_effort=data.get("cli_effort"),
+            columns=int(data.get("columns", tui_picker.WIDE_THRESHOLD)),
+            color=bool(data.get("color", False)),
+            workdir=state_file.parent,
+            active_efforts=dict(data.get("active_efforts", {})),
+            stepped_models=set(data.get("stepped_models", ())),
+        )
+
+    def _is_flat_active(self) -> bool:
+        return bool(
+            (self.manual_flat_flag is not None and self.manual_flat_flag.exists())
+            or (self.auto_flat_flag is not None and self.auto_flat_flag.exists())
+        )
+
+    def _effort_source_for(self, entry: ModelEntry) -> str:
+        if not entry.levels:
+            return "fixed"
+        if entry.model in self.stepped_models:
+            return "manual"
+        return entry.initial_source
+
+    def _subtitles(self) -> tuple[str, str]:
+        if self.is_resume:
+            return (
+                "恢复会话（推理默认跟随原会话）· Ctrl+T 展开",
+                "恢复会话 · Ctrl+T 展开",
+            )
+        if self.cli_effort:
+            shown = display_text(self.cli_effort)
+            return (
+                f"已指定 --effort {shown}（←/→ 可改）· Ctrl+T 展开",
+                f"预置 {shown} · Ctrl+T 展开",
+            )
+        return ("确认即启动 · Ctrl+T 展开全部档位", "Ctrl+T 展开档位")
+
+    def _entry_details(self, entry: ModelEntry, level: str, *, flat: bool) -> str:
+        use_color = self.color
+        meta_parts = [f"{entry.context_tokens:,} tokens"]
+        if entry.auto_compact_window:
+            meta_parts.append(f"压缩 {compact_tokens(entry.auto_compact_window)}")
+        if entry.provider == "vertex":
+            meta_parts.append("Vertex")
+        elif entry.provider:
+            meta_parts.append(entry.provider)
+        meta_parts.append(entry.billing_source)
+        line1 = (
+            f"{tui_picker.style_bold(entry.model, color=use_color)}"
+            f"{tui_picker.style_dim(' · ' + ' · '.join(meta_parts), color=use_color)}"
+        )
+
+        if not entry.levels:
+            line2 = f"推理 {tui_picker.style_dim('固定（该模型不支持调档）', color=use_color)}"
+        elif flat:
+            pill = tui_picker.style_accent(f"[{_effort_display_token(level)}]", color=use_color)
+            if level == "default":
+                note = "跟随会话默认档位" if self.is_resume else "不传 --effort，由 Claude Code 决定"
+            else:
+                note = f"启动传入 --effort {level}"
+            line2 = f"推理 {pill} {tui_picker.style_dim('· ' + note, color=use_color)}"
+        else:
+            full_bar = tui_picker.format_effort_bar(
+                entry.levels,
+                level,
+                wide=True,
+                short_map=EFFORT_SHORT_MAP,
+                color=use_color,
+            )
+            src_label = SOURCE_LABELS.get(self._effort_source_for(entry), "默认")
+            line2 = f"推理 {full_bar}{tui_picker.style_dim(f'（{src_label}）', color=use_color)}"
+
+        lines = [line1, line2]
+        if entry.description:
+            lines.append(tui_picker.style_dim(entry.description, color=use_color))
+        return "\n".join(lines)
+
+    def _base_search_text(self, entry: ModelEntry) -> str:
+        parts = [
+            entry.model,
+            entry.label,
+            entry.billing_source,
+            entry.provider,
+            compact_tokens(entry.context_tokens),
+        ]
+        if entry.description:
+            parts.append(entry.description)
+        return " ".join(part for part in parts if part)
+
+    def build_page(self, view: str = "model") -> tui_picker.PickerPage:
+        use_color = self.color
+        name_w, effort_w, ctx_w, source_w, badge_w = _wide_column_widths(
+            self.entries, columns=self.columns, view=view
+        )
+        narrow_name_w = 20
+        narrow_effort_w = 6
+        narrow_ctx_w = 6
+
+        if view == "flat":
+            header_wide = (
+                f"{cell('模型', name_w)}  {cell('推理', effort_w)}  "
+                f"{cell('上下文', ctx_w)}  {cell('用量来源', source_w)}  {cell('标记', badge_w)}"
+            )
+            header_narrow = (
+                f"{cell('模型', narrow_name_w)}  {cell('推理', narrow_effort_w)}  "
+                f"{cell('上下文', narrow_ctx_w)}"
+            )
+            rows: list[tui_picker.PickerRow] = []
+            default_index = 1
+            for entry in self.entries:
+                ctx_text = compact_tokens(entry.context_tokens)
+                ctx_styled = tui_picker.style_dim(ctx_text, color=use_color)
+                src_styled = tui_picker.style_dim(entry.billing_source, color=use_color)
+                active_for_model = self.active_efforts.get(entry.model, entry.initial_effort)
+                levels = entry.levels or ("",)
+                for lvl in levels:
+                    if lvl:
+                        pill = tui_picker.style_accent(
+                            f"[{_effort_display_token(lvl)}]", color=use_color
+                        )
+                        syn = EFFORT_SEARCH_SYNONYMS.get(lvl, lvl)
+                        plain_lvl = EFFORT_SHORT_MAP.get(lvl, lvl)
+                        plain_label = f"{entry.label} · {ctx_text} · 推理 {plain_lvl}"
+                    else:
+                        pill = tui_picker.style_dim("固定", color=use_color)
+                        syn = "固定 fixed"
+                        plain_label = f"{entry.label} · {ctx_text}"
+                    is_default_row = entry.model == self.default_model and lvl == active_for_model
+                    if is_default_row:
+                        default_index = len(rows) + 1
+                    badge = (
+                        tui_picker.style_badge(self.default_badge, color=use_color)
+                        if is_default_row
+                        else ""
+                    )
+                    wide_row = (
+                        f"{cell(entry.label, name_w)}  {cell(pill, effort_w)}  "
+                        f"{cell(ctx_styled, ctx_w)}  {cell(src_styled, source_w)}"
+                        + (f"  {cell(badge, badge_w)}" if badge else "")
+                    )
+                    narrow_row = (
+                        f"{cell(entry.label, narrow_name_w)}  {cell(pill, narrow_effort_w)}  "
+                        f"{cell(ctx_styled, narrow_ctx_w)}"
+                    )
+                    rows.append(
+                        tui_picker.PickerRow(
+                            key=f"v:{entry.index}:{lvl}",
+                            wide_summary=wide_row,
+                            narrow_summary=narrow_row,
+                            details=self._entry_details(entry, lvl, flat=True),
+                            search_text=f"{self._base_search_text(entry)} {syn}",
+                            plain_label=plain_label,
+                        )
+                    )
+            sub_w, sub_n = self._subtitles()
+            return tui_picker.PickerPage(
+                header_wide=header_wide,
+                header_narrow=header_narrow,
+                rows=tuple(rows),
+                default_index=default_index,
+                border_label=BORDER_LABEL_FLAT,
+                subtitle=sub_w,
+                subtitle_narrow=sub_n,
+                ghost=GHOST_TEXT,
+                item_name="模型",
+            )
+
+        header_wide = (
+            f"{cell('模型', name_w)}  {cell('推理 (←/→)', effort_w)}  "
+            f"{cell('上下文', ctx_w)}  {cell('用量来源', source_w)}  {cell('标记', badge_w)}"
+        )
+        header_narrow = (
+            f"{cell('模型', narrow_name_w)}  {cell('推理', narrow_effort_w)}  "
+            f"{cell('上下文', narrow_ctx_w)}"
+        )
+        rows = []
+        default_index = 1
+        for entry in self.entries:
+            active = self.active_efforts.get(entry.model, entry.initial_effort)
+            ctx_text = compact_tokens(entry.context_tokens)
+            ctx_styled = tui_picker.style_dim(ctx_text, color=use_color)
+            src_styled = tui_picker.style_dim(entry.billing_source, color=use_color)
+            bar_w = tui_picker.format_effort_bar(
+                entry.levels,
+                active,
+                wide=True,
+                short_map=EFFORT_SHORT_MAP,
+                max_width=effort_w,
+                color=use_color,
+            )
+            bar_n = tui_picker.format_effort_bar(
+                entry.levels,
+                active,
+                wide=False,
+                short_map=EFFORT_SHORT_MAP,
+                max_width=narrow_effort_w,
+                color=use_color,
+            )
+            is_default = entry.model == self.default_model
+            if is_default:
+                default_index = entry.index
+            badge = (
+                tui_picker.style_badge(self.default_badge, color=use_color)
+                if is_default
+                else ""
+            )
+            wide_row = (
+                f"{cell(entry.label, name_w)}  {cell(bar_w, effort_w)}  "
+                f"{cell(ctx_styled, ctx_w)}  {cell(src_styled, source_w)}"
+                + (f"  {cell(badge, badge_w)}" if badge else "")
+            )
+            narrow_row = (
+                f"{cell(entry.label, narrow_name_w)}  {cell(bar_n, narrow_effort_w)}  "
+                f"{cell(ctx_styled, narrow_ctx_w)}"
+            )
+            if active and active != "default":
+                plain_label = f"{entry.label} · {ctx_text} · 推理 {active}"
+            else:
+                plain_label = f"{entry.label} · {ctx_text}"
+            rows.append(
+                tui_picker.PickerRow(
+                    key=f"m:{entry.index}",
+                    wide_summary=wide_row,
+                    narrow_summary=narrow_row,
+                    details=self._entry_details(entry, active, flat=False),
+                    search_text=self._base_search_text(entry),
+                    plain_label=plain_label,
+                )
+            )
+        sub_w, sub_n = self._subtitles()
+        return tui_picker.PickerPage(
+            header_wide=header_wide,
+            header_narrow=header_narrow,
+            rows=tuple(rows),
+            default_index=default_index,
+            border_label=BORDER_LABEL_MODEL,
+            subtitle=sub_w,
+            subtitle_narrow=sub_n,
+            ghost=GHOST_TEXT,
+            item_name="模型",
+        )
+
+    def _write_records(self, view: str) -> str:
+        assert self.records_file is not None
+        page = self.build_page(view)
+        pad_width = max(tui_picker.SEARCH_PAD_WIDTH, self.columns + 40)
+        recs = tui_picker.format_records(page, search_pad_width=pad_width, color=self.color)
+        tui_picker.write_records_atomic(self.records_file, recs)
+        return recs
+
+    def _flat_pos_for(self, entry: ModelEntry, level: str) -> int:
+        pos = 1
+        for item in self.entries:
+            levels = item.levels or ("",)
+            if item.index == entry.index:
+                if level in levels:
+                    return pos + levels.index(level)
+                return pos
+            pos += len(levels)
+        return 1
+
+    def step(self, key: str, delta: int, pos: str, *, persist: bool = False) -> str:
+        if self._is_flat_active() or not key.startswith("m:"):
+            return ""
+        try:
+            idx = int(key.split(":", 1)[1])
+        except ValueError:
+            return ""
+        entry = self.by_index.get(idx)
+        if entry is None or len(entry.levels) < 2:
+            return ""
+        current = self.active_efforts.get(entry.model, entry.initial_effort)
+        cur_idx = entry.levels.index(current) if current in entry.levels else 0
+        nxt_idx = max(0, min(len(entry.levels) - 1, cur_idx + delta))
+        if nxt_idx == cur_idx:
+            return ""  # Clamped at min/max boundary: zero flicker
+        new_level = entry.levels[nxt_idx]
+        self.active_efforts[entry.model] = new_level
+        if new_level == entry.initial_effort:
+            self.stepped_models.discard(entry.model)
+        else:
+            self.stepped_models.add(entry.model)
+        if persist:
+            self.save_state()
+        self._write_records("model")
+        assert self.records_file is not None
+        return tui_picker.reload_action(self.records_file, pos=pos)
+
+    def _entry_identity_words(self, entry: ModelEntry) -> set[str]:
+        return set(re.findall(r"[a-z0-9]+", f"{entry.label} {entry.model}".casefold()))
+
+    def _should_auto_flat(self, query: str) -> bool:
+        tokens = query.strip().casefold().split()
+        if len(tokens) < 2:
+            return False
+        effort_toks: list[str] = []
+        effort_raw: list[str] = []
+        name_toks: list[str] = []
+        for tok in tokens:
+            canon = EFFORT_ALIASES.get(tok)
+            if canon is not None:
+                effort_toks.append(canon)
+                effort_raw.append(tok)
+            else:
+                name_toks.append(tok)
+        if not effort_toks or not name_toks:
+            return False
+        # Avoid auto-flat when the effort word is literally a whole word in a
+        # matching model's own name (e.g. "qwen max" -> "Qwen 3.8 Max"), while
+        # still triggering on "kimi high" despite "Kimi K3.1 Pro Highspeed".
+        for entry in self.entries:
+            hay = self._base_search_text(entry).casefold()
+            words = self._entry_identity_words(entry)
+            if all(nt in hay for nt in name_toks) and all(rt in words for rt in effort_raw):
+                return False
+        for entry in self.entries:
+            hay = self._base_search_text(entry).casefold()
+            if all(nt in hay for nt in name_toks) and any(et in entry.levels for et in effort_toks):
+                return True
+        return False
+
+    def sync_query(self, key: str, pos: str, query: str) -> str:
+        del key, pos
+        if self.manual_flat_flag is not None and self.manual_flat_flag.exists():
+            return ""
+        want_flat = self._should_auto_flat(query)
+        assert self.auto_flat_flag is not None
+        assert self.records_file is not None
+        if want_flat and not self.auto_flat_flag.exists():
+            self.auto_flat_flag.write_text("1", encoding="utf-8")
+            self._write_records("flat")
+            return tui_picker.reload_action(
+                self.records_file,
+                border_label=BORDER_LABEL_FLAT,
+            )
+        if not want_flat and self.auto_flat_flag.exists():
+            self.auto_flat_flag.unlink(missing_ok=True)
+            self._write_records("model")
+            return tui_picker.reload_action(
+                self.records_file,
+                border_label=BORDER_LABEL_MODEL,
+            )
+        return ""
+
+    def toggle_view(self, key: str, pos: str, query: str) -> str:
+        del pos
+        assert self.manual_flat_flag is not None
+        assert self.auto_flat_flag is not None
+        assert self.records_file is not None
+        has_query = bool(query.strip())
+        if self._is_flat_active():
+            self.manual_flat_flag.unlink(missing_ok=True)
+            self.auto_flat_flag.unlink(missing_ok=True)
+            target_pos: int | None = None
+            if not has_query:
+                target_pos = 1
+                if key.startswith("v:"):
+                    parts = key.split(":", 2)
+                    if len(parts) >= 2 and parts[1].isdecimal():
+                        target_pos = int(parts[1])
+            self._write_records("model")
+            return tui_picker.reload_action(
+                self.records_file,
+                pos=target_pos,
+                border_label=BORDER_LABEL_MODEL,
+            )
+        self.manual_flat_flag.write_text("1", encoding="utf-8")
+        self.auto_flat_flag.unlink(missing_ok=True)
+        target_pos = None
+        if not has_query:
+            target_pos = 1
+            if key.startswith("m:") and key[2:].isdecimal():
+                entry = self.by_index.get(int(key[2:]))
+                if entry is not None:
+                    active = self.active_efforts.get(entry.model, entry.initial_effort)
+                    target_pos = self._flat_pos_for(entry, active)
+        self._write_records("flat")
+        return tui_picker.reload_action(
+            self.records_file,
+            pos=target_pos,
+            border_label=BORDER_LABEL_FLAT,
+        )
+
+    def render(self, view: str) -> str:
+        page = self.build_page("flat" if view == "flat" else "model")
+        pad_width = max(tui_picker.SEARCH_PAD_WIDTH, self.columns + 40)
+        return tui_picker.format_records(page, search_pad_width=pad_width, color=self.color)
+
+    def dispatch(self, raw: str) -> str:
+        parts = raw.rstrip("\r\n").split("\x1f")
+        action = parts[0] if parts else ""
+        if action == "step":
+            key = parts[1] if len(parts) > 1 else ""
+            delta = int(parts[2]) if len(parts) > 2 and parts[2] else 1
+            pos = parts[3] if len(parts) > 3 else "1"
+            return self.step(key, delta, pos, persist=False)
+        if action == "sync-query":
+            key = parts[1] if len(parts) > 1 else ""
+            pos = parts[2] if len(parts) > 2 else "1"
+            query = parts[3] if len(parts) > 3 else ""
+            return self.sync_query(key, pos, query)
+        if action == "toggle-view":
+            key = parts[1] if len(parts) > 1 else ""
+            pos = parts[2] if len(parts) > 2 else "1"
+            query = parts[3] if len(parts) > 3 else ""
+            return self.toggle_view(key, pos, query)
+        if action == "render":
+            view = parts[1] if len(parts) > 1 else "model"
+            return self.render(view)
+        return ""
+
+    def resolve_text_input(self, value: str) -> str | None:
+        """Allow plain-text fallback inputs like '1 max' or 'kimi high'."""
+        tokens = value.strip().casefold().split()
+        if len(tokens) < 2:
+            return None
+        last_effort = EFFORT_ALIASES.get(tokens[-1])
+        if last_effort is None:
+            return None
+        prefix = tokens[:-1]
+        # Numeric index + effort (e.g. "1 max", "2 low").
+        if len(prefix) == 1 and prefix[0].isdecimal():
+            entry = self.by_index.get(int(prefix[0]))
+            if entry is not None and last_effort in entry.levels:
+                return f"v:{entry.index}:{last_effort}"
+            return None
+        # If the trailing effort token is literally a whole word in a single
+        # matching model's name (e.g. "qwen max" -> "Qwen 3.8 Max"), let normal
+        # model matching pick that model with its default effort.
+        direct = [
+            e
+            for e in self.entries
+            if all(tok in self._base_search_text(e).casefold() for tok in prefix)
+            and tokens[-1] in self._entry_identity_words(e)
+        ]
+        if len(direct) == 1:
+            return None
+        matches = [
+            e
+            for e in self.entries
+            if all(tok in self._base_search_text(e).casefold() for tok in prefix)
+            and last_effort in e.levels
+        ]
         if len(matches) == 1:
-            return matches[0]["model"]
-        print("匹配到多个模型，请输入更完整的名称或序号。" if matches else
-              "没有匹配的模型，请重新输入。", file=sys.stderr)
+            return f"v:{matches[0].index}:{last_effort}"
+        return None
+
+    def resolve_selection(self, selected_key: str) -> ModelSelection:
+        if selected_key.startswith("v:"):
+            parts = selected_key.split(":", 2)
+            if len(parts) == 3 and parts[1].isdecimal():
+                entry = self.by_index.get(int(parts[1]))
+                if entry is not None:
+                    chosen = parts[2]
+                    if not entry.levels:
+                        return ModelSelection(
+                            model=entry.model,
+                            effort=None,
+                            effort_source="fixed",
+                            explicit_effort=False,
+                            base_effort=entry.base_effort,
+                        )
+                    explicit = chosen != entry.initial_effort
+                    source = "manual" if explicit else entry.initial_source
+                    return ModelSelection(
+                        model=entry.model,
+                        effort=None if chosen in ("", "default") else chosen,
+                        effort_source=source,
+                        explicit_effort=explicit,
+                        base_effort=entry.base_effort,
+                    )
+        if selected_key.startswith("m:") and selected_key[2:].isdecimal():
+            entry = self.by_index.get(int(selected_key[2:]))
+            if entry is not None:
+                chosen = self.active_efforts.get(entry.model, entry.initial_effort)
+                explicit = entry.model in self.stepped_models
+                source = "manual" if explicit else entry.initial_source
+                return ModelSelection(
+                    model=entry.model,
+                    effort=None if chosen in ("", "default") else chosen,
+                    effort_source=source,
+                    explicit_effort=explicit,
+                    base_effort=entry.base_effort,
+                )
+        raise ValueError("模型选择器没有返回有效选项")
 
 
-def select_model(options: list[dict], models: dict, default: str) -> str:
+def picker_records(
+    choices: list[dict],
+    models: dict,
+    default: str,
+    *,
+    settings: Mapping[str, Any] | None = None,
+    extra: Mapping[str, Any] | None = None,
+    cli_effort: str | None = None,
+    color: bool | None = None,
+) -> str:
+    entries = _build_entries(
+        choices,
+        models,
+        settings=settings,
+        extra=extra,
+        cli_effort=cli_effort,
+    )
+    session = ClaudePickerSession(entries, default, color=color)
+    return tui_picker.format_records(session.build_page("model"), color=session.color)
+
+
+def select_with_text(
+    choices: list[dict],
+    models: dict,
+    default: str,
+    *,
+    settings: Mapping[str, Any] | None = None,
+    extra: Mapping[str, Any] | None = None,
+    cli_effort: str | None = None,
+    is_resume: bool = False,
+) -> str:
+    entries = _build_entries(
+        choices,
+        models,
+        settings=settings,
+        extra=extra,
+        cli_effort=cli_effort,
+        is_resume=is_resume,
+    )
+    session = ClaudePickerSession(entries, default, is_resume=is_resume, cli_effort=cli_effort, color=False)
+    selected_key = tui_picker.select_with_text(
+        session.build_page("model"),
+        text_resolver=session.resolve_text_input,
+        extra_prompt="可加档位如 kimi max",
+    )
+    return session.resolve_selection(selected_key).model
+
+
+def _make_short_tempdir() -> tempfile.TemporaryDirectory[str]:
+    base = tempfile.gettempdir()
+    if len(os.fsencode(base)) > 64 and Path("/tmp").is_dir():
+        return tempfile.TemporaryDirectory(prefix="cp-", dir="/tmp")
+    return tempfile.TemporaryDirectory(prefix="cp-")
+
+
+def select_model_and_effort(
+    options: list[dict],
+    models: Mapping[str, Mapping[str, Any]],
+    default: str,
+    *,
+    settings: Mapping[str, Any] | None = None,
+    extra: Mapping[str, Any] | None = None,
+    cli_effort: str | None = None,
+    remembered_efforts: Mapping[str, str] | None = None,
+    remembered_base_efforts: Mapping[str, str] | None = None,
+    is_resume: bool = False,
+    default_badge: str = "默认",
+) -> ModelSelection:
     choices = [option for option in options if option.get("model") in models]
     if not choices:
         raise ValueError("没有找到可选择的模型")
     if default not in {option["model"] for option in choices}:
         default = choices[0]["model"]
-    executable = shutil.which("fzf")
-    columns, lines = shutil.get_terminal_size()
-    if (executable and sys.stdin.isatty() and sys.stderr.isatty()
-            and os.environ.get("TERM", "dumb") != "dumb" and columns >= 48 and lines >= 16):
-        model = select_with_fzf(choices, models, default, executable)
+
+    entries = _build_entries(
+        choices,
+        models,
+        settings=settings,
+        extra=extra,
+        cli_effort=cli_effort,
+        remembered_efforts=remembered_efforts,
+        remembered_base_efforts=remembered_base_efforts,
+        is_resume=is_resume,
+    )
+    columns, _ = shutil.get_terminal_size()
+    with _make_short_tempdir() as td:
+        workdir = Path(td)
+        session = ClaudePickerSession(
+            entries,
+            default,
+            default_badge=default_badge,
+            is_resume=is_resume,
+            cli_effort=cli_effort,
+            columns=columns,
+            workdir=workdir,
+        )
+        session.init_workdir_files()
+        page = session.build_page("model")
+        with tui_picker.PickerServer(session, workdir / "s.sock") as server:
+            bindings = tui_picker.DynamicBindings(
+                helper_command=(sys.executable, str(Path(__file__).resolve()), "--_picker-helper"),
+                state_file=session.state_file,
+                auto_flat_flag=session.auto_flat_flag,
+                manual_flat_flag=session.manual_flat_flag,
+                family_label_file=session.family_label_file,
+                flat_label_file=session.flat_label_file,
+                next_pos_file=None,
+                socket_path=server.socket_path,
+                nc_executable=server.nc_executable,
+                allow_step=True,
+                allow_view_toggle=True,
+                allow_route_toggle=False,
+                allow_refresh=False,
+                auto_flat_tokens=AUTO_FLAT_TOKENS,
+                use_query_view_sync=True,
+                empty_query_hint_wide=EMPTY_HINT_WIDE,
+                empty_query_hint_narrow=EMPTY_HINT_NARROW,
+                active_query_hint_wide=ACTIVE_HINT_WIDE,
+                active_query_hint_narrow=ACTIVE_HINT_NARROW,
+                flat_empty_hint_wide=FLAT_EMPTY_HINT_WIDE,
+                flat_empty_hint_narrow=FLAT_EMPTY_HINT_NARROW,
+                flat_active_hint_wide=FLAT_ACTIVE_HINT_WIDE,
+                flat_active_hint_narrow=FLAT_ACTIVE_HINT_NARROW,
+            )
+            selected_key = tui_picker.select(
+                page,
+                bindings=bindings,
+                text_resolver=session.resolve_text_input,
+                extra_text_prompt="可加档位如 kimi max",
+            )
+            if not server.socket_path:
+                session.reload_mutable_state()
+        selection = session.resolve_selection(selected_key)
+
+    entry = session.by_model[selection.model]
+    effort_suffix = f" · 推理 {selection.effort}" if selection.effort else ""
+    print(
+        f"启动 {entry.label} · 上下文 {compact_tokens(entry.context_tokens)}{effort_suffix}",
+        file=sys.stderr,
+    )
+    return selection
+
+
+def select_model(options: list[dict], models: dict, default: str) -> str:
+    return select_model_and_effort(options, models, default).model
+
+
+def _run_picker_helper(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_step = sub.add_parser("step")
+    p_step.add_argument("--state", required=True)
+    p_step.add_argument("--key", default="")
+    p_step.add_argument("--delta", type=int, default=1)
+    p_step.add_argument("--pos", default="1")
+
+    p_sync = sub.add_parser("sync-query")
+    p_sync.add_argument("--state", required=True)
+    p_sync.add_argument("--key", default="")
+    p_sync.add_argument("--pos", default="1")
+    p_sync.add_argument("--query", default="")
+
+    p_toggle = sub.add_parser("toggle-view")
+    p_toggle.add_argument("--state", required=True)
+    p_toggle.add_argument("--key", default="")
+    p_toggle.add_argument("--pos", default="1")
+    p_toggle.add_argument("--query", default="")
+
+    p_render = sub.add_parser("render")
+    p_render.add_argument("--state", required=True)
+    p_render.add_argument("--view", default="model")
+
+    ns = parser.parse_args(argv)
+    session = ClaudePickerSession.load_state(Path(ns.state))
+    if ns.cmd == "step":
+        out = session.step(ns.key, ns.delta, ns.pos, persist=True)
+    elif ns.cmd == "sync-query":
+        out = session.sync_query(ns.key, ns.pos, ns.query)
+    elif ns.cmd == "toggle-view":
+        out = session.toggle_view(ns.key, ns.pos, ns.query)
+    elif ns.cmd == "render":
+        out = session.render(ns.view)
     else:
-        model = select_with_text(choices, models, default)
-    option = next(option for option in choices if option["model"] == model)
-    label = display_text(option.get("label") or model)
-    print(f"启动 {label} · 上下文 {compact_tokens(models[model]['context_tokens'])}", file=sys.stderr)
-    return model
+        out = ""
+    if out:
+        sys.stdout.write(out)
+        sys.stdout.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--_picker-helper":
+        raise SystemExit(_run_picker_helper(sys.argv[2:]))

@@ -51,7 +51,7 @@ class ModelLauncherTests(unittest.TestCase):
             "model": "grok-fast", "env": {}, "modelPicker": {"options": choices},
         }))
         (self.config / "model-routing.json").write_text(json.dumps({"models": {
-            "kimi-k3": {"context_tokens": 1048576, "billing_source": "Kimi"},
+            "kimi-k3": {"context_tokens": 1048576, "billing_source": "Kimi", "default_effort": "max"},
             "grok-fast": {"context_tokens": 500000, "billing_source": "Grok"},
         }}))
         native = self.home / ".local/bin/claude"
@@ -321,6 +321,33 @@ class ModelLauncherTests(unittest.TestCase):
         self.assert_model(native, "grok-fast")
         self.assertEqual(json.loads(self.state().read_text())["last_model"], "grok-fast")
 
+    def test_picker_applies_only_the_selected_models_default_effort(self):
+        _, kimi = self.pick("1\r")
+        args = kimi["args"]
+        self.assertIn("--effort", args)
+        self.assertEqual(args[args.index("--effort") + 1], "max")
+        _, grok = self.pick("2\r")
+        self.assertNotIn("--effort", grok["args"])
+
+    def test_explicit_effort_wins_over_the_launch_default(self):
+        for flags in (["--effort", "medium"], ["--effort=low"]):
+            with self.subTest(flags=flags):
+                _, native = self.pick("1\r", args=flags)
+                self.assertEqual(native["args"][:len(flags)], flags)
+                self.assertNotIn("max", native["args"])
+
+    def test_settings_effort_applies_to_its_intended_model(self):
+        for overrides, expect_default in (
+            ({"effortLevel": "low"}, False),
+            ({"modelSettings": {"kimi-k3": {"effortLevel": "medium"}}}, False),
+            ({"modelSettings": {"grok-fast": {"effortLevel": "high"}}}, True),
+        ):
+            with self.subTest(overrides=overrides):
+                _, native = self.pick("1\r", args=["--settings", json.dumps(overrides)])
+                self.assertEqual("--effort" in native["args"], expect_default)
+                for key, value in overrides.items():
+                    self.assertEqual(native["overlay"][key], value)
+
     def test_cancel_does_not_create_or_replace_memory(self):
         for previous in (None, "kimi-k3"):
             with self.subTest(previous=previous):
@@ -470,6 +497,7 @@ class ModelLauncherTests(unittest.TestCase):
         native = self.native_data(output)
         args = native["args"]
         self.assertEqual(args[args.index("--model") + 1], "kimi-k3")
+        self.assertNotIn("--effort", args)
         overlay = json.loads(args[args.index("--settings") + 1])
         self.assertEqual(overlay["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "1048576")
         self.assertIsNone(native["automatic_marker"])
@@ -546,6 +574,144 @@ class ModelLauncherTests(unittest.TestCase):
         self.assertEqual(overlay["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"], "gcp/gemini-4-argon")
         self.assertEqual(proc.wait(timeout=3), 0)
 
+    def test_picker_effort_override_is_remembered_and_resets_on_base_drift(self):
+        # Step kimi-k3 (base "max") to "low" via text picker inline effort syntax.
+        _, first = self.pick("1 low\r")
+        self.assert_model(first, "kimi-k3")
+        self.assertEqual(first["args"][first["args"].index("--effort") + 1], "low")
+        saved = json.loads(self.state().read_text())
+        self.assertEqual(saved["effort_by_model"], {"kimi-k3": "low"})
+        self.assertEqual(saved["base_effort_by_model"], {"kimi-k3": "max"})
+
+        # Next launch remembers "low" without stepping again.
+        _, second = self.pick("\r")
+        self.assert_model(second, "kimi-k3")
+        self.assertEqual(second["args"][second["args"].index("--effort") + 1], "low")
+
+        # One-shot CLI --effort does not overwrite the remembered effort when unstepped.
+        _, oneshot = self.pick("\r", args=["--effort", "medium"])
+        self.assertEqual(oneshot["args"][oneshot["args"].index("--effort") + 1], "medium")
+        self.assertEqual(json.loads(self.state().read_text())["effort_by_model"]["kimi-k3"], "low")
+
+        # When route default_effort drifts from "max" -> "high", stale memory yields to new base.
+        routing_path = self.config / "model-routing.json"
+        routing = json.loads(routing_path.read_text())
+        routing["models"]["kimi-k3"]["default_effort"] = "high"
+        routing_path.write_text(json.dumps(routing))
+
+        _, drifted = self.pick("\r")
+        self.assert_model(drifted, "kimi-k3")
+        self.assertEqual(drifted["args"][drifted["args"].index("--effort") + 1], "high")
+        self.assertEqual(json.loads(self.state().read_text()), {"last_model": "kimi-k3"})
+
+    def test_picker_stepping_cli_effort_replaces_without_duplicate_flags(self):
+        _, replaced = self.pick("1 high\r", args=["--effort=low"])
+        args = replaced["args"]
+        effort_flags = [arg for arg in args if arg == "--effort" or arg.startswith("--effort=")]
+        self.assertEqual(effort_flags, ["--effort"])
+        self.assertEqual(args[args.index("--effort") + 1], "high")
+
+        _, cleared = self.pick("1 default\r", args=["--effort", "low"])
+        args = cleared["args"]
+        self.assertFalse(any(arg == "--effort" or arg.startswith("--effort=") for arg in args))
+
+    def test_settings_json_effort_only_emits_cli_flag_when_stepped(self):
+        settings_path = self.config / "settings.json"
+        data = json.loads(settings_path.read_text())
+        data["modelSettings"] = {"grok-fast": {"effortLevel": "xhigh"}}
+        settings_path.write_text(json.dumps(data))
+
+        # Unchanged settings.json effortLevel emits no redundant --effort.
+        _, unchanged = self.pick("2\r")
+        self.assert_model(unchanged, "grok-fast")
+        self.assertNotIn("--effort", unchanged["args"])
+
+        # Stepping to a different effort emits --effort and stores settings base for drift detection.
+        _, stepped = self.pick("2 high\r")
+        self.assert_model(stepped, "grok-fast")
+        self.assertEqual(stepped["args"][stepped["args"].index("--effort") + 1], "high")
+        saved = json.loads(self.state().read_text())
+        self.assertEqual(saved["effort_by_model"]["grok-fast"], "high")
+        self.assertEqual(saved["base_effort_by_model"]["grok-fast"], "xhigh")
+
+        # Stepping back to base ("xhigh") clears the stored override.
+        _, reset = self.pick("2 xh\r")
+        self.assertEqual(reset["args"][reset["args"].index("--effort") + 1], "xhigh")
+        self.assertEqual(json.loads(self.state().read_text()), {"last_model": "grok-fast"})
+
+    def test_manual_resume_omits_effort_unless_explicitly_stepped_and_preserves_memory(self):
+        self.pick("1 low\r")
+        before = json.loads(self.state().read_text())
+
+        # Unstepped manual resume starts at default and emits no --effort.
+        _, resumed = self.pick("\r", args=["--resume", SESSION])
+        self.assert_model(resumed, "kimi-k3")
+        self.assertNotIn("--effort", resumed["args"])
+        self.assertEqual(json.loads(self.state().read_text()), before)
+
+        # Explicitly stepped manual resume emits --effort without overwriting fresh-session memory.
+        _, resumed_step = self.pick("1 high\r", args=["--resume", SESSION])
+        self.assert_model(resumed_step, "kimi-k3")
+        self.assertEqual(resumed_step["args"][resumed_step["args"].index("--effort") + 1], "high")
+        self.assertEqual(json.loads(self.state().read_text()), before)
+
+    @unittest.skipUnless(shutil.which("fzf"), "fzf is not installed")
+    def test_fzf_arrow_keys_step_effort_and_persist_across_launches(self):
+        proc, master = self.launch([], inherited_model="")
+        self.read_until_decided(proc, master, (b"grok-fast",))
+        # Step right twice on grok-fast: default -> low -> medium.
+        os.write(master, b"\x1b[C")
+        self.read_until_decided(proc, master, (b"[LOW]",))
+        os.write(master, b"\x1b[C")
+        self.read_until_decided(proc, master, (b"[MED]",))
+        os.write(master, b"\r")
+        native = self.native_data(self.read_until_decided(proc, master, (b"NATIVE=",)))
+        self.assert_model(native, "grok-fast")
+        self.assertEqual(native["args"][native["args"].index("--effort") + 1], "medium")
+        self.assertEqual(proc.wait(timeout=3), 0)
+
+        # Next launch opens directly on grok-fast with remembered [MED].
+        proc, master = self.launch([], inherited_model="")
+        self.read_until_decided(proc, master, (b"[MED]",))
+        os.write(master, b"\r")
+        native = self.native_data(self.read_until_decided(proc, master, (b"NATIVE=",)))
+        self.assert_model(native, "grok-fast")
+        self.assertEqual(native["args"][native["args"].index("--effort") + 1], "medium")
+        self.assertEqual(proc.wait(timeout=3), 0)
+
+    @unittest.skipUnless(shutil.which("fzf"), "fzf is not installed")
+    def test_fzf_stepping_away_and_back_to_initial_effort_does_not_persist_cli_or_settings(self):
+        # One-shot CLI --effort high on kimi-k3 (route default max): step -> xhigh -> high -> Enter.
+        proc, master = self.launch(["--effort", "high"], inherited_model="kimi-k3")
+        self.read_until_decided(proc, master, (b"[HIGH]",))
+        os.write(master, b"\x1b[C")
+        self.read_until_decided(proc, master, (b"[XH]",))
+        os.write(master, b"\x1b[D")
+        self.read_until_decided(proc, master, (b"[HIGH]",))
+        os.write(master, b"\r")
+        native = self.native_data(self.read_until_decided(proc, master, (b"NATIVE=",)))
+        self.assert_model(native, "kimi-k3")
+        self.assertEqual(native["args"][:2], ["--effort", "high"])
+        self.assertEqual(proc.wait(timeout=3), 0)
+        self.assertEqual(json.loads(self.state().read_text()), {"last_model": "kimi-k3"})
+
+        # settings.json effortLevel xhigh on grok-fast: step -> high -> xhigh -> Enter emits no --effort.
+        settings_path = self.config / "settings.json"
+        data = json.loads(settings_path.read_text())
+        data["modelSettings"] = {"grok-fast": {"effortLevel": "xhigh"}}
+        settings_path.write_text(json.dumps(data))
+        proc, master = self.launch([], inherited_model="grok-fast")
+        self.read_until_decided(proc, master, (b"[XH]",))
+        os.write(master, b"\x1b[D")
+        self.read_until_decided(proc, master, (b"[HIGH]",))
+        os.write(master, b"\x1b[C")
+        self.read_until_decided(proc, master, (b"[XH]",))
+        os.write(master, b"\r")
+        native = self.native_data(self.read_until_decided(proc, master, (b"NATIVE=",)))
+        self.assert_model(native, "grok-fast")
+        self.assertNotIn("--effort", native["args"])
+        self.assertEqual(proc.wait(timeout=3), 0)
+        self.assertEqual(json.loads(self.state().read_text()), {"last_model": "grok-fast"})
 
 
 if __name__ == "__main__":

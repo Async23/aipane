@@ -22,11 +22,22 @@ from tui_picker import (
     PickerPage,
     PickerRow,
     PickerServer,
+    SEARCH_PAD_WIDTH,
+    WIDE_THRESHOLD,
     cell,
     cell_width,
+    color_enabled,
     display_text,
+    format_effort_bar,
     format_records,
+    fzf_action,
+    reload_action,
     select,
+    style_accent,
+    style_badge,
+    style_bold,
+    style_dim,
+    write_records_atomic,
 )
 
 
@@ -66,6 +77,26 @@ THINKING_ALIASES = {
     "extra": "xhigh",
     "max": "max",
 }
+THINKING_SEARCH_ALIASES: dict[str, tuple[str, ...]] = {
+    "off": ("off", "none"),
+    "minimal": ("minimal", "min"),
+    "low": ("low",),
+    "medium": ("medium", "med"),
+    "high": ("high",),
+    "xhigh": ("xhigh", "xh", "extra"),
+    "max": ("max",),
+}
+AUTO_FLAT_TOKENS: tuple[str, ...] = tuple(THINKING_ALIASES.keys())
+_WORD_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+
+FOOTER_MODEL_EMPTY_WIDE = "↑/↓ 选 · ←/→ 调档 · Ctrl+T 展开 · Ctrl+R 刷新 · Enter 启动 · Esc 取消"
+FOOTER_MODEL_EMPTY_NARROW = "↑/↓ 选 · ←/→ 调档 · Enter · Esc 取消"
+FOOTER_MODEL_ACTIVE_WIDE = "↑/↓ 选 · ←/→ 调档 · Enter 启动 · Esc 清空 · Ctrl+C 取消"
+FOOTER_MODEL_ACTIVE_NARROW = "↑/↓ 选 · ←/→ 调档 · Esc 清空 · Enter"
+FOOTER_FLAT_EMPTY_WIDE = "↑/↓ 选 · Ctrl+T 按模型 · Ctrl+R 刷新 · Enter 启动 · Esc 返回"
+FOOTER_FLAT_EMPTY_NARROW = "↑/↓ 选 · Enter 启动 · Esc 返回"
+FOOTER_FLAT_ACTIVE_WIDE = "↑/↓ 选 · Enter 启动 · Esc 清空 · Ctrl+C 取消"
+FOOTER_FLAT_ACTIVE_NARROW = "↑/↓ 选 · Esc 清空 · Enter 启动"
 
 # Environment variables stripped so Pi launched from inside Claude Code does not
 # inherit Claude Code's gateway or Anthropic credentials into its model list.
@@ -719,6 +750,27 @@ def _session_matches_cwd(header: dict[str, Any], expected_cwd: str) -> bool:
     return os.path.normcase(os.path.realpath(cwd_val)) == expected_cwd
 
 
+def _iter_jsonl_files(root: Path, *, allow_deep: bool):
+    if not allow_deep:
+        try:
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    if entry.name.endswith(".jsonl") and entry.is_file():
+                        yield Path(entry.path)
+        except OSError:
+            return
+        return
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            if name.endswith(".jsonl"):
+                yield Path(dirpath) / name
+
+
+def _filename_matches_session_id(name: str, needle_lower: str) -> bool:
+    lowered = name.casefold()
+    return lowered.endswith(f"_{needle_lower}.jsonl") or lowered == f"{needle_lower}.jsonl"
+
+
 def _locate_session_file(
     *,
     cwd: Path,
@@ -748,20 +800,29 @@ def _locate_session_file(
             return explicit
         needle = ref.strip().casefold()
         for root, allow_deep in roots:
-            iterator = root.rglob("*.jsonl") if allow_deep else root.glob("*.jsonl")
-            matches: list[Path] = []
-            try:
-                for cand in iterator:
-                    if not cand.is_file():
-                        continue
+            # Fast path: filename-embedded session id (`<ts>_<id>.jsonl`) before opening all headers.
+            fast_matches: list[Path] = []
+            for cand in _iter_jsonl_files(root, allow_deep=allow_deep):
+                stem_lower = cand.stem.casefold()
+                _, _, suffix = stem_lower.rpartition("_")
+                if suffix.startswith(needle) or stem_lower.startswith(needle):
                     hdr = _read_session_header(cand)
                     if hdr is None:
                         continue
-                    sid = str(hdr.get("id") or "")
-                    if sid.casefold() == needle or sid.casefold().startswith(needle):
-                        matches.append(cand)
-            except OSError:
-                continue
+                    sid = str(hdr.get("id") or "").casefold()
+                    if sid == needle or sid.startswith(needle):
+                        fast_matches.append(cand)
+            if fast_matches:
+                fast_matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+                return fast_matches[0]
+            matches: list[Path] = []
+            for cand in _iter_jsonl_files(root, allow_deep=allow_deep):
+                hdr = _read_session_header(cand)
+                if hdr is None:
+                    continue
+                sid = str(hdr.get("id") or "").casefold()
+                if sid == needle or sid.startswith(needle):
+                    matches.append(cand)
             if matches:
                 matches.sort(key=lambda p: p.stat().st_mtime, reverse=True)
                 return matches[0]
@@ -769,14 +830,38 @@ def _locate_session_file(
 
     if session_id:
         needle = session_id.strip().casefold()
+        # Pass 1 (O(1) file opens): Pi names session files `<timestamp>_<session-id>.jsonl`.
+        # Match filenames directly across all roots without opening unrelated session headers.
         for root, allow_deep in roots:
-            iterator = root.rglob("*.jsonl") if allow_deep else root.glob("*.jsonl")
+            fast_candidates = [
+                cand
+                for cand in _iter_jsonl_files(root, allow_deep=allow_deep)
+                if _filename_matches_session_id(cand.name, needle)
+            ]
+            if not fast_candidates:
+                continue
             try:
-                candidates = sorted(
-                    (c for c in iterator if c.is_file()),
-                    key=lambda p: p.stat().st_mtime,
-                    reverse=True,
-                )
+                fast_candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            except OSError:
+                pass
+            for cand in fast_candidates:
+                hdr = _read_session_header(cand)
+                if (
+                    hdr is not None
+                    and str(hdr.get("id") or "").casefold() == needle
+                    and _session_matches_cwd(hdr, expected_cwd)
+                ):
+                    return cand
+
+        # Pass 2 (header scan fallback): only scan local non-recursive roots (plus top-level
+        # default_root) so a brand-new bare `ai p --session-id <uuid>` never opens every
+        # historical session file across all unrelated projects.
+        for root, _allow_deep in roots:
+            candidates = list(_iter_jsonl_files(root, allow_deep=False))
+            if not candidates:
+                continue
+            try:
+                candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
             except OSError:
                 continue
             for cand in candidates:
@@ -795,7 +880,7 @@ def _locate_session_file(
                 continue
             try:
                 candidates = sorted(
-                    (c for c in root.glob("*.jsonl") if c.is_file()),
+                    _iter_jsonl_files(root, allow_deep=False),
                     key=lambda p: p.stat().st_mtime,
                     reverse=True,
                 )
@@ -925,6 +1010,7 @@ def save_picker_state(
     thinking_map: dict[str, str],
     stepped_keys: set[str] | None,
     catalog: PiCatalog,
+    thinking_lock: str | None = None,
     cli_agent_dir: str | None = None,
     environment: dict[str, str] | None = None,
 ) -> None:
@@ -940,7 +1026,10 @@ def save_picker_state(
         level = thinking_map.get(key)
         if isinstance(key, str) and isinstance(level, str) and level:
             stored_thinking[key] = level
-    if chosen_thinking:
+    # One-shot `--thinking` lock should not overwrite chosen.key's remembered thinking
+    # unless the user explicitly adjusted it (stepped_keys) in the picker.
+    lock_active = bool(canonical_thinking(thinking_lock))
+    if chosen_thinking and (not lock_active or (stepped_keys is not None and chosen.key in stepped_keys)):
         stored_thinking[chosen.key] = chosen_thinking
     settings_model = _settings_default_model_key(catalog)
     updated["last_seen_settings_model"] = settings_model
@@ -1038,20 +1127,225 @@ def resolve_default_selection(
     return chosen, thinking_by_model
 
 
-def _format_thinking_bar(entry: PiModel, active_level: str, *, wide: bool) -> str:
+def filter_catalog_by_provider(catalog: PiCatalog, provider: str | None) -> PiCatalog:
+    """Filter catalog to a specific provider key (case-insensitive)."""
+    if not provider or not provider.strip():
+        return catalog
+    needle = provider.strip().casefold()
+    matched = tuple(entry for entry in catalog.models if entry.provider.casefold() == needle)
+    if not matched:
+        available = sorted({entry.provider for entry in catalog.models})
+        hint = f"（可用提供方：{', '.join(available)}）" if available else ""
+        raise ValueError(f"未找到提供方 {provider} 的可用模型{hint}")
+    return PiCatalog(models=matched, settings=catalog.settings)
+
+
+def _row_display_name(entry: PiModel) -> str:
+    """Trim redundant ' · <provider>' suffix when billing_source already displays it."""
+    name = entry.display_name
+    if " · " in name:
+        head, suffix = name.rsplit(" · ", 1)
+        head = head.strip()
+        suffix = suffix.strip()
+        if head and suffix and suffix.casefold() in entry.billing_source.casefold():
+            return head
+    return name
+
+
+def _model_name_words(entry: PiModel) -> set[str]:
+    parts = f"{entry.display_name} {entry.model_id}".casefold()
+    return {word for word in _WORD_SPLIT_RE.split(parts) if word}
+
+
+def _model_identity_haystack(entry: PiModel) -> str:
+    return (
+        f"{entry.key} {entry.model_id} {entry.display_name} "
+        f"{entry.provider} {entry.provider_label} {entry.billing_source}"
+    ).casefold()
+
+
+def should_auto_flat(catalog: PiCatalog, query: str) -> bool:
+    """Return True iff query has 2+ tokens with a genuine thinking-level filter token.
+
+    Multi-word model names like 'claude opus', 'gpt sol', 'deepseek flash', and
+    model names containing an effort word like 'qwen max' ('Qwen 3.8 Max', which
+    has no 'max' thinking level) stay in model view.
+    """
+    tokens = query.strip().casefold().split()
+    if len(tokens) < 2:
+        return False
+    for idx, tok in enumerate(tokens):
+        lvl = canonical_thinking(tok)
+        if not lvl:
+            continue
+        other_tokens = tokens[:idx] + tokens[idx + 1 :]
+        if not other_tokens:
+            continue
+        matched_models = [
+            entry
+            for entry in catalog.models
+            if all(ot in _model_identity_haystack(entry) for ot in other_tokens)
+        ]
+        if not matched_models:
+            continue
+        if any(tok in _model_name_words(m) for m in matched_models):
+            continue
+        if any(lvl in m.thinking_levels for m in matched_models):
+            return True
+    return False
+
+
+def _format_thinking_bar(
+    entry: PiModel,
+    active_level: str,
+    *,
+    wide: bool,
+    max_width: int | None = None,
+    color: bool = True,
+) -> str:
     if not entry.thinking_levels:
-        return "无思考" if wide else "—"
+        return format_effort_bar(
+            (),
+            "",
+            wide=wide,
+            short_map=THINKING_SHORT,
+            fixed_label="无思考" if wide else "—",
+            max_width=max_width,
+            color=color,
+        )
     if not entry.adjustable:
-        short = THINKING_SHORT.get(entry.thinking_levels[0], entry.thinking_levels[0])
-        return f"固定 ({short})" if wide else f"[{short.upper()}]"
-    if not wide:
-        short = THINKING_SHORT.get(active_level, active_level)
-        return f"[{short.upper()}]"
-    parts: list[str] = []
-    for level in entry.thinking_levels:
-        short = THINKING_SHORT.get(level, level)
-        parts.append(f"[{short.upper()}]" if level == active_level else short)
-    return " · ".join(parts)
+        only = entry.thinking_levels[0]
+        short = THINKING_SHORT.get(only, only)
+        if not wide:
+            return style_dim(f"[{short.upper()}]", color=color)
+        return format_effort_bar(
+            entry.thinking_levels,
+            only,
+            wide=True,
+            short_map=THINKING_SHORT,
+            fixed_label="固定",
+            max_width=max_width,
+            color=color,
+        )
+    return format_effort_bar(
+        entry.thinking_levels,
+        active_level,
+        wide=wide,
+        short_map=THINKING_SHORT,
+        fixed_label="固定",
+        max_width=max_width,
+        color=color,
+    )
+
+
+def _compute_model_column_widths(
+    catalog: PiCatalog,
+    *,
+    columns: int,
+) -> tuple[int, int, int, int]:
+    """Return (name_width, thinking_width, ctx_width, source_width) fitting inside `columns`."""
+    ctx_width = 6
+    badge_width = 4
+    # Reserve 8 cells for fzf horizontal chrome (empirically verified on fzf 0.70.0
+    # with --border=sharp --padding=0,1 --pointer=› --gutter=' ').
+    avail = max(70, min(max(columns, WIDE_THRESHOLD), 120) - 8)
+    flex = max(46, avail - ctx_width - badge_width - 8)
+
+    nat_name = max(12, *(cell_width(_row_display_name(m)) for m in catalog.models))
+    nat_bar = max(
+        (
+            max(
+                cell_width(_format_thinking_bar(m, lvl, wide=True, color=False))
+                for lvl in (m.thinking_levels or ("",))
+            )
+            for m in catalog.models
+        ),
+        default=18,
+    )
+    nat_source = max(8, *(cell_width(m.billing_source) for m in catalog.models))
+
+    want_name = min(24, nat_name)
+    want_bar = min(42, max(cell_width("思考档位 (←/→)"), nat_bar))
+    want_source = min(24, nat_source)
+
+    if want_name + want_bar + want_source <= flex:
+        return want_name, want_bar, ctx_width, want_source
+
+    name_w = min(want_name, 16)
+    bar_w = min(want_bar, 18)
+    source_w = min(want_source, 12)
+    extra = flex - (name_w + bar_w + source_w)
+
+    # First protect full model names up to 20 cells before expanding bar/source.
+    if extra > 0 and name_w < min(want_name, 20):
+        add = min(extra, min(want_name, 20) - name_w)
+        name_w += add
+        extra -= add
+
+    if extra > 0:
+        add_bar = min(extra, want_bar - bar_w, max(0, (extra * 55) // 100))
+        bar_w += add_bar
+        extra -= add_bar
+    if extra > 0:
+        add_src = min(extra, want_source - source_w, max(0, (extra * 65) // 100))
+        source_w += add_src
+        extra -= add_src
+    if extra > 0:
+        add_name = min(extra, want_name - name_w)
+        name_w += add_name
+        extra -= add_name
+    if extra > 0:
+        add_bar = min(extra, want_bar - bar_w)
+        bar_w += add_bar
+        extra -= add_bar
+    if extra > 0:
+        add_src = min(extra, want_source - source_w)
+        source_w += add_src
+        extra -= add_src
+
+    return name_w, bar_w, ctx_width, source_w
+
+
+def _compute_flat_column_widths(
+    flat_labels: list[str],
+    catalog: PiCatalog,
+    *,
+    columns: int,
+) -> tuple[int, int, int]:
+    """Return (name_width, ctx_width, source_width) for flat view fitting inside `columns`."""
+    ctx_width = 6
+    badge_width = 4
+    avail = max(70, min(max(columns, WIDE_THRESHOLD), 120) - 8)
+    flex = max(48, avail - ctx_width - badge_width - 6)
+
+    want_name = min(34, max(18, *(cell_width(lbl) for lbl in flat_labels)))
+    want_source = min(24, max(10, *(cell_width(m.billing_source) for m in catalog.models)))
+
+    if want_name + want_source <= flex:
+        return want_name, ctx_width, want_source
+
+    source_w = min(want_source, max(12, min(18, flex - min(want_name, 28))))
+    name_w = max(18, min(want_name, flex - source_w))
+    source_w = max(10, min(want_source, flex - name_w))
+    return name_w, ctx_width, source_w
+
+
+def _build_subtitles(
+    catalog: PiCatalog,
+    *,
+    thinking_lock: str | None,
+    provider_filter: str | None,
+) -> tuple[str, str]:
+    canonical_lock = canonical_thinking(thinking_lock)
+    wide_parts = [f"共 {len(catalog.models)} 个模型"]
+    narrow_parts = [f"{len(catalog.models)} 模型"]
+    if provider_filter:
+        wide_parts.append(f"提供方 {provider_filter}")
+        narrow_parts.append(provider_filter)
+    if canonical_lock:
+        wide_parts.append(f"预置档位 {canonical_lock}")
+        narrow_parts.append(f"预置 {canonical_lock}")
+    return " · ".join(wide_parts), " · ".join(narrow_parts)
 
 
 def build_picker_page(
@@ -1061,13 +1355,19 @@ def build_picker_page(
     thinking_by_model: dict[str, str],
     default_key: str,
     thinking_lock: str | None = None,
+    provider_filter: str | None = None,
+    columns: int | None = None,
+    color: bool | None = None,
 ) -> PickerPage:
+    use_color = color_enabled() if color is None else color
+    term_columns = shutil.get_terminal_size().columns if columns is None else columns
     view_tag = "全部档位" if view == "flat" else "按模型"
     border_label = f" Pi · 选择模型 · {view_tag} "
-    subtitle_parts = ["本次启动使用所选模型", "Ctrl+T 切视图", "Ctrl+R 重载配置"]
-    if thinking_lock:
-        subtitle_parts.append(f"预置档位 {thinking_lock}")
-    subtitle = " · ".join(subtitle_parts)
+    subtitle_wide, subtitle_narrow = _build_subtitles(
+        catalog,
+        thinking_lock=thinking_lock,
+        provider_filter=provider_filter,
+    )
 
     rows: list[PickerRow] = []
     default_index = 1
@@ -1081,76 +1381,91 @@ def build_picker_page(
             else:
                 flat_items.append((entry, ""))
 
-        def _flat_label(entry: PiModel, level: str) -> str:
-            if not level:
-                return entry.display_name
-            return f"{entry.display_name} ({level})"
+        def _flat_plain(entry: PiModel, level: str) -> str:
+            base = _row_display_name(entry)
+            return f"{base} ({level})" if level else base
 
-        name_width = min(34, max(20, *(cell_width(_flat_label(e, l)) for e, l in flat_items)))
-        source_width = min(24, max(14, *(cell_width(m.billing_source) for m in catalog.models)))
-        header_wide = f"{cell('模型 · 档位', name_width)}  {cell('上下文', 6)}  提供方"
-        header_narrow = f"{cell('模型 · 档位', 28)}  标记"
+        def _flat_styled(entry: PiModel, level: str) -> str:
+            base = _row_display_name(entry)
+            if not level:
+                return base
+            return f"{base} {style_accent(f'({level})', color=use_color)}"
+
+        flat_plain_labels = [_flat_plain(e, l) for e, l in flat_items]
+        name_width, ctx_width, source_width = _compute_flat_column_widths(
+            flat_plain_labels,
+            catalog,
+            columns=term_columns,
+        )
+        header_wide = (
+            f"{cell('模型 · 档位', name_width)}  {cell('上下文', ctx_width)}  "
+            f"{cell('提供方', source_width)}  标记"
+        )
+        header_narrow = f"{cell('模型 · 档位', 29)}  标记"
         default_active = thinking_by_model.get(default_key, "")
 
         for idx, (entry, level) in enumerate(flat_items, 1):
-            label = _flat_label(entry, level)
+            styled_label = _flat_styled(entry, level)
+            plain_label = f"{entry.display_name} ({level})" if level else entry.display_name
             ctx_short = compact_tokens(entry.context_window)
             is_default = entry.key == default_key and (not level or level == default_active)
             badge = "默认" if is_default else ""
             if is_default:
                 default_index = idx
             wide = (
-                f"{cell(label, name_width)}  {cell(ctx_short, 6)}  "
-                f"{cell(entry.billing_source, source_width)}" + (f"  {badge}" if badge else "")
+                f"{cell(styled_label, name_width)}  "
+                f"{cell(style_dim(ctx_short, color=use_color), ctx_width)}  "
+                f"{cell(style_dim(entry.billing_source, color=use_color), source_width)}"
+                + (f"  {style_badge(badge, color=use_color)}" if badge else "")
             ).rstrip()
-            narrow = f"{cell(label, 28)}" + (f"  {badge}" if badge else "")
-            ctx_detail = f"{entry.context_window:,}" if entry.context_window else "未知"
+            narrow = (
+                f"{cell(styled_label, 29)}"
+                + (f"  {style_badge(badge, color=use_color)}" if badge else "")
+            ).rstrip()
             out_detail = compact_tokens(entry.max_tokens) if entry.max_tokens else "未知"
-            level_note = f"思考档位：{level}" if level else "非思考模型"
+            if level:
+                level_note = f"思考档位：{style_accent(level, color=use_color)} · 来源：{entry.billing_source}"
+            else:
+                level_note = f"非思考模型 · 来源：{entry.billing_source}"
+            title_line = (
+                f"{style_bold(entry.key, color=use_color)}  "
+                f"{style_dim(f'({entry.display_name})', color=use_color)}"
+            )
             details = "\n".join([
-                f"{entry.key}  ({entry.display_name})",
-                f"{level_note} · 来源：{entry.billing_source}",
-                f"上下文 {ctx_detail} tokens · 最大输出 {out_detail} · 输入 {'/'.join(entry.inputs)}",
+                title_line,
+                level_note,
+                f"上下文 {ctx_short} · 输出 {out_detail} · {'/'.join(entry.inputs)}",
             ])
-            short_lvl = THINKING_SHORT.get(level, level)
+            level_aliases = THINKING_SEARCH_ALIASES.get(level, (level,) if level else ())
             search_tokens = " ".join(filter(None, [
                 entry.key,
                 entry.model_id,
                 entry.display_name,
                 entry.provider,
+                entry.provider_label,
                 entry.billing_source,
-                level,
-                short_lvl,
+                *level_aliases,
             ]))
             rows.append(
                 PickerRow(
                     key=f"variant:{entry.key}:{level}",
                     wide_summary=wide,
-                    narrow_summary=narrow.rstrip(),
+                    narrow_summary=narrow,
                     details=details,
                     search_text=search_tokens,
-                    plain_label=label,
+                    plain_label=plain_label,
                 )
             )
     else:
-        name_width = min(24, max(16, *(cell_width(m.display_name) for m in catalog.models)))
-        max_bar_w = max(
-            (
-                max(
-                    cell_width(_format_thinking_bar(m, lvl, wide=True))
-                    for lvl in (m.thinking_levels or ("",))
-                )
-                for m in catalog.models
-            ),
-            default=20,
+        name_width, thinking_width, ctx_width, source_width = _compute_model_column_widths(
+            catalog,
+            columns=term_columns,
         )
-        thinking_width = max(cell_width("思考档位 (Ctrl+H/L)"), min(38, max_bar_w))
-        source_width = min(24, max(14, *(cell_width(m.billing_source) for m in catalog.models)))
         header_wide = (
-            f"{cell('模型', name_width)}  {cell('思考档位 (Ctrl+H/L)', thinking_width)}  "
-            f"{cell('上下文', 6)}  提供方"
+            f"{cell('模型', name_width)}  {cell('思考档位 (←/→)', thinking_width)}  "
+            f"{cell('上下文', ctx_width)}  {cell('提供方', source_width)}  标记"
         )
-        header_narrow = f"{cell('模型', 22)}  {cell('档位', 8)}"
+        header_narrow = f"{cell('模型', 20)}  {cell('档位', 8)}  标记"
 
         for idx, entry in enumerate(catalog.models, 1):
             active = thinking_by_model.get(entry.key, entry.default_thinking)
@@ -1159,41 +1474,61 @@ def build_picker_page(
             badge = "默认" if entry.key == default_key else ""
             if badge:
                 default_index = idx
-            bar_wide = _format_thinking_bar(entry, active, wide=True)
-            bar_narrow = _format_thinking_bar(entry, active, wide=False)
+            row_name = _row_display_name(entry)
+            bar_wide = _format_thinking_bar(
+                entry,
+                active,
+                wide=True,
+                max_width=thinking_width,
+                color=use_color,
+            )
+            bar_narrow = _format_thinking_bar(
+                entry,
+                active,
+                wide=False,
+                max_width=8,
+                color=use_color,
+            )
             ctx_short = compact_tokens(entry.context_window)
             wide = (
-                f"{cell(entry.display_name, name_width)}  {cell(bar_wide, thinking_width)}  "
-                f"{cell(ctx_short, 6)}  {cell(entry.billing_source, source_width)}"
-                + (f"  {badge}" if badge else "")
+                f"{cell(row_name, name_width)}  {cell(bar_wide, thinking_width)}  "
+                f"{cell(style_dim(ctx_short, color=use_color), ctx_width)}  "
+                f"{cell(style_dim(entry.billing_source, color=use_color), source_width)}"
+                + (f"  {style_badge(badge, color=use_color)}" if badge else "")
             ).rstrip()
             narrow = (
-                f"{cell(entry.display_name, 22)}  {cell(bar_narrow, 8)}"
-                + (f"  {badge}" if badge else "")
+                f"{cell(row_name, 20)}  {cell(bar_narrow, 8)}"
+                + (f"  {style_badge(badge, color=use_color)}" if badge else "")
             ).rstrip()
-            ctx_detail = f"{entry.context_window:,}" if entry.context_window else "未知"
             out_detail = compact_tokens(entry.max_tokens) if entry.max_tokens else "未知"
             if entry.adjustable:
                 avail = " / ".join(entry.thinking_levels)
-                lvl_line = f"可选思考档位：{avail}（Ctrl+H/L 调节）"
+                lvl_line = f"思考档位：{avail}  {style_dim('←/→ 调节', color=use_color)}"
             elif entry.thinking_levels:
                 lvl_line = f"固定思考档位：{entry.thinking_levels[0]}"
             else:
                 lvl_line = "非思考模型（不传递 --thinking）"
+            title_line = (
+                f"{style_bold(entry.key, color=use_color)}  "
+                f"{style_dim(f'({entry.display_name})', color=use_color)}"
+            )
             details = "\n".join([
-                f"{entry.key}  ({entry.display_name})",
+                title_line,
                 lvl_line,
-                f"上下文 {ctx_detail} · 最大输出 {out_detail} · 输入 {'/'.join(entry.inputs)} · {entry.billing_source}",
+                f"上下文 {ctx_short} · 输出 {out_detail} · {'/'.join(entry.inputs)} · {entry.billing_source}",
             ])
-            search_tokens = " ".join([
+            level_tokens: list[str] = []
+            for lvl in entry.thinking_levels:
+                level_tokens.extend(THINKING_SEARCH_ALIASES.get(lvl, (lvl,)))
+            search_tokens = " ".join(filter(None, [
                 entry.key,
                 entry.model_id,
                 entry.display_name,
                 entry.provider,
+                entry.provider_label,
                 entry.billing_source,
-                *entry.thinking_levels,
-                *(THINKING_SHORT.get(lvl, lvl) for lvl in entry.thinking_levels),
-            ])
+                *level_tokens,
+            ]))
             plain = f"{entry.display_name} ({active})" if active else entry.display_name
             rows.append(
                 PickerRow(
@@ -1212,8 +1547,9 @@ def build_picker_page(
         rows=tuple(rows),
         default_index=default_index,
         border_label=border_label,
-        subtitle=subtitle,
-        ghost="输入名称或档位，如 deepseek max / grok xh / kimi off",
+        subtitle=subtitle_wide,
+        subtitle_narrow=subtitle_narrow,
+        ghost="名称或档位，如 grok xh",
     )
 
 
@@ -1246,53 +1582,145 @@ class _PiPickerSession:
         self.env = env
         self._catalog = catalog
 
+    def _load_filtered_catalog(self) -> PiCatalog:
+        loaded = load_pi_catalog(Path(self.ui_state["agent_dir"]), environment=self.env)
+        provider_filter = self.ui_state.get("provider_filter")
+        if provider_filter and loaded.models:
+            try:
+                loaded = filter_catalog_by_provider(loaded, provider_filter)
+            except ValueError:
+                return PiCatalog(models=(), settings=loaded.settings)
+        return loaded
+
+    def _sync_catalog_thinking(self, loaded: PiCatalog) -> None:
+        stepped = set(self.ui_state.get("stepped_keys") or [])
+        lock = canonical_thinking(self.ui_state.get("thinking_lock"))
+        prev_defaults = self.ui_state.get("settings_defaults")
+        if not isinstance(prev_defaults, dict):
+            prev_defaults = {}
+        new_defaults: dict[str, str] = {}
+        for entry in loaded.models:
+            if not entry.thinking_levels:
+                self.ui_state["thinking"].pop(entry.key, None)
+                continue
+            new_defaults[entry.key] = entry.default_thinking
+            existing = self.ui_state["thinking"].get(entry.key)
+            if entry.key in stepped and existing:
+                self.ui_state["thinking"][entry.key] = clamp_thinking_level(entry.thinking_levels, existing)
+            elif lock:
+                self.ui_state["thinking"][entry.key] = clamp_thinking_level(entry.thinking_levels, lock)
+            elif not existing:
+                self.ui_state["thinking"][entry.key] = entry.default_thinking
+            elif entry.default_thinking != prev_defaults.get(entry.key):
+                self.ui_state["thinking"][entry.key] = entry.default_thinking
+            elif existing not in entry.thinking_levels:
+                self.ui_state["thinking"][entry.key] = clamp_thinking_level(entry.thinking_levels, existing)
+        self.ui_state["settings_defaults"] = new_defaults
+
     def _get_catalog(self, *, force_reload: bool = False) -> PiCatalog:
         if self._catalog is None or force_reload:
-            loaded = load_pi_catalog(Path(self.ui_state["agent_dir"]), environment=self.env)
+            loaded = self._load_filtered_catalog()
             if loaded.models:
                 self._catalog = loaded
-                for entry in loaded.models:
-                    if entry.thinking_levels and entry.key not in self.ui_state["thinking"]:
-                        self.ui_state["thinking"][entry.key] = entry.default_thinking
-        assert self._catalog is not None
+                self._sync_catalog_thinking(loaded)
+        if self._catalog is None:
+            return PiCatalog(models=(), settings={})
         return self._catalog
 
     def _build_records(self, *, catalog: PiCatalog, view: str) -> tuple[PickerPage, str]:
+        use_color = bool(self.ui_state.get("color", color_enabled(self.env)))
+        cols = self.ui_state.get("columns")
+        pad_width = max(SEARCH_PAD_WIDTH, (cols if isinstance(cols, int) else 80) + 40)
         page = build_picker_page(
             catalog,
             view=view,
             thinking_by_model=self.ui_state["thinking"],
             default_key=self.ui_state["default_key"],
             thinking_lock=self.ui_state.get("thinking_lock"),
+            provider_filter=self.ui_state.get("provider_filter"),
+            columns=cols,
+            color=use_color,
         )
-        return page, format_records(page)
+        return page, format_records(page, search_pad_width=pad_width, color=use_color)
 
-    def _reload_action(self, *, view: str, records: str) -> str:
+    def _reload_action(
+        self,
+        *,
+        view: str,
+        records: str,
+        pos: int | str | None = None,
+        border_label: str | None = None,
+        header: str | None = None,
+        footer: str | None = None,
+    ) -> str:
         raw_records_file = self.ui_state.get("records_file")
         if raw_records_file:
             target = Path(raw_records_file)
-            tmp = target.with_suffix(".tmp")
-            tmp.write_text(records, encoding="utf-8")
-            os.replace(tmp, target)
-            return f"reload-sync(cat {shlex.quote(str(target))})"
+            write_records_atomic(target, records)
+            return reload_action(
+                target,
+                pos=pos,
+                border_label=border_label,
+                header=header,
+                footer=footer,
+            )
         helper_cmd = " ".join(shlex.quote(p) for p in self.ui_state["helper_command"])
         state_q = shlex.quote(str(self.state_file))
-        return f"reload-sync({helper_cmd} render --state {state_q} --view {view})"
+        parts = [fzf_action("reload-sync", f"{helper_cmd} render --state {state_q} --view {view}")]
+        if pos is not None and str(pos).strip():
+            parts.append(f"pos({str(pos).strip()})")
+        if border_label is not None:
+            parts.append(fzf_action("change-border-label", border_label))
+        if header is not None:
+            parts.append(fzf_action("change-header", header))
+        if footer is not None:
+            parts.append(fzf_action("change-footer", footer))
+        return "+".join(parts)
+
+    def _model_pos(self, catalog: PiCatalog, model_key: str) -> int:
+        for idx, item in enumerate(catalog.models, 1):
+            if item.key == model_key:
+                return idx
+        return 1
+
+    def _flat_pos(self, catalog: PiCatalog, model_key: str) -> int:
+        pref = self.ui_state["thinking"].get(model_key, "")
+        flat_idx = 0
+        for item in catalog.models:
+            levels = item.thinking_levels or ("",)
+            for lvl in levels:
+                flat_idx += 1
+                if item.key == model_key and (not lvl or lvl == pref or not pref):
+                    return flat_idx
+        return 1
 
     def render(self, view: str | None = None) -> str:
         target_view = "flat" if view == "flat" else "model"
         catalog = self._get_catalog(force_reload=False)
+        if not catalog.models:
+            raw_records_file = self.ui_state.get("records_file")
+            if raw_records_file and Path(raw_records_file).is_file():
+                return Path(raw_records_file).read_text(encoding="utf-8")
+            return ""
         _, records = self._build_records(catalog=catalog, view=target_view)
         return records
 
     def refresh(self) -> str:
         catalog = self._get_catalog(force_reload=True)
+        if not catalog.models:
+            raw_records_file = self.ui_state.get("records_file")
+            if raw_records_file and Path(raw_records_file).is_file():
+                return Path(raw_records_file).read_text(encoding="utf-8")
+            return ""
         _save_ui_state(self.state_file, self.ui_state)
         view = "flat" if (
             Path(self.ui_state["manual_flat_flag"]).exists()
             or Path(self.ui_state["auto_flat_flag"]).exists()
         ) else "model"
         _, records = self._build_records(catalog=catalog, view=view)
+        raw_records_file = self.ui_state.get("records_file")
+        if raw_records_file:
+            write_records_atomic(Path(raw_records_file), records)
         return records
 
     def step(self, key: str, delta: int, pos: str) -> str:
@@ -1311,22 +1739,70 @@ class _PiPickerSession:
         levels = list(entry.thinking_levels)
         current = self.ui_state["thinking"].get(entry.key, entry.default_thinking)
         idx = levels.index(current) if current in levels else 0
-        self.ui_state["thinking"][entry.key] = levels[(idx + delta) % len(levels)]
+        next_idx = max(0, min(len(levels) - 1, idx + delta))
+        if next_idx == idx:
+            return ""
+        next_level = levels[next_idx]
+        self.ui_state["thinking"][entry.key] = next_level
         stepped = self.ui_state.setdefault("stepped_keys", [])
-        if entry.key not in stepped:
+        initial_thinking = self.ui_state.get("initial_thinking")
+        if isinstance(initial_thinking, dict) and initial_thinking.get(entry.key) == next_level:
+            if entry.key in stepped:
+                stepped.remove(entry.key)
+        elif entry.key not in stepped:
             stepped.append(entry.key)
         _save_ui_state(self.state_file, self.ui_state)
-        Path(self.ui_state["next_pos_file"]).write_text(f"{pos}\n", encoding="utf-8")
         _, records = self._build_records(catalog=catalog, view="model")
-        return self._reload_action(view="model", records=records)
+        return self._reload_action(view="model", records=records, pos=pos)
+
+    def sync_query(self, key: str, pos: str, query: str) -> str:
+        del pos
+        manual_flag = Path(self.ui_state["manual_flat_flag"])
+        auto_flag = Path(self.ui_state["auto_flat_flag"])
+        if manual_flag.exists():
+            return ""
+        catalog = self._get_catalog(force_reload=False)
+        if not catalog.models:
+            return ""
+        want_flat = should_auto_flat(catalog, query)
+        is_auto = auto_flag.exists()
+        if want_flat == is_auto:
+            return ""
+        if want_flat:
+            auto_flag.write_text("1", encoding="utf-8")
+            self.ui_state["view"] = "flat"
+            _save_ui_state(self.state_file, self.ui_state)
+            label = Path(self.ui_state["flat_label_file"]).read_text(encoding="utf-8")
+            _, records = self._build_records(catalog=catalog, view="flat")
+            return self._reload_action(view="flat", records=records, border_label=label)
+
+        auto_flag.unlink(missing_ok=True)
+        self.ui_state["view"] = "model"
+        _save_ui_state(self.state_file, self.ui_state)
+        label = Path(self.ui_state["family_label_file"]).read_text(encoding="utf-8")
+        page, records = self._build_records(catalog=catalog, view="model")
+        target_pos: int | None = None
+        if not query.strip():
+            target_pos = page.default_index
+            if key.startswith("variant:"):
+                model_key, _, _ = key.removeprefix("variant:").rpartition(":")
+                if model_key in catalog.by_key():
+                    target_pos = self._model_pos(catalog, model_key)
+        return self._reload_action(
+            view="model",
+            records=records,
+            pos=target_pos,
+            border_label=label,
+        )
 
     def toggle_view(self, key: str, pos: str, query: str) -> str:
         del pos
         manual_flag = Path(self.ui_state["manual_flat_flag"])
         auto_flag = Path(self.ui_state["auto_flat_flag"])
-        next_pos_file = Path(self.ui_state["next_pos_file"])
         currently_flat = manual_flag.exists() or auto_flag.exists()
         catalog = self._get_catalog(force_reload=False)
+        if not catalog.models:
+            return ""
 
         if currently_flat:
             manual_flag.unlink(missing_ok=True)
@@ -1337,20 +1813,26 @@ class _PiPickerSession:
                 rest = key.removeprefix("variant:")
                 model_key, _, level = rest.rpartition(":")
                 if model_key in catalog.by_key():
-                    if level:
+                    prev_level = self.ui_state["thinking"].get(model_key, "")
+                    if level and level != prev_level:
                         self.ui_state["thinking"][model_key] = level
-                    for idx, item in enumerate(catalog.models, 1):
-                        if item.key == model_key:
-                            target_pos = idx
-                            break
+                        stepped = self.ui_state.setdefault("stepped_keys", [])
+                        initial_thinking = self.ui_state.get("initial_thinking")
+                        if isinstance(initial_thinking, dict) and initial_thinking.get(model_key) == level:
+                            if model_key in stepped:
+                                stepped.remove(model_key)
+                        elif model_key not in stepped:
+                            stepped.append(model_key)
+                    target_pos = self._model_pos(catalog, model_key)
             _save_ui_state(self.state_file, self.ui_state)
-            if not query.strip():
-                next_pos_file.write_text(f"{target_pos}\n", encoding="utf-8")
-            else:
-                next_pos_file.unlink(missing_ok=True)
             label = Path(self.ui_state["family_label_file"]).read_text(encoding="utf-8")
             _, records = self._build_records(catalog=catalog, view="model")
-            return self._reload_action(view="model", records=records) + f"+change-border-label({label})"
+            return self._reload_action(
+                view="model",
+                records=records,
+                pos=target_pos if not query.strip() else None,
+                border_label=label,
+            )
 
         manual_flag.write_text("1", encoding="utf-8")
         auto_flag.unlink(missing_ok=True)
@@ -1358,26 +1840,16 @@ class _PiPickerSession:
         target_pos = 1
         if key.startswith("model:"):
             model_key = key.removeprefix("model:")
-            pref = self.ui_state["thinking"].get(model_key, "")
-            flat_idx = 0
-            for item in catalog.models:
-                levels = item.thinking_levels or ("",)
-                for lvl in levels:
-                    flat_idx += 1
-                    if item.key == model_key and (not lvl or lvl == pref or not pref):
-                        target_pos = flat_idx
-                        break
-                else:
-                    continue
-                break
+            target_pos = self._flat_pos(catalog, model_key)
         _save_ui_state(self.state_file, self.ui_state)
-        if not query.strip():
-            next_pos_file.write_text(f"{target_pos}\n", encoding="utf-8")
-        else:
-            next_pos_file.unlink(missing_ok=True)
         label = Path(self.ui_state["flat_label_file"]).read_text(encoding="utf-8")
         _, records = self._build_records(catalog=catalog, view="flat")
-        return self._reload_action(view="flat", records=records) + f"+change-border-label({label})"
+        return self._reload_action(
+            view="flat",
+            records=records,
+            pos=target_pos if not query.strip() else None,
+            border_label=label,
+        )
 
     def dispatch(self, raw_line: str) -> str:
         parts = raw_line.rstrip("\r\n").split("\x1f")
@@ -1392,6 +1864,11 @@ class _PiPickerSession:
         if action == "render":
             view = parts[1] if len(parts) > 1 and parts[1] else None
             return self.render(view)
+        if action == "sync-query":
+            key = parts[1] if len(parts) > 1 else ""
+            pos = parts[2] if len(parts) > 2 else "1"
+            query = parts[3] if len(parts) > 3 else ""
+            return self.sync_query(key, pos, query)
         if action == "toggle-view":
             key = parts[1] if len(parts) > 1 else ""
             pos = parts[2] if len(parts) > 2 else "1"
@@ -1423,6 +1900,12 @@ def handle_helper_command(argv: list[str]) -> int:
         pos = argv[argv.index("--pos") + 1] if "--pos" in argv else "1"
         sys.stdout.write(session.step(key, delta, pos))
         return 0
+    if action == "sync-query":
+        key = argv[argv.index("--key") + 1] if "--key" in argv else ""
+        pos = argv[argv.index("--pos") + 1] if "--pos" in argv else "1"
+        query = argv[argv.index("--query") + 1] if "--query" in argv else ""
+        sys.stdout.write(session.sync_query(key, pos, query))
+        return 0
     if action == "toggle-view":
         key = argv[argv.index("--key") + 1] if "--key" in argv else ""
         pos = argv[argv.index("--pos") + 1] if "--pos" in argv else "1"
@@ -1441,13 +1924,20 @@ def run_interactive_picker(
     thinking_by_model: dict[str, str],
     thinking_lock: str | None,
     base_env: dict[str, str],
+    provider_filter: str | None = None,
 ) -> tuple[PiModel, str, dict[str, str], set[str], PiCatalog]:
+    term_columns = shutil.get_terminal_size().columns
+    use_color = color_enabled(base_env)
+    canonical_lock = canonical_thinking(thinking_lock) or None
     page = build_picker_page(
         catalog,
         view="model",
         thinking_by_model=thinking_by_model,
         default_key=initial_model.key,
-        thinking_lock=thinking_lock,
+        thinking_lock=canonical_lock,
+        provider_filter=provider_filter,
+        columns=term_columns,
+        color=use_color,
     )
 
     with tempfile.TemporaryDirectory(prefix="pip-") as tmp:
@@ -1458,27 +1948,37 @@ def run_interactive_picker(
         manual_flag = tmp_dir / "manual_flat.flag"
         family_label_file = tmp_dir / "label_model.txt"
         flat_label_file = tmp_dir / "label_flat.txt"
-        next_pos_file = tmp_dir / "next_pos.txt"
         records_file = tmp_dir / "r.dat"
         sock_path = tmp_dir / "s"
-        next_pos_file.write_text(f"{page.default_index}\n", encoding="utf-8")
         helper_command = (sys.executable, str(launcher_script), "--_picker-helper")
         ui_state: dict[str, Any] = {
             "view": "model",
             "thinking": dict(thinking_by_model),
+            "initial_thinking": dict(thinking_by_model),
+            "settings_defaults": {
+                entry.key: entry.default_thinking
+                for entry in catalog.models
+                if entry.thinking_levels
+            },
             "stepped_keys": [],
             "default_key": initial_model.key,
             "agent_dir": str(agent_dir),
-            "thinking_lock": thinking_lock,
+            "thinking_lock": canonical_lock,
+            "provider_filter": provider_filter,
+            "columns": term_columns,
+            "color": use_color,
             "helper_command": list(helper_command),
             "auto_flat_flag": str(auto_flag),
             "manual_flat_flag": str(manual_flag),
             "family_label_file": str(family_label_file),
             "flat_label_file": str(flat_label_file),
-            "next_pos_file": str(next_pos_file),
             "records_file": str(records_file),
         }
         _write_label_files(ui_state)
+        write_records_atomic(
+            records_file,
+            format_records(page, search_pad_width=max(SEARCH_PAD_WIDTH, term_columns + 40), color=use_color),
+        )
         _save_ui_state(state_file, ui_state)
 
         session = _PiPickerSession(
@@ -1493,12 +1993,11 @@ def run_interactive_picker(
         def text_resolver(query: str) -> str | PickerPage | None:
             lowered = query.casefold()
             if lowered == "r":
-                reloaded = load_pi_catalog(agent_dir, environment=base_env)
+                reloaded = session._load_filtered_catalog()
                 if reloaded.models:
                     text_state["catalog"] = reloaded
-                    for entry in reloaded.models:
-                        if entry.thinking_levels and entry.key not in ui_state["thinking"]:
-                            ui_state["thinking"][entry.key] = entry.default_thinking
+                    session._catalog = reloaded
+                    session._sync_catalog_thinking(reloaded)
                     _save_ui_state(state_file, ui_state)
                 cur_cat: PiCatalog = text_state["catalog"]
                 return build_picker_page(
@@ -1506,25 +2005,58 @@ def run_interactive_picker(
                     view="model",
                     thinking_by_model=ui_state["thinking"],
                     default_key=ui_state["default_key"],
-                    thinking_lock=thinking_lock,
+                    thinking_lock=canonical_lock,
+                    provider_filter=provider_filter,
+                    columns=term_columns,
+                    color=False,
                 )
+            cur_cat = text_state["catalog"]
             tokens = lowered.split()
-            if len(tokens) >= 2 or (len(tokens) == 1 and tokens[0] in THINKING_ALIASES):
-                cur_cat = text_state["catalog"]
+            if should_auto_flat(cur_cat, lowered) or (len(tokens) == 1 and tokens[0] in THINKING_ALIASES):
                 matches: list[tuple[PiModel, str]] = []
                 for entry in cur_cat.models:
+                    entry_haystack = _model_identity_haystack(entry)
+                    name_words = _model_name_words(entry)
                     levels = entry.thinking_levels or ("",)
                     for lvl in levels:
-                        short = THINKING_SHORT.get(lvl, lvl)
-                        haystack = f"{entry.key} {entry.display_name} {entry.billing_source} {lvl} {short}".casefold()
-                        if all(tok in haystack for tok in tokens):
+                        ok = True
+                        for tok in tokens:
+                            want_lvl = canonical_thinking(tok)
+                            if want_lvl and tok not in name_words:
+                                if lvl != want_lvl:
+                                    ok = False
+                                    break
+                            elif tok not in entry_haystack:
+                                ok = False
+                                break
+                        if ok:
                             matches.append((entry, lvl))
                 if len(matches) == 1:
                     chosen_entry, chosen_lvl = matches[0]
                     return f"variant:{chosen_entry.key}:{chosen_lvl}"
+                if len(matches) > 1:
+                    variant_rows = tuple(
+                        PickerRow(
+                            key=f"variant:{entry.key}:{lvl}",
+                            wide_summary=f"{entry.display_name} ({lvl})" if lvl else entry.display_name,
+                            narrow_summary=f"{entry.display_name} ({lvl})" if lvl else entry.display_name,
+                            details="",
+                            search_text=f"{entry.key} {entry.display_name} {lvl}",
+                            plain_label=f"{entry.display_name} ({lvl})" if lvl else entry.display_name,
+                        )
+                        for entry, lvl in matches
+                    )
+                    return PickerPage(
+                        header_wide="模型 · 档位",
+                        header_narrow="模型 · 档位",
+                        rows=variant_rows,
+                        default_index=1,
+                        border_label=" Pi · 匹配档位（输入 r 返回全部模型） ",
+                    )
             return None
 
         with PickerServer(session, sock_path, env=base_env) as server:
+            used_socket = server.socket_path is not None
             bindings = DynamicBindings(
                 helper_command=helper_command,
                 state_file=state_file,
@@ -1532,32 +2064,56 @@ def run_interactive_picker(
                 manual_flat_flag=manual_flag,
                 family_label_file=family_label_file,
                 flat_label_file=flat_label_file,
-                next_pos_file=next_pos_file,
+                next_pos_file=None,
                 socket_path=server.socket_path,
                 nc_executable=server.nc_executable,
                 allow_step=True,
                 allow_view_toggle=True,
                 allow_route_toggle=False,
                 allow_refresh=True,
-                empty_query_hint_wide=(
-                    "打词直达 (如 deepseek max / grok xh) · Ctrl+J/K 选 · Ctrl+H/L 调档 · Enter 启动 · Esc 取消"
-                ),
+                auto_flat_tokens=AUTO_FLAT_TOKENS,
+                use_query_view_sync=True,
+                empty_query_hint_wide=FOOTER_MODEL_EMPTY_WIDE,
+                empty_query_hint_narrow=FOOTER_MODEL_EMPTY_NARROW,
+                active_query_hint_wide=FOOTER_MODEL_ACTIVE_WIDE,
+                active_query_hint_narrow=FOOTER_MODEL_ACTIVE_NARROW,
+                flat_empty_hint_wide=FOOTER_FLAT_EMPTY_WIDE,
+                flat_empty_hint_narrow=FOOTER_FLAT_EMPTY_NARROW,
+                flat_active_hint_wide=FOOTER_FLAT_ACTIVE_WIDE,
+                flat_active_hint_narrow=FOOTER_FLAT_ACTIVE_NARROW,
             )
             selected_key = select(
                 page,
                 bindings=bindings,
                 text_resolver=text_resolver,
-                extra_text_prompt="r 重载",
+                extra_text_prompt="名称 档位 (如 deepseek max) · r 重载",
             )
         final_ui = _load_ui_state(state_file)
         final_catalog = session._catalog or text_state["catalog"]
+        # In --_picker-helper subprocess mode (no AF_UNIX socket), Ctrl+R refreshed in
+        # a child process without updating parent session._catalog — reload from disk.
+        if not used_socket:
+            reloaded = session._load_filtered_catalog()
+            if reloaded.models:
+                final_catalog = reloaded
 
+    stepped_keys = set(final_ui.get("stepped_keys") or [])
     if selected_key.startswith("variant:"):
         rest = selected_key.removeprefix("variant:")
         model_key, _, chosen_thinking = rest.rpartition(":")
         chosen = final_catalog.by_key().get(model_key)
         if chosen is None:
             raise ValueError(f"所选模型无效: {selected_key}")
+        # Explicit variant selection (e.g. flat view or text "grok xh") overrides lock when different.
+        if chosen_thinking:
+            locked_clamped = (
+                clamp_thinking_level(chosen.thinking_levels, canonical_lock)
+                if canonical_lock and chosen.thinking_levels
+                else ""
+            )
+            if not canonical_lock or chosen_thinking != locked_clamped:
+                stepped_keys.add(chosen.key)
+                final_ui["thinking"][chosen.key] = chosen_thinking
     elif selected_key.startswith("model:"):
         model_key = selected_key.removeprefix("model:")
         chosen = final_catalog.by_key().get(model_key)
@@ -1575,7 +2131,6 @@ def run_interactive_picker(
             else ""
         )
 
-    stepped_keys = set(final_ui.get("stepped_keys") or [])
     return chosen, chosen_thinking, dict(final_ui["thinking"]), stepped_keys, final_catalog
 
 
@@ -1625,7 +2180,16 @@ def launch(
         os.execve(str(binary), final_argv, exec_env)
         return 0
 
-    # 3. Load Pi catalog; if no custom models configured, pass straight through to native Pi.
+    # 3. Validate one-shot --thinking lock (canonicalize aliases like xh -> xhigh; fail fast on bogus values).
+    canonical_lock: str | None = None
+    if parsed.thinking is not None:
+        canonical_lock = canonical_thinking(parsed.thinking)
+        if not canonical_lock:
+            raise ValueError(
+                f"不支持的思考档位: {parsed.thinking}（可选：{'/'.join(THINKING_ORDER)}）"
+            )
+
+    # 4. Load Pi catalog; if no custom models configured, pass straight through to native Pi.
     resolved_agent_dir = resolve_agent_dir(parsed.agent_dir, base_env)
     catalog = load_pi_catalog(resolved_agent_dir, environment=base_env)
     if not catalog.models:
@@ -1633,7 +2197,11 @@ def launch(
         os.execve(str(binary), final_argv, exec_env)
         return 0
 
-    # 4. Interactive pick path with 3-way preference reconciliation & session recovery.
+    provider_filter = parsed.provider.strip() if parsed.provider and parsed.provider.strip() else None
+    if provider_filter:
+        catalog = filter_catalog_by_provider(catalog, provider_filter)
+
+    # 5. Interactive pick path with 3-way preference reconciliation & session recovery.
     picker_state = load_picker_state(cli_agent_dir=parsed.agent_dir, environment=base_env)
     session_model, session_thinking = resolve_session_selection(
         cwd=Path.cwd(),
@@ -1647,7 +2215,7 @@ def launch(
         picker_state=picker_state,
         session_model=session_model,
         session_thinking=session_thinking,
-        thinking_lock=parsed.thinking,
+        thinking_lock=canonical_lock,
         environment=base_env,
     )
     chosen, chosen_thinking, updated_thinking, stepped_keys, final_catalog = run_interactive_picker(
@@ -1656,8 +2224,9 @@ def launch(
         launcher_script=launcher_script,
         initial_model=initial_model,
         thinking_by_model=thinking_by_model,
-        thinking_lock=parsed.thinking,
+        thinking_lock=canonical_lock,
         base_env=base_env,
+        provider_filter=provider_filter,
     )
     if is_forbidden_model(chosen.provider, chosen.model_id):
         raise ValueError("禁止在 Pi 中使用 Antigravity 模型或凭证")
@@ -1669,6 +2238,7 @@ def launch(
         thinking_map=updated_thinking,
         stepped_keys=stepped_keys,
         catalog=final_catalog,
+        thinking_lock=canonical_lock,
         cli_agent_dir=parsed.agent_dir,
         environment=base_env,
     )

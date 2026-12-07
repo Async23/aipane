@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "lib"))
 import agy_catalog
 import agy_launch
 import agy_sessions
+import tui_picker
 
 
 LAUNCHER = ROOT / "bin/aipane-agy-launch"
@@ -203,6 +204,150 @@ class AgyCatalogUnitTests(unittest.TestCase):
             agy_launch.canonicalize_explicit_model_args("gemini-4-neon", "low"),
             ["--model", "gemini-4-neon", "--effort", "low"],
         )
+
+    def test_smart_auto_flat_distinguishes_family_names_from_effort_queries(self):
+        plan_cat = agy_catalog.build_catalog(agy_catalog.parse_models_output(PLAN_MODELS_TSV), route="plan")
+        gcp_cat = agy_catalog.build_catalog(agy_catalog.parse_models_output(GCP_MODELS_TSV), route="gcp")
+
+        # Multi-word family names must stay in family view so ←/→ effort stepping stays active.
+        for query in (
+            "claude",
+            "claude opus",
+            "gemini 4",
+            "gemini 4 neon",
+            "gemini 4 carbon",
+            "gemini 3.8 flash",
+            "gemini carbon",
+        ):
+            self.assertFalse(agy_launch._should_auto_flat(plan_cat, query), f"expected family view for {query!r}")
+
+        # Genuine <family> <effort/variant> queries auto-expand to flat view.
+        for query in (
+            "neon xh",
+            "neon xhigh",
+            "opus low",
+            "opus high",
+            "carbon med",
+            "orchestrator carbon",
+            "orch neon",
+            "gemini 4 xh",
+        ):
+            self.assertTrue(agy_launch._should_auto_flat(plan_cat, query), f"expected flat view for {query!r}")
+
+        # Effort unsupported on plan stays in family view, but expands on GCP where Max exists.
+        self.assertFalse(agy_launch._should_auto_flat(plan_cat, "opus max"))
+        self.assertTrue(agy_launch._should_auto_flat(gcp_cat, "opus max"))
+
+    def test_layout_width_budgets_ansi_styling_and_flat_default_fallback(self):
+        now = 10_000.0
+        snap = agy_catalog.normalize_quota_payload(
+            {
+                "quota": {
+                    "gemini-5h": {"remaining_fraction": 0.86, "reset_in_seconds": 3600},
+                    "gemini-weekly": {"remaining_fraction": 0.89, "reset_in_seconds": 86400},
+                    "3p-weekly": {"remaining_fraction": 0.0, "reset_in_seconds": 86400},
+                }
+            },
+            now=now,
+        )
+        plan_cat = agy_catalog.build_catalog(agy_catalog.parse_models_output(PLAN_MODELS_TSV), route="plan", fetched_at=now)
+        gcp_cat = agy_catalog.build_catalog(agy_catalog.parse_models_output(GCP_MODELS_TSV), route="gcp", fetched_at=now)
+        plan_cfg = agy_launch.RouteConfig(name="plan", label="订阅配额")
+        gcp_cfg = agy_launch.RouteConfig(name="gcp", label="GCP 按量", project="demo-gcp-proj", location="global")
+
+        # Plan with quota snapshot: wide rows fit inside 78 - 8 = 70 cols, narrow inside 44 - 8 = 36 cols.
+        page_plan = agy_launch.build_picker_page(
+            plan_cat,
+            route_cfg=plan_cfg,
+            view="family",
+            efforts={"plan:Gemini 4 Neon": "xhigh"},
+            default_slug="gemini-4-neon-xhigh",
+            quota_snapshot=snap,
+            has_multiple_routes=True,
+            scheme="solarized dark",
+            color=True,
+        )
+        self.assertIn("推理档位 (←/→)", page_plan.header_wide)
+        self.assertIn("标记", page_plan.header_wide)
+        self.assertIn("配额余量", page_plan.header_wide)
+        self.assertNotIn("本次启动使用所选模型", page_plan.subtitle)
+        self.assertLessEqual(tui_picker.cell_width(page_plan.ghost), 27)
+        self.assertLessEqual(tui_picker.cell_width(page_plan.header_wide), 70)
+        self.assertLessEqual(tui_picker.cell_width(page_plan.header_narrow), 36)
+        for row in page_plan.rows:
+            self.assertLessEqual(tui_picker.cell_width(row.wide_summary), 70)
+            self.assertLessEqual(tui_picker.cell_width(row.narrow_summary), 36)
+            for line in row.details.splitlines():
+                self.assertLessEqual(tui_picker.cell_width(line), 72)
+        opus_row = next(r for r in page_plan.rows if r.key == "family:Claude Opus 5.5")
+        self.assertIn("\x1b[33m", opus_row.wide_summary)  # 0% quota warning ANSI
+
+        # Plan without quota snapshot hides empty quota column.
+        page_no_quota = agy_launch.build_picker_page(
+            plan_cat,
+            route_cfg=plan_cfg,
+            view="family",
+            efforts={},
+            default_slug="gemini-4-neon-xhigh",
+            quota_snapshot=None,
+            has_multiple_routes=True,
+            scheme="solarized dark",
+            color=False,
+        )
+        self.assertNotIn("配额余量", page_no_quota.header_wide)
+        self.assertNotIn("\x1b[", page_no_quota.rows[0].wide_summary)
+
+        # GCP drops redundant "GCP 按量" column, fits narrow fixed labels without truncation,
+        # and marks row 1 as 默认 in flat view even when default_slug is empty.
+        page_gcp_fam = agy_launch.build_picker_page(
+            gcp_cat,
+            route_cfg=gcp_cfg,
+            view="family",
+            efforts={},
+            default_slug="",
+            quota_snapshot=snap,
+            has_multiple_routes=True,
+            scheme="solarized dark",
+            color=False,
+        )
+        self.assertNotIn("配额余量", page_gcp_fam.header_wide)
+        for row in page_gcp_fam.rows:
+            self.assertNotIn("GCP 按量", row.wide_summary)
+            self.assertLessEqual(tui_picker.cell_width(row.wide_summary), 70)
+            self.assertLessEqual(tui_picker.cell_width(row.narrow_summary), 36)
+        pro_row = next(r for r in page_gcp_fam.rows if r.key == "family:Gemini 3.1 Pro")
+        self.assertIn("固定(low)", pro_row.narrow_summary)
+
+        page_gcp_flat = agy_launch.build_picker_page(
+            gcp_cat,
+            route_cfg=gcp_cfg,
+            view="flat",
+            efforts={},
+            default_slug="",
+            quota_snapshot=snap,
+            has_multiple_routes=True,
+            scheme="solarized dark",
+            color=False,
+        )
+        self.assertEqual(page_gcp_flat.default_index, 1)
+        self.assertLessEqual(tui_picker.cell_width(page_gcp_flat.header_narrow), 36)
+        self.assertLessEqual(tui_picker.cell_width(page_gcp_flat.rows[0].narrow_summary), 36)
+        self.assertIn("默认", page_gcp_flat.rows[0].wide_summary)
+        self.assertIn("默认", page_gcp_flat.rows[0].narrow_summary)
+
+        # Footer hints stay within 70 (wide) / 36 (narrow at 44 cols) budgets and flat view omits ←/→ 调档.
+        for multi in (True, False):
+            hints = agy_launch._build_footer_hints(has_multiple_routes=multi)
+            self.assertLessEqual(tui_picker.cell_width(hints["empty_query_hint_wide"]), 70)
+            self.assertLessEqual(tui_picker.cell_width(hints["active_query_hint_wide"]), 70)
+            self.assertLessEqual(tui_picker.cell_width(hints["empty_query_hint_narrow"]), 36)
+            self.assertLessEqual(tui_picker.cell_width(hints["active_query_hint_narrow"]), 36)
+            self.assertLessEqual(tui_picker.cell_width(hints["flat_empty_hint_narrow"]), 36)
+            self.assertLessEqual(tui_picker.cell_width(hints["flat_active_hint_narrow"]), 36)
+            self.assertNotIn("←/→", hints["flat_empty_hint_wide"])
+            self.assertNotIn("←/→", hints["flat_active_hint_wide"])
+            self.assertNotIn("←/→", hints["flat_empty_hint_narrow"])
+            self.assertNotIn("←/→", hints["flat_active_hint_narrow"])
 
 
 class AgyLauncherEndToEndTests(unittest.TestCase):
@@ -424,14 +569,65 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
         self.assertEqual(proc.wait(timeout=3), 0)
         self.assertEqual(self.native_from_pty(out)["args"][-1], "gemini-4-neon-xhigh")
 
+    def test_text_fallback_refresh_resolves_newly_added_model(self):
+        # Seed cached catalog with only Claude Opus 5.5 (High); live PLAN_MODELS_TSV adds Neon (Low).
+        env = self.env()
+        sig = agy_catalog.binary_signature(self.fake_agy)
+        agy_catalog.save_cached_catalog(
+            agy_catalog.build_catalog(
+                [("claude-opus-5-5-high", "Claude Opus 5.5 (High)")],
+                route="plan",
+                fetched_at=time.time(),
+                binary_sig=sig,
+                source="cache",
+            ),
+            environment=env,
+        )
+        proc, master = self.spawn_pty([], TERM="dumb")
+        self.read_until(proc, master, b"q ")
+        os.write(master, b"r\n")
+        self.read_until(proc, master, b"Gemini 4 Neon")
+        self.read_until(proc, master, b"q ")
+        os.write(master, b"neon low\n")
+        out = self.read_until(proc, master, b"NATIVE=")
+        self.assertEqual(proc.wait(timeout=3), 0)
+        self.assertEqual(self.native_from_pty(out)["args"][-1], "gemini-4-neon-low")
+
+    @unittest.skipUnless(shutil.which("fzf"), "fzf is not installed")
+    def test_pty_ctrl_g_preserves_narrow_subtitle_and_fits_44x12(self):
+        proc, master = self.spawn_pty([], columns=44, lines=12)
+        initial = self.read_until(proc, master, "Esc 取消".encode())
+        self.assertIn("输入筛选，加档位自动展开".encode(), initial)
+        self.assertNotIn("多词按模型筛选".encode(), initial)
+        self.assertIn("标记".encode(), initial)
+        self.assertIn("默认".encode(), initial)
+        # Switch route on narrow pane: must preserve narrow subtitle (never overwrite with wide).
+        os.write(master, b"\x07")
+        switched = self.read_until(proc, master, "GCP 按量".encode())
+        self.assertNotIn("多词按模型筛选".encode(), switched)
+        os.write(master, b"\r")
+        out = self.read_until(proc, master, b"NATIVE=")
+        self.assertEqual(proc.wait(timeout=4), 0)
+        self.assertEqual(self.native_from_pty(out)["route"], "gcp")
+
     @unittest.skipUnless(shutil.which("fzf"), "fzf is not installed")
     def test_pty_family_view_step_effort_and_clear_inherited_adc_on_plan(self):
         # Pollute parent env with AGY_ADC_AUTH=true to verify plan route scrubs it cleanly.
         proc, master = self.spawn_pty([], AGY_ADC_AUTH="true")
         self.read_until(proc, master, b"gemini-4-neon-xhigh")
-        # Step right once on Neon: xhigh wraps around to low; step right again -> medium.
+        # Neon starts at max boundary (xhigh): pressing Right clamps with zero reload/wrap.
         os.write(master, b"\x1b[C")
+        time.sleep(0.15)
+        # Step left three times: xhigh -> high -> medium -> low.
+        os.write(master, b"\x1b[D")
+        self.read_until(proc, master, b"gemini-4-neon-high")
+        os.write(master, b"\x1b[D")
+        self.read_until(proc, master, b"gemini-4-neon-medium")
+        os.write(master, b"\x1b[D")
         self.read_until(proc, master, b"gemini-4-neon-low")
+        # Pressing Left again clamps at low (never wraps to xhigh), then Right -> medium.
+        os.write(master, b"\x1b[D")
+        time.sleep(0.15)
         os.write(master, b"\x1b[C")
         self.read_until(proc, master, b"gemini-4-neon-medium")
         os.write(master, b"\r")
@@ -451,18 +647,179 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
         self.read_until(proc, master, b"gemini-4-neon-xhigh")
         # Type "opus low" -> auto expands to flat variants and matches Claude Opus 5.5 (Low).
         os.write(master, b"opus low")
+        self.read_until(proc, master, "全部变体".encode())
         self.read_until(proc, master, b"claude-opus-5-5-low")
         # Esc clears query and collapses back to family view.
         os.write(master, b"\x1b")
         self.read_until(proc, master, "模型家族".encode())
+        self.read_until(proc, master, b"9/9")
         # Type "neon xh" -> auto expands and immediately launches gemini-4-neon-xhigh on Enter.
         os.write(master, b"neon xh")
+        self.read_until(proc, master, "全部变体".encode())
         self.read_until(proc, master, b"gemini-4-neon-xhigh")
         os.write(master, b"\r")
         out = self.read_until(proc, master, b"NATIVE=")
         self.assertEqual(proc.wait(timeout=4), 0)
         native = self.native_from_pty(out)
         self.assertEqual(native["args"][native["args"].index("--model") + 1], "gemini-4-neon-xhigh")
+
+    @unittest.skipUnless(shutil.which("fzf"), "fzf is not installed")
+    def test_pty_multiword_family_stays_in_family_view_and_arrows_step_during_query(self):
+        proc, master = self.spawn_pty([])
+        self.read_until(proc, master, b"gemini-4-neon-xhigh")
+        # Multi-word family name "claude opus" must stay in family view, and → steps effort!
+        os.write(master, b"claude opus")
+        self.read_until(proc, master, b"claude-opus-5-5-low")
+        os.write(master, b"\x1b[C")
+        screen = self.read_until(proc, master, b"claude-opus-5-5-medium")
+        self.assertNotIn("全部变体".encode(), screen)
+        # Clear query and verify "gemini 3.8 flash" also stays in family view with ← stepping.
+        os.write(master, b"\x1b")
+        self.read_until(proc, master, b"9/9")
+        os.write(master, b"gemini 3.8 flash")
+        self.read_until(proc, master, b"gemini-3.8-flash-high")
+        os.write(master, b"\x1b[D")
+        self.read_until(proc, master, b"gemini-3.8-flash-medium")
+        # Clear query and type non-effort variant query "orchestrator carbon" -> auto-expands!
+        os.write(master, b"\x1b")
+        self.read_until(proc, master, b"9/9")
+        os.write(master, b"orchestrator carbon")
+        self.read_until(proc, master, "全部变体".encode())
+        self.read_until(proc, master, b"1/27")
+        os.write(master, b"\r")
+        out = self.read_until(proc, master, b"NATIVE=")
+        self.assertEqual(proc.wait(timeout=4), 0)
+        self.assertEqual(self.native_from_pty(out)["args"][-1], "gemini-pro-orchestrator")
+
+    @unittest.skipUnless(shutil.which("fzf"), "fzf is not installed")
+    def test_pty_hidden_slug_search_in_wide_and_narrow_views(self):
+        # Wide terminal: hidden slug search matches exact family.
+        proc, master = self.spawn_pty([], columns=100, lines=28)
+        self.read_until(proc, master, b"gemini-4-neon-xhigh")
+        os.write(master, b"opus-5-5")
+        self.read_until(proc, master, b"claude-opus-5-5-low")
+        os.write(master, b"\x1b")
+        self.read_until(proc, master, b"9/9")
+        os.write(master, b"gemini-4-argon-high")
+        self.read_until(proc, master, b"gemini-4-argon-medium")
+        os.write(master, b"\r")
+        out = self.read_until(proc, master, b"NATIVE=")
+        self.assertEqual(proc.wait(timeout=4), 0)
+        self.assertEqual(self.native_from_pty(out)["args"][-1], "gemini-4-argon-medium")
+
+        # Narrow terminal (<78 cols): hidden slug search still works cleanly.
+        proc2, master2 = self.spawn_pty([], columns=56, lines=20)
+        self.read_until(proc2, master2, b"gemini-4-argon-medium")
+        os.write(master2, b"gemini-pro-orchestrator")
+        self.read_until(proc2, master2, b"gemini-pro-orchestrator-neon")
+        os.write(master2, b"\r")
+        out2 = self.read_until(proc2, master2, b"NATIVE=")
+        self.assertEqual(proc2.wait(timeout=4), 0)
+        self.assertEqual(self.native_from_pty(out2)["args"][-1], "gemini-pro-orchestrator-neon")
+
+    @unittest.skipUnless(shutil.which("fzf"), "fzf is not installed")
+    def test_pty_layered_esc_and_ctrl_t_preserves_focus_with_query(self):
+        proc, master = self.spawn_pty([])
+        self.read_until(proc, master, b"gemini-4-neon-xhigh")
+        # Filter to "gemini" (5 matches), move to row 2 (Gemini 4 Carbon, default medium),
+        # and press Ctrl+T -> flat view keeps focus pinned on Carbon (Medium)!
+        os.write(master, b"gemini")
+        self.read_until(proc, master, b"6/9")
+        os.write(master, b"\x1b[B")
+        self.read_until(proc, master, b"gemini-4-carbon-medium")
+        os.write(master, b"\x14")  # Ctrl+T
+        flat_screen = self.read_until(proc, master, "全部变体".encode())
+        self.read_until(proc, master, b"gemini-4-carbon-medium")
+        self.assertNotIn("←/→ 调档".encode(), flat_screen)
+        # Esc #1 clears query while staying in manual flat view.
+        os.write(master, b"\x1b")
+        flat_empty = self.read_until(proc, master, b"27/27")
+        self.assertIn("Esc 返回".encode(), flat_empty)
+        # Esc #2 collapses manual flat view back to family view instead of aborting.
+        os.write(master, b"\x1b")
+        self.read_until(proc, master, "模型家族".encode())
+        self.read_until(proc, master, b"9/9")
+        # Esc #3 aborts cleanly with exit 130 and no leading blank newline.
+        os.write(master, b"\x1b")
+        tail = self.read_until(proc, master, "已取消启动。".encode())
+        self.assertEqual(proc.wait(timeout=4), 130)
+        self.assertNotIn(b"\n\xe5\xb7\xb2\xe5\x8f\x96\xe6\xb6\x88\xe5\x90\xaf\xe5\x8a\xa8\xe3\x80\x82", tail[-40:])
+
+    @unittest.skipUnless(shutil.which("fzf"), "fzf is not installed")
+    def test_pty_ctrl_t_exit_auto_flat_does_not_snap_back_on_backspace(self):
+        proc, master = self.spawn_pty([])
+        self.read_until(proc, master, b"gemini-4-neon-xhigh")
+        # Type "gemini 4 low neon" -> auto-expands to flat view on Gemini 4 Neon (Low) (1/27).
+        os.write(master, b"gemini 4 low neon")
+        self.read_until(proc, master, "全部变体".encode())
+        self.read_until(proc, master, b"1/27")
+        # Ctrl+T returns to family view (adopting Neon's highlighted Low effort) while query remains active.
+        os.write(master, b"\x14")
+        self.read_until(proc, master, "模型家族".encode())
+        self.read_until(proc, master, b"gemini-4-neon-low")
+        # Backspace 5 times -> "gemini 4 low" (still contains effort token "low"!):
+        # must stay in family view instead of snapping back into flat view.
+        os.write(master, b"\x7f\x7f\x7f\x7f\x7f")
+        time.sleep(0.2)
+        # Step right with → (only works in family view!): low -> medium.
+        os.write(master, b"\x1b[C")
+        stayed_family = self.read_until(proc, master, b"gemini-4-neon-medium")
+        self.assertNotIn("全部变体".encode(), stayed_family)
+        os.write(master, b"\r")
+        out = self.read_until(proc, master, b"NATIVE=")
+        self.assertEqual(proc.wait(timeout=4), 0)
+        self.assertEqual(self.native_from_pty(out)["args"][-1], "gemini-4-neon-medium")
+
+    @unittest.skipUnless(shutil.which("fzf"), "fzf is not installed")
+    def test_pty_ctrl_g_triggers_background_refresh_on_stale_gcp_cache(self):
+        # Backdate GCP cache beyond TTL so Ctrl+G switches immediately AND kicks off background refresh.
+        env = self.env()
+        sig = agy_catalog.binary_signature(self.fake_agy)
+        agy_catalog.save_cached_catalog(
+            agy_catalog.build_catalog(
+                agy_catalog.parse_models_output(GCP_MODELS_TSV),
+                route="gcp",
+                fetched_at=time.time() - 7200.0,
+                binary_sig=sig,
+                source="cache",
+            ),
+            environment=env,
+        )
+        proc, master = self.spawn_pty([])
+        self.read_until(proc, master, b"gemini-4-neon-xhigh")
+        os.write(master, b"\x07")
+        self.read_until(proc, master, "GCP 按量".encode())
+        os.write(master, b"\r")
+        out = self.read_until(proc, master, b"NATIVE=")
+        self.assertEqual(proc.wait(timeout=4), 0)
+        self.assertEqual(self.native_from_pty(out)["route"], "gcp")
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and not self.models_log.exists():
+            time.sleep(0.05)
+        self.assertTrue(self.models_log.exists(), "stale GCP route switch should trigger background refresh")
+        self.assertIn("true", self.models_log.read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(shutil.which("fzf"), "fzf is not installed")
+    def test_pty_effort_lock_propagates_across_ctrl_g_and_ctrl_r_stays_quiet_on_error(self):
+        proc, master = self.spawn_pty(["--effort", "low"], FAKE_AGY_FAIL_MODELS="1")
+        initial = self.read_until(proc, master, b"gemini-4-neon-low")
+        self.assertIn("预置档位 low".encode(), initial)
+        # Ctrl+R fails against FAKE_AGY_FAIL_MODELS=1: must stay quiet (no raw stderr leak!)
+        # and show offline cache status in preview.
+        os.write(master, b"\x12")
+        refreshed = self.read_until(proc, master, "离线缓存".encode())
+        self.assertNotIn(b"aipane-agy-launch:", refreshed)
+        # Ctrl+G switches to GCP and propagates --effort low to GCP families too!
+        os.write(master, b"\x07")
+        gcp_screen = self.read_until(proc, master, b"gemini-4-carbon-low")
+        self.assertIn("GCP 按量".encode(), gcp_screen)
+        self.assertNotIn(b"aipane-agy-launch:", gcp_screen)
+        os.write(master, b"\r")
+        out = self.read_until(proc, master, b"NATIVE=")
+        self.assertEqual(proc.wait(timeout=4), 0)
+        native = self.native_from_pty(out)
+        self.assertEqual(native["route"], "gcp")
+        self.assertEqual(native["args"][native["args"].index("--model") + 1], "gemini-4-carbon-low")
 
     @unittest.skipUnless(shutil.which("fzf"), "fzf is not installed")
     def test_pty_ctrl_g_switches_to_gcp_and_launches_max_variant(self):
@@ -530,6 +887,7 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
         proc, master = self.spawn_pty([])
         initial = self.read_until(proc, master, b"gemini-4-neon-xhigh")
         self.assertNotIn("Opt+h/l".encode(), initial)
+        self.assertIn("←/→ 调档".encode(), initial)
         # Ctrl+J moves down from Neon (row 1) to Carbon (row 2, default medium).
         os.write(master, b"\x0a")
         self.read_until(proc, master, b"gemini-4-carbon-medium")
@@ -540,23 +898,30 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
         self.read_until(proc, master, b"gemini-4-carbon-medium")
         os.write(master, b"\x0c")
         self.read_until(proc, master, b"gemini-4-carbon-high")
-        # Active query: physical Delete/Backspace (\x7f) deletes typo 'z', while Ctrl+H/L still step effort!
+        # Active query: physical Delete/Backspace (\x7f) deletes typo 'z', while ←/→ and Ctrl+H/L step effort!
         os.write(master, b"carboz")
         self.read_until(proc, master, b"0/9")
         os.write(master, b"\x7f")
         active_screen = self.read_until(proc, master, b"gemini-4-carbon-high")
         self.assertNotIn("Opt+h/l".encode(), active_screen)
-        self.assertIn("Ctrl+H/L 调档".encode(), active_screen)
-        # Active query: Ctrl+H steps down (high -> medium) and Ctrl+L steps back up (-> high) without erasing query.
+        self.assertIn("←/→ 调档".encode(), active_screen)
+        # Active query: ← steps down (high -> medium) and → steps back up (-> high) without erasing query.
+        os.write(master, b"\x1b[D")
+        self.read_until(proc, master, b"gemini-4-carbon-medium")
+        os.write(master, b"\x1b[C")
+        self.read_until(proc, master, b"gemini-4-carbon-high")
+        # Active query: Ctrl+H / Ctrl+L also step cleanly.
         os.write(master, b"\x08")
         self.read_until(proc, master, b"gemini-4-carbon-medium")
         os.write(master, b"\x0c")
         self.read_until(proc, master, b"gemini-4-carbon-high")
-        # Silent Option+l/h aliases remain functional.
-        os.write(master, b"\x1bl")
-        self.read_until(proc, master, b"gemini-4-carbon-low")
+        # Silent Option+h/l aliases step cleanly and clamp at boundaries (never wrap).
         os.write(master, b"\x1bh")
+        self.read_until(proc, master, b"gemini-4-carbon-medium")
+        os.write(master, b"\x1bl")
         self.read_until(proc, master, b"gemini-4-carbon-high")
+        os.write(master, b"\x1bl")  # clamped at high
+        time.sleep(0.15)
         os.write(master, b"\r")
         out = self.read_until(proc, master, b"NATIVE=")
         self.assertEqual(proc.wait(timeout=4), 0)

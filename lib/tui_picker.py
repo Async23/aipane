@@ -1,15 +1,18 @@
-"""Reusable modeless terminal picker built on fzf with plain-text fallback.
+"""Reusable modeless terminal picker built on fzf 0.70+ with plain-text fallback.
 
-This module owns terminal layout, Unicode cell width alignment, fzf action
-wiring, responsive resizing, and readable non-fzf fallback. It intentionally
-knows nothing about Claude, Antigravity, quotas, or model routing.
+This module owns terminal layout, ANSI-aware Unicode cell width alignment,
+shared effort-bar formatting, fzf action wiring, responsive resizing, hidden
+search-token matching, and readable non-fzf fallback. It intentionally knows
+nothing about Claude, Antigravity, Pi, quotas, or model routing.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 import shlex
 import shutil
 import socket
@@ -23,6 +26,59 @@ import unicodedata
 WIDE_THRESHOLD = 78
 MIN_FZF_COLUMNS = 44
 MIN_FZF_LINES = 12
+# Horizontal chrome consumed by fzf (--border=sharp, --padding=0,1, pointer/gutter,
+# and internal margin/scrollbar): usable inner width for rows, headers, and footer is
+# `columns - ROW_CHROME_WIDTH` (36 cells at 44 cols, 70 at 78 cols).
+ROW_CHROME_WIDTH = 8
+SEARCH_PAD_WIDTH = 320
+
+DEFAULT_EFFORT_SHORT: dict[str, str] = {
+    "minimal": "min",
+    "medium": "med",
+    "xhigh": "xh",
+    "extra_high": "xh",
+}
+
+DEFAULT_AUTO_FLAT_TOKENS: tuple[str, ...] = (
+    "off",
+    "min",
+    "minimal",
+    "low",
+    "med",
+    "medium",
+    "high",
+    "xh",
+    "xhigh",
+    "extra",
+    "max",
+)
+
+DEFAULT_STEP_EMPTY_WIDE = "↑/↓ 选 · ←/→ 调档 · Enter 启动 · Esc 取消"
+DEFAULT_STEP_EMPTY_NARROW = "↑/↓ 选 · ←/→ 调档 · Enter · Esc 取消"
+DEFAULT_STEP_ACTIVE_WIDE = "↑/↓ 选 · ←/→ 调档 · Enter 启动 · Esc 清空 · Ctrl+C 取消"
+DEFAULT_STEP_ACTIVE_NARROW = "↑/↓ 选 · ←/→ 调档 · Esc 清空 · Enter"
+
+DEFAULT_NOSTEP_EMPTY_WIDE = "↑/↓ 选 · Enter 启动 · Esc 取消"
+DEFAULT_NOSTEP_EMPTY_NARROW = "↑/↓ 选 · Enter 启动 · Esc 取消"
+DEFAULT_NOSTEP_ACTIVE_WIDE = "↑/↓ 选 · Enter 启动 · Esc 清空 · Ctrl+C 取消"
+DEFAULT_NOSTEP_ACTIVE_NARROW = "↑/↓ 选 · Esc 清空 · Enter 启动"
+
+DEFAULT_FLAT_EMPTY_WIDE = "↑/↓ 选 · Enter 启动 · Esc 返回"
+DEFAULT_FLAT_EMPTY_NARROW = "↑/↓ 选 · Enter 启动 · Esc 返回"
+DEFAULT_FLAT_ACTIVE_WIDE = "↑/↓ 选 · Enter 启动 · Esc 清空 · Ctrl+C 取消"
+DEFAULT_FLAT_ACTIVE_NARROW = "↑/↓ 选 · Esc 清空 · Enter 启动"
+
+ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ZERO_WIDTH_CHARS = frozenset({"\u200b", "\u200c", "\u200d", "\ufeff", "\ufe0e", "\ufe0f"})
+_ACTION_DELIMITERS: tuple[tuple[str, str], ...] = (
+    ("[", "]"),
+    ("(", ")"),
+    ("{", "}"),
+    ("<", ">"),
+    ("~", "~"),
+    ("|", "|"),
+    ("!", "!"),
+)
 
 
 @dataclass(frozen=True)
@@ -45,6 +101,9 @@ class PickerPage:
     subtitle: str = "本次启动使用所选模型"
     ghost: str = "输入名称筛选"
     item_name: str = "模型"
+    subtitle_narrow: str = ""
+    wide_threshold: int = WIDE_THRESHOLD
+    preview_lines: int | None = None
 
 
 @dataclass(frozen=True)
@@ -53,80 +112,305 @@ class DynamicBindings:
 
     helper_command: tuple[str, ...]
     state_file: Path
-    auto_flat_flag: Path
-    manual_flat_flag: Path
-    family_label_file: Path
-    flat_label_file: Path
-    next_pos_file: Path
+    auto_flat_flag: Path | None = None
+    manual_flat_flag: Path | None = None
+    family_label_file: Path | None = None
+    flat_label_file: Path | None = None
+    next_pos_file: Path | None = None
     socket_path: Path | None = None
     nc_executable: str | None = None
     allow_step: bool = True
     allow_view_toggle: bool = True
     allow_route_toggle: bool = False
     allow_refresh: bool = True
-    empty_query_hint_wide: str = (
-        "打词直达 (如 neon xh) · Ctrl+J/K 选 · Ctrl+H/L 调档 · Enter 启动 · Esc 取消"
-    )
-    empty_query_hint_narrow: tuple[str, str] = (
-        "打词直达 · Ctrl+J/K 选 · Ctrl+H/L 调档",
-        "Enter 启动 · Esc 取消",
-    )
-    active_query_hint_wide: str = (
-        "Ctrl+J/K 选 · Ctrl+H/L 调档 · Enter 启动 · Esc 清空 · Ctrl+C 取消"
-    )
-    active_query_hint_narrow: tuple[str, str] = (
-        "Ctrl+J/K 选 · Ctrl+H/L 调档 · Enter 启动",
-        "Esc 清空 · Ctrl+C 取消",
-    )
+    auto_flat_tokens: tuple[str, ...] | None = None
+    use_query_view_sync: bool = False
+    empty_query_hint_wide: str = DEFAULT_STEP_EMPTY_WIDE
+    empty_query_hint_narrow: str | tuple[str, str] = DEFAULT_STEP_EMPTY_NARROW
+    active_query_hint_wide: str = DEFAULT_STEP_ACTIVE_WIDE
+    active_query_hint_narrow: str | tuple[str, str] = DEFAULT_STEP_ACTIVE_NARROW
+    flat_empty_hint_wide: str = DEFAULT_FLAT_EMPTY_WIDE
+    flat_empty_hint_narrow: str | tuple[str, str] = DEFAULT_FLAT_EMPTY_NARROW
+    flat_active_hint_wide: str = DEFAULT_FLAT_ACTIVE_WIDE
+    flat_active_hint_narrow: str | tuple[str, str] = DEFAULT_FLAT_ACTIVE_NARROW
+
+
+def color_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Return True unless NO_COLOR is set in the environment."""
+    environ = os.environ if env is None else env
+    return "NO_COLOR" not in environ
+
+
+def strip_ansi(text: str) -> str:
+    """Remove ANSI CSI escape sequences from text."""
+    return ANSI_CSI_RE.sub("", text)
 
 
 def display_text(value: object) -> str:
-    return " ".join("".join(c if c.isprintable() else " " for c in str(value)).split())
+    """Normalize arbitrary text for plain-text display (ANSI- and control-safe)."""
+    cleaned = strip_ansi(str(value))
+    return " ".join("".join(c if c.isprintable() else " " for c in cleaned).split())
+
+
+def style_dim(text: str, *, color: bool = True) -> str:
+    return f"\x1b[2m{text}\x1b[0m" if color and text else text
+
+
+def style_bold(text: str, *, color: bool = True) -> str:
+    return f"\x1b[1m{text}\x1b[0m" if color and text else text
+
+
+def style_accent(text: str, *, color: bool = True) -> str:
+    return f"\x1b[1;34m{text}\x1b[0m" if color and text else text
+
+
+def style_badge(text: str, *, color: bool = True) -> str:
+    return f"\x1b[36m{text}\x1b[0m" if color and text else text
+
+
+def style_warn(text: str, *, color: bool = True) -> str:
+    return f"\x1b[33m{text}\x1b[0m" if color and text else text
+
+
+def _char_width(ch: str) -> int:
+    if ch in _ZERO_WIDTH_CHARS or unicodedata.combining(ch):
+        return 0
+    if unicodedata.category(ch) in ("Cf", "Mn", "Me"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
 
 
 def cell_width(text: str) -> int:
-    width = 0
-    in_escape = False
-    for ch in text:
-        if in_escape:
-            if ch == "m":
-                in_escape = False
-            continue
-        if ch == "\x1b":
-            in_escape = True
-            continue
-        if unicodedata.combining(ch):
-            continue
-        width += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
-    return width
+    """Measure visible terminal cell width, ignoring ANSI CSI sequences."""
+    plain = strip_ansi(text)
+    return sum(_char_width(ch) for ch in plain)
 
 
 def cell(text: str, width: int) -> str:
+    """Truncate (with ellipsis) or right-pad text to exact terminal cell width (ANSI-safe)."""
     if width <= 0:
         return ""
-    if cell_width(text) > width:
-        result = ""
-        used = 0
-        for character in text:
-            step = 0 if unicodedata.combining(character) else (
-                2 if unicodedata.east_asian_width(character) in "WF" else 1
-            )
-            if used + step > max(0, width - 1):
+    visible = cell_width(text)
+    if visible <= width:
+        return text + " " * (width - visible)
+
+    budget = max(0, width - 1)
+    parts: list[str] = []
+    used = 0
+    has_ansi = False
+    pos = 0
+    length = len(text)
+    done = False
+
+    while pos < length and not done:
+        match = ANSI_CSI_RE.match(text, pos)
+        if match:
+            parts.append(match.group(0))
+            has_ansi = True
+            pos = match.end()
+            continue
+        ch = text[pos]
+        pos += 1
+        step = _char_width(ch)
+        if used + step > budget:
+            done = True
+            break
+        parts.append(ch)
+        used += step
+
+    if has_ansi:
+        truncated = "".join(parts) + "…\x1b[0m"
+    else:
+        truncated = "".join(parts) + "…"
+    pad = max(0, width - cell_width(truncated))
+    return truncated + (" " * pad)
+
+
+def format_effort_bar(
+    levels: Sequence[str],
+    active: str,
+    *,
+    wide: bool = True,
+    short_map: Mapping[str, str] | None = None,
+    fixed_label: str = "固定",
+    max_width: int | None = None,
+    color: bool = True,
+) -> str:
+    """Render an inline segmented effort/thinking bar with ANSI hierarchy and safe windowing."""
+    mapping = DEFAULT_EFFORT_SHORT if short_map is None else short_map
+
+    def _short(level: str) -> str:
+        return mapping.get(level, mapping.get(level.casefold(), level))
+
+    def _fit(rendered: str) -> str:
+        if max_width is not None and cell_width(rendered) > max_width:
+            return cell(rendered, max_width).rstrip()
+        return rendered
+
+    if not levels:
+        return _fit(style_dim(fixed_label, color=color))
+
+    if len(levels) == 1:
+        only = levels[0]
+        if not only or only.casefold() == "fixed":
+            return _fit(style_dim(fixed_label, color=color))
+        tok = _short(only)
+        if wide and fixed_label and "(" not in fixed_label and tok not in fixed_label:
+            return _fit(style_dim(f"{fixed_label} ({tok})", color=color))
+        return _fit(style_dim(fixed_label or tok, color=color))
+
+    # Locate active index (exact match first, then case-insensitive fallback).
+    active_idx = 0
+    if active in levels:
+        active_idx = list(levels).index(active)
+    else:
+        active_cf = active.casefold()
+        for idx, lvl in enumerate(levels):
+            if lvl.casefold() == active_cf:
+                active_idx = idx
                 break
-            result += character
-            used += step
-        text = result + "…"
-    return text + " " * max(0, width - cell_width(text))
+
+    plain_tokens: list[str] = []
+    styled_tokens: list[str] = []
+    for idx, lvl in enumerate(levels):
+        tok = _short(lvl)
+        if idx == active_idx:
+            upper = tok.upper() if tok.isascii() else tok
+            pill = f"[{upper}]"
+            plain_tokens.append(pill)
+            styled_tokens.append(style_accent(pill, color=color))
+        else:
+            plain_tokens.append(tok)
+            styled_tokens.append(style_dim(tok, color=color))
+
+    if not wide:
+        return _fit(styled_tokens[active_idx])
+
+    sep_plain = " · "
+    sep_styled = style_dim(sep_plain, color=color)
+    sep_w = cell_width(sep_plain)
+    tok_widths = [cell_width(p) for p in plain_tokens]
+
+    full_w = sum(tok_widths) + sep_w * (len(levels) - 1)
+    if max_width is None or full_w <= max_width:
+        return sep_styled.join(styled_tokens)
+
+    # Gracefully window around active_idx so pill brackets are never sliced mid-token.
+    left_arrow = "‹ "
+    right_arrow = " ›"
+    left_w = cell_width(left_arrow)
+    right_w = cell_width(right_arrow)
+
+    def _window_width(lo: int, hi: int) -> int:
+        body = sum(tok_widths[lo : hi + 1]) + sep_w * (hi - lo)
+        return body + (left_w if lo > 0 else 0) + (right_w if hi < len(levels) - 1 else 0)
+
+    lo = hi = active_idx
+    if _window_width(lo, hi) > max_width:
+        # Even `‹ [ACT] ›` does not fit; try bare active pill without arrows.
+        if tok_widths[active_idx] <= max_width:
+            return styled_tokens[active_idx]
+        return cell(styled_tokens[active_idx], max_width).rstrip()
+
+    # Alternate expanding left/right around active_idx to keep context balanced.
+    prefer_right = True
+    while True:
+        can_right = hi + 1 < len(levels) and _window_width(lo, hi + 1) <= max_width
+        can_left = lo - 1 >= 0 and _window_width(lo - 1, hi) <= max_width
+        if not can_right and not can_left:
+            break
+        if prefer_right:
+            if can_right:
+                hi += 1
+            elif can_left:
+                lo -= 1
+        else:
+            if can_left:
+                lo -= 1
+            elif can_right:
+                hi += 1
+        prefer_right = not prefer_right
+
+    prefix = style_dim(left_arrow, color=color) if lo > 0 else ""
+    suffix = style_dim(right_arrow, color=color) if hi < len(levels) - 1 else ""
+    return prefix + sep_styled.join(styled_tokens[lo : hi + 1]) + suffix
 
 
-def format_records(page: PickerPage) -> str:
-    """Encode a PickerPage into NUL-delimited, tab-separated fzf records."""
-    records = [f"\t{page.header_wide}\t{page.header_narrow}\t\t"]
+def fzf_action(name: str, arg: str) -> str:
+    """Wrap an fzf action argument using a delimiter not present in arg."""
+    for open_d, close_d in _ACTION_DELIMITERS:
+        if open_d not in arg and close_d not in arg:
+            return f"{name}{open_d}{arg}{close_d}"
+    safe = arg.replace("~", "-")
+    return f"{name}~{safe}~"
+
+
+def write_records_atomic(target: Path, records: str) -> None:
+    """Atomically write NUL-delimited fzf records to target."""
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(records, encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def reload_action(
+    records_file: Path,
+    *,
+    pos: int | str | None = None,
+    border_label: str | None = None,
+    header: str | None = None,
+    footer: str | None = None,
+) -> str:
+    """Build a synchronized reload action chain with optional cursor position and chrome updates."""
+    parts = [fzf_action("reload-sync", f"cat {_sh_quote(records_file)}")]
+    if pos is not None and str(pos).strip():
+        parts.append(f"pos({str(pos).strip()})")
+    if border_label is not None:
+        parts.append(fzf_action("change-border-label", border_label))
+    if header is not None:
+        parts.append(fzf_action("change-header", header))
+    if footer is not None:
+        parts.append(fzf_action("change-footer", footer))
+    return "+".join(parts)
+
+
+def _sanitize_field(text: str, *, keep_ansi: bool) -> str:
+    cleaned = text if keep_ansi else strip_ansi(text)
+    return cleaned.replace("\0", " ").replace("\t", " ").replace("\r", " ").replace("\n", " ")
+
+
+def _append_hidden_search(visible: str, search: str, pad_width: int) -> str:
+    if not search:
+        return visible
+    pad = max(2, pad_width - cell_width(visible))
+    reset = "\x1b[0m" if "\x1b" in visible else ""
+    return f"{visible}{reset}{' ' * pad}{search}"
+
+
+def format_records(
+    page: PickerPage,
+    *,
+    search_pad_width: int = SEARCH_PAD_WIDTH,
+    color: bool | None = None,
+) -> str:
+    """Encode a PickerPage into NUL-delimited, tab-separated fzf records.
+
+    When row.search_text is set, it is also appended off-screen (past pad_width)
+    to wide_summary and narrow_summary so fzf matches hidden metadata while
+    --no-hscroll --ellipsis= keeps the visible columns clean.
+    """
+    keep_ansi = color_enabled() if color is None else color
+    hdr_wide = _sanitize_field(page.header_wide, keep_ansi=keep_ansi)
+    hdr_narrow = _sanitize_field(page.header_narrow, keep_ansi=keep_ansi)
+    records = [f"\t{hdr_wide}\t{hdr_narrow}\t\t"]
     for row in page.rows:
         search = display_text(row.search_text)
-        records.append(
-            f"{row.key}\t{row.wide_summary}\t{row.narrow_summary}\t{row.details}\t{search}"
-        )
+        wide_vis = _sanitize_field(row.wide_summary, keep_ansi=keep_ansi)
+        narrow_vis = _sanitize_field(row.narrow_summary, keep_ansi=keep_ansi)
+        wide_field = _append_hidden_search(wide_vis, search, search_pad_width)
+        narrow_field = _append_hidden_search(narrow_vis, search, search_pad_width)
+        details = row.details if keep_ansi else strip_ansi(row.details)
+        details = details.replace("\0", " ").replace("\t", " ")
+        records.append(f"{row.key}\t{wide_field}\t{narrow_field}\t{details}\t{search}")
     return "\0".join(records) + "\0"
 
 
@@ -134,58 +418,182 @@ def _sh_quote(value: object) -> str:
     return shlex.quote(str(value))
 
 
-def _preview_script(bindings: DynamicBindings | None, item_name: str) -> str:
-    if bindings is not None:
-        active_w = bindings.active_query_hint_wide
-        active_n1, active_n2 = bindings.active_query_hint_narrow
-        empty_w = bindings.empty_query_hint_wide
-        empty_n1, empty_n2 = bindings.empty_query_hint_narrow
-    else:
-        active_w = "↑/↓ 或 Ctrl+J/K 选择 · 回车启动 · Esc 清空筛选 · Ctrl+C 取消"
-        active_n1, active_n2 = ("↑/↓ 或 Ctrl+J/K 选择 · 回车启动", "Esc 清空筛选 · Ctrl+C 取消")
-        empty_w = "输入名称筛选 · ↑/↓ 或 Ctrl+J/K 选择 · 回车启动 · Esc 取消"
-        empty_n1, empty_n2 = ("输入名称筛选 · ↑/↓ 或 Ctrl+J/K 选择", "回车启动 · Esc 取消")
+def _normalize_hint(hint: str | tuple[str, str]) -> str:
+    if isinstance(hint, tuple):
+        return " · ".join(part.strip() for part in hint if part.strip())
+    return hint
 
+
+def _resolve_footer_hints(
+    bindings: DynamicBindings | None,
+    item_name: str,
+) -> dict[str, str]:
+    """Return all 8 footer hint strings (primary/flat x empty/active x wide/narrow)."""
+    if bindings is None:
+        action = "启动" if item_name == "模型" else "确认"
+        empty_w = f"输入名称筛选 · ↑/↓ 选 · Enter {action} · Esc 取消"
+        empty_n = f"↑/↓ 选 · Enter {action} · Esc 取消"
+        active_w = f"↑/↓ 选 · Enter {action} · Esc 清空 · Ctrl+C 取消"
+        active_n = f"↑/↓ 选 · Esc 清空 · Enter {action}"
+        return {
+            "empty_wide": empty_w,
+            "empty_narrow": empty_n,
+            "active_wide": active_w,
+            "active_narrow": active_n,
+            "flat_empty_wide": empty_w,
+            "flat_empty_narrow": empty_n,
+            "flat_active_wide": active_w,
+            "flat_active_narrow": active_n,
+        }
+
+    empty_w = bindings.empty_query_hint_wide
+    empty_n = _normalize_hint(bindings.empty_query_hint_narrow)
+    active_w = bindings.active_query_hint_wide
+    active_n = _normalize_hint(bindings.active_query_hint_narrow)
+    if not bindings.allow_step:
+        if empty_w == DEFAULT_STEP_EMPTY_WIDE:
+            empty_w = DEFAULT_NOSTEP_EMPTY_WIDE
+        if empty_n == DEFAULT_STEP_EMPTY_NARROW:
+            empty_n = DEFAULT_NOSTEP_EMPTY_NARROW
+        if active_w == DEFAULT_STEP_ACTIVE_WIDE:
+            active_w = DEFAULT_NOSTEP_ACTIVE_WIDE
+        if active_n == DEFAULT_STEP_ACTIVE_NARROW:
+            active_n = DEFAULT_NOSTEP_ACTIVE_NARROW
+
+    return {
+        "empty_wide": empty_w,
+        "empty_narrow": empty_n,
+        "active_wide": active_w,
+        "active_narrow": active_n,
+        "flat_empty_wide": bindings.flat_empty_hint_wide,
+        "flat_empty_narrow": _normalize_hint(bindings.flat_empty_hint_narrow),
+        "flat_active_wide": bindings.flat_active_hint_wide,
+        "flat_active_narrow": _normalize_hint(bindings.flat_active_hint_narrow),
+    }
+
+
+def _sh_footer_fn(hints: Mapping[str, str], wide_threshold: int) -> str:
+    """Build a POSIX /bin/sh helper `_f <is_flat>` printing the right change-footer action."""
+    ew = _sh_quote(fzf_action("change-footer", hints["empty_wide"]))
+    en = _sh_quote(fzf_action("change-footer", hints["empty_narrow"]))
+    aw = _sh_quote(fzf_action("change-footer", hints["active_wide"]))
+    an = _sh_quote(fzf_action("change-footer", hints["active_narrow"]))
+    few = _sh_quote(fzf_action("change-footer", hints["flat_empty_wide"]))
+    fen = _sh_quote(fzf_action("change-footer", hints["flat_empty_narrow"]))
+    faw = _sh_quote(fzf_action("change-footer", hints["flat_active_wide"]))
+    fan = _sh_quote(fzf_action("change-footer", hints["flat_active_narrow"]))
+    return (
+        "_f() { "
+        'if [ "$1" = "1" ]; then '
+        'if [ -n "$FZF_QUERY" ]; then '
+        f'if [ "${{FZF_COLUMNS:-80}}" -ge {wide_threshold} ]; then printf "%s" {faw}; else printf "%s" {fan}; fi; '
+        "else "
+        f'if [ "${{FZF_COLUMNS:-80}}" -ge {wide_threshold} ]; then printf "%s" {few}; else printf "%s" {fen}; fi; '
+        "fi; "
+        "else "
+        'if [ -n "$FZF_QUERY" ]; then '
+        f'if [ "${{FZF_COLUMNS:-80}}" -ge {wide_threshold} ]; then printf "%s" {aw}; else printf "%s" {an}; fi; '
+        "else "
+        f'if [ "${{FZF_COLUMNS:-80}}" -ge {wide_threshold} ]; then printf "%s" {ew}; else printf "%s" {en}; fi; '
+        "fi; "
+        "fi; "
+        "}; "
+    )
+
+
+def _sh_is_flat_expr(bindings: DynamicBindings | None) -> str:
+    checks: list[str] = []
+    if bindings is not None and bindings.allow_view_toggle:
+        if bindings.manual_flat_flag is not None:
+            checks.append(f"[ -f {_sh_quote(bindings.manual_flat_flag)} ]")
+        if bindings.auto_flat_flag is not None:
+            checks.append(f"[ -f {_sh_quote(bindings.auto_flat_flag)} ]")
+    if not checks:
+        return "is_flat=0"
+    return f"if {' || '.join(checks)}; then is_flat=1; else is_flat=0; fi"
+
+
+def _sh_append_footer(var_name: str, is_flat_expr: str) -> str:
+    """Shell snippet that appends +change-footer[...] unless var already sets footer."""
+    return (
+        f"{is_flat_expr}; "
+        'ft=$(_f "$is_flat"); '
+        f'if [ -n "${var_name}" ]; then '
+        f'case "${var_name}" in '
+        f'*change-footer*) printf "%s" "${var_name}" ;; '
+        f'*) printf "%s+%s" "${var_name}" "$ft" ;; '
+        "esac; "
+        'else printf "%s" "$ft"; fi'
+    )
+
+
+def _preview_script(item_name: str) -> str:
+    """Render detail lines only (keybind hints stay pinned in the native fzf footer)."""
     return (
         "if [ -n {1} ]; then printf '%s\\n' {4}; "
-        f"else printf '%s\\n' {_sh_quote('没有匹配的' + item_name)} '按 Esc 或 Ctrl+U 清空筛选。' ''; fi; "
-        'if [ -n "$FZF_QUERY" ]; then '
-        'if [ "$FZF_PREVIEW_COLUMNS" -ge 72 ]; then '
-        f"printf '\\n%s' {_sh_quote(active_w)}; "
-        f"else printf '\\n%s\\n' {_sh_quote(active_n1)} {_sh_quote(active_n2)}; fi; "
-        "else "
-        'if [ "$FZF_PREVIEW_COLUMNS" -ge 72 ]; then '
-        f"printf '\\n%s' {_sh_quote(empty_w)}; "
-        f"else printf '\\n%s\\n' {_sh_quote(empty_n1)} {_sh_quote(empty_n2)}; fi; fi; "
+        f"else printf '%s\\n' {_sh_quote('没有匹配的' + item_name)} '按 Esc 或 Ctrl+U 清空筛选。'; fi; "
         ": {q}"
     )
 
 
-def _fzf_height(row_count: int, lines: int, *, dynamic: bool = False) -> tuple[int, int]:
+def _fzf_height(
+    row_count: int,
+    lines: int,
+    *,
+    dynamic: bool = False,
+    preview_lines: int | None = None,
+) -> tuple[int, int]:
     """Compute responsive (total_height, preview_lines) that fit split panes."""
-    if lines >= 24:
-        preview = 5
+    if preview_lines is not None:
+        preview = max(1, min(preview_lines, max(1, lines - 10)))
     elif lines >= 18:
-        preview = 4
-    else:
         preview = 3
-    chrome = preview + 7
-    desired_rows = max(row_count, 13 if dynamic else 5)
-    visible_rows = min(desired_rows, max(3, min(14, lines - chrome)))
+    else:
+        preview = 2
+    chrome = preview + 8  # border(2) + header(1) + prompt(1) + header-line(1) + preview-top(1) + footer(2)
+    available = max(2, lines - chrome)
+    # Give dynamic pickers a small headroom (+2 rows, floor 6) so Ctrl+R / Ctrl+G / Ctrl+T
+    # reveals newly added models without wasting half the screen on small catalogs.
+    desired_rows = max(row_count + 2, 6) if dynamic else max(row_count, 5)
+    visible_rows = min(desired_rows, min(24, available))
     total = min(lines, visible_rows + chrome)
-    return max(MIN_FZF_LINES, total), preview
+    return max(min(MIN_FZF_LINES, lines), total), preview
 
 
-def _build_dynamic_binds(bindings: DynamicBindings, subtitle: str) -> list[str]:
+def _sanitize_case_tokens(tokens: Sequence[str]) -> tuple[str, ...]:
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for raw in tokens:
+        tok = re.sub(r"[^a-z0-9._+-]", "", raw.strip().lower())
+        if tok and tok not in seen:
+            seen.add(tok)
+            cleaned.append(tok)
+    return tuple(cleaned)
+
+
+def _build_dynamic_binds(
+    bindings: DynamicBindings,
+    page: PickerPage,
+    hints: Mapping[str, str],
+) -> list[str]:
     helper = " ".join(_sh_quote(part) for part in bindings.helper_command)
     state = _sh_quote(bindings.state_file)
-    auto_flag = _sh_quote(bindings.auto_flat_flag)
-    manual_flag = _sh_quote(bindings.manual_flat_flag)
-    fam_label = _sh_quote(bindings.family_label_file)
-    flat_label = _sh_quote(bindings.flat_label_file)
+    has_view_files = (
+        bindings.allow_view_toggle
+        and bindings.auto_flat_flag is not None
+        and bindings.manual_flat_flag is not None
+        and bindings.family_label_file is not None
+        and bindings.flat_label_file is not None
+    )
+    auto_flag = _sh_quote(bindings.auto_flat_flag) if bindings.auto_flat_flag else ""
+    manual_flag = _sh_quote(bindings.manual_flat_flag) if bindings.manual_flat_flag else ""
+    fam_label = _sh_quote(bindings.family_label_file) if bindings.family_label_file else ""
+    flat_label = _sh_quote(bindings.flat_label_file) if bindings.flat_label_file else ""
     use_socket = bool(bindings.socket_path and bindings.nc_executable)
     sock = _sh_quote(bindings.socket_path) if use_socket else ""
     nc = _sh_quote(bindings.nc_executable) if use_socket else ""
+    footer_fn = _sh_footer_fn(hints, page.wide_threshold)
+    is_flat_expr = _sh_is_flat_expr(bindings)
     binds: list[str] = []
 
     def step_cmd(delta: int) -> str:
@@ -197,6 +605,11 @@ def _build_dynamic_binds(bindings: DynamicBindings, subtitle: str) -> list[str]:
         if use_socket:
             return f"printf 'render\\037{view}\\n' | {nc} -U {sock}"
         return f"{helper} render --state {state} --view {view}"
+
+    def sync_query_cmd() -> str:
+        if use_socket:
+            return f"printf 'sync-query\\037%s\\037%s\\037%s\\n' {{1}} \"$FZF_POS\" \"$FZF_QUERY\" | {nc} -U {sock}"
+        return f'{helper} sync-query --state {state} --key {{1}} --pos "$FZF_POS" --query "$FZF_QUERY"'
 
     def toggle_view_cmd() -> str:
         if use_socket:
@@ -214,70 +627,135 @@ def _build_dynamic_binds(bindings: DynamicBindings, subtitle: str) -> list[str]:
         return f"{helper} refresh --state {state}"
 
     if bindings.allow_step:
-        # Unified home-row Ctrl+HJKL compass across both empty and active queries:
-        # Ctrl+H/L always step reasoning effort left/right while physical Delete
-        # (0x7f -> fzf bspace) edits the search box independently.
-        binds.append(f"--bind=ctrl-h:transform:{step_cmd(-1)}")
-        binds.append(f"--bind=ctrl-l:transform:{step_cmd(1)}")
-        # Arrow keys step effort on empty query and move cursor when typing.
-        binds.append(
-            '--bind=left:transform:'
-            'if [ -n "$FZF_QUERY" ]; then printf "%s" "backward-char"; '
-            f"else {step_cmd(-1)}; fi"
-        )
-        binds.append(
-            '--bind=right:transform:'
-            'if [ -n "$FZF_QUERY" ]; then printf "%s" "forward-char"; '
-            f"else {step_cmd(1)}; fi"
-        )
-        # Silent compatibility aliases (unadvertised to keep the UI mental model singular).
-        binds.append(f"--bind=alt-h:transform:{step_cmd(-1)}")
-        binds.append(f"--bind=alt-l:transform:{step_cmd(1)}")
-        binds.append(f"--bind=alt-,:transform:{step_cmd(-1)}")
-        binds.append(f"--bind=alt-.:transform:{step_cmd(1)}")
+        # Unconditional effort stepping on arrows, Shift+arrows, and Ctrl/Alt home-row
+        # compass — works identically whether the search box is empty or filtered.
+        # Alt+Left / Alt+Right (plus Ctrl+B/F/A/E) remain available for query cursor edits.
+        step_left = step_cmd(-1)
+        step_right = step_cmd(1)
+        for key in ("left", "shift-left", "ctrl-h", "alt-h", "alt-,"):
+            binds.append(f"--bind={key}:transform:{step_left}")
+        for key in ("right", "shift-right", "ctrl-l", "alt-l", "alt-."):
+            binds.append(f"--bind={key}:transform:{step_right}")
+        binds.append("--bind=alt-left:backward-char,alt-right:forward-char")
 
-    if bindings.allow_view_toggle:
-        binds.append(f"--bind=ctrl-t:transform:{toggle_view_cmd()}")
-        # Fast-path pure-/bin/sh check on query change: zero Python forks when
-        # typing single-word family queries like "neon" or "opus"; expands once
-        # to all variants on multi-word queries ("neon xh", "opus low") or
-        # standalone effort keywords ("xhigh", "max"), and collapses back on clear.
-        render_flat_q = _sh_quote(render_cmd("flat"))
-        render_fam_q = _sh_quote(render_cmd("family"))
-        change_script = (
-            f'if [ -f {manual_flag} ]; then exit 0; fi; '
-            'q=$(printf "%s" "$FZF_QUERY" | tr "[:upper:]" "[:lower:]"); '
-            'q="${q#"${q%%[![:space:]]*}"}"; '
-            'q="${q%"${q##*[![:space:]]}"}"; '
-            'want_flat=0; '
-            'case "$q" in '
-            '*" "*) want_flat=1 ;; '
-            'off|min|minimal|low|med|medium|high|xh|xhigh|extra|max) want_flat=1 ;; '
-            'esac; '
-            'if [ "$want_flat" = "1" ]; then '
-            f'if [ ! -f {auto_flag} ]; then '
-            f': > {auto_flag}; '
-            f'lbl=$(cat {flat_label} 2>/dev/null || printf " 选择模型 "); '
-            f'printf "reload-sync(%s)+change-border-label(%s)" {render_flat_q} "$lbl"; '
-            'fi; '
-            'else '
-            f'if [ -f {auto_flag} ]; then '
-            f'rm -f {auto_flag}; '
-            f'lbl=$(cat {fam_label} 2>/dev/null || printf " 选择模型 "); '
-            f'printf "reload-sync(%s)+change-border-label(%s)" {render_fam_q} "$lbl"; '
-            'fi; '
-            'fi'
+    if has_view_files:
+        # Ctrl+T toggles between primary (model/family) view and flat view,
+        # updating the pinned footer right after the view flag flips.
+        binds.append(
+            f"--bind=ctrl-t:transform:{footer_fn}"
+            f"out=$({toggle_view_cmd()}); "
+            f"{_sh_append_footer('out', is_flat_expr)}"
         )
+
+        # Smart auto-flat + footer sync on query edits:
+        # - Never explodes multi-word model names (like "claude opus" or "gemini 4").
+        # - Only considers auto-flat when query has 2+ words and a standalone token
+        #   matching auto_flat_tokens (or when already in auto_flat and collapsing).
+        raw_tokens = (
+            DEFAULT_AUTO_FLAT_TOKENS
+            if bindings.auto_flat_tokens is None
+            else bindings.auto_flat_tokens
+        )
+        safe_tokens = _sanitize_case_tokens(raw_tokens)
+        if safe_tokens:
+            token_pattern = "|".join(safe_tokens)
+            token_check = (
+                'q=$(printf "%s" "$FZF_QUERY" | tr "[:upper:]" "[:lower:]"); '
+                'q="${q#"${q%%[![:space:]]*}"}"; '
+                'q="${q%"${q##*[![:space:]]}"}"; '
+                "has_tok=0; "
+                'case "$q" in '
+                '*" "*) set -f; for tok in $q; do '
+                f'case "$tok" in {token_pattern}) has_tok=1; break ;; esac; '
+                "done; set +f ;; "
+                "esac; "
+            )
+        else:
+            token_check = "has_tok=0; "
+
+        if bindings.use_query_view_sync:
+            change_script = (
+                f"{footer_fn}"
+                f'if [ -f {manual_flag} ]; then _f 1; exit 0; fi; '
+                f"{token_check}"
+                f'if [ "$has_tok" = "1" ] || [ -f {auto_flag} ]; then '
+                f"out=$({sync_query_cmd()}); "
+                f"{_sh_append_footer('out', is_flat_expr)}; "
+                "else "
+                "_f 0; "
+                "fi"
+            )
+        else:
+            reload_flat_q = _sh_quote(fzf_action("reload-sync", render_cmd("flat")))
+            reload_fam_q = _sh_quote(fzf_action("reload-sync", render_cmd("family")))
+            label_act_fn = (
+                '_lbl() { case "$1" in *"["*|*"]"*) printf "change-border-label~%s~" "$1" ;; '
+                '*) printf "change-border-label[%s]" "$1" ;; esac; }; '
+            )
+            change_script = (
+                f"{footer_fn}{label_act_fn}"
+                f'if [ -f {manual_flag} ]; then _f 1; exit 0; fi; '
+                f"{token_check}"
+                'if [ "$has_tok" = "1" ]; then '
+                f"if [ ! -f {auto_flag} ]; then "
+                f": > {auto_flag}; "
+                f'lbl=$(cat {flat_label} 2>/dev/null || printf " 选择模型 "); '
+                f'printf "%s+%s+%s" {reload_flat_q} "$(_lbl "$lbl")" "$(_f 1)"; '
+                "else _f 1; fi; "
+                "else "
+                f"if [ -f {auto_flag} ]; then "
+                f"rm -f {auto_flag}; "
+                f'lbl=$(cat {fam_label} 2>/dev/null || printf " 选择模型 "); '
+                f'printf "%s+%s+%s" {reload_fam_q} "$(_lbl "$lbl")" "$(_f 0)"; '
+                "else _f 0; fi; "
+                "fi"
+            )
         binds.append(f"--bind=change:transform:{change_script}")
 
+        # Layered Esc: clear query -> collapse flat view -> abort.
+        esc_script = (
+            f"{footer_fn}"
+            'if [ -n "$FZF_QUERY" ]; then '
+            "printf '%s' 'clear-query'; "
+            f"elif [ -f {manual_flag} ] || [ -f {auto_flag} ]; then "
+            f"out=$({toggle_view_cmd()}); "
+            f"{_sh_append_footer('out', is_flat_expr)}; "
+            "else "
+            "printf '%s' 'abort'; "
+            "fi"
+        )
+        binds.append(f"--bind=esc:transform:{esc_script}")
+    else:
+        binds.append(f"--bind=change:transform:{footer_fn}_f 0")
+        binds.append(
+            '--bind=esc:transform:if [ -n "$FZF_QUERY" ]; then '
+            "printf '%s' 'clear-query'; else printf '%s' 'abort'; fi"
+        )
+
     if bindings.allow_route_toggle:
-        binds.append(f"--bind=ctrl-g:transform:{toggle_route_cmd()}")
+        binds.append(
+            f"--bind=ctrl-g:transform:{footer_fn}"
+            f"out=$({toggle_route_cmd()}); "
+            'if [ -n "$out" ]; then '
+            f"{is_flat_expr}; "
+            'ft=$(_f "$is_flat"); '
+            'case "$out" in *change-footer*) printf "%s" "$out" ;; *) printf "%s+%s" "$out" "$ft" ;; esac; '
+            "fi"
+        )
 
     if bindings.allow_refresh:
+        sync_hdr = fzf_action("change-header", "正在同步最新模型列表…")
+        reload_ref_q = _sh_quote(fzf_action("reload-sync", refresh_cmd()))
+        hdr_wide_q = _sh_quote(fzf_action("change-header", page.subtitle))
+        hdr_narrow_q = _sh_quote(fzf_action("change-header", page.subtitle_narrow or page.subtitle))
         binds.append(
-            f"--bind=ctrl-r:change-header(正在同步最新模型列表…)"
-            f"+reload-sync({refresh_cmd()})"
-            f"+change-header({subtitle})"
+            f"--bind=ctrl-r:{sync_hdr}+transform:"
+            f'if [ "${{FZF_COLUMNS:-80}}" -ge {page.wide_threshold} ]; then hdr={hdr_wide_q}; else hdr={hdr_narrow_q}; fi; '
+            'if [ -n "$FZF_POS" ]; then '
+            f'printf "%s+pos(%s)+%s" {reload_ref_q} "$FZF_POS" "$hdr"; '
+            "else "
+            f'printf "%s+%s" {reload_ref_q} "$hdr"; '
+            "fi"
         )
 
     return binds
@@ -398,10 +876,23 @@ def select_with_fzf(
     bindings: DynamicBindings | None = None,
 ) -> str:
     columns, lines = shutil.get_terminal_size()
+    use_color = color_enabled()
+    wide_threshold = page.wide_threshold
+    is_wide = columns >= wide_threshold
     default_index = max(1, min(page.default_index, len(page.rows)))
-    height, preview_lines = _fzf_height(len(page.rows), lines, dynamic=bindings is not None)
+    height, preview_lines = _fzf_height(
+        len(page.rows),
+        lines,
+        dynamic=bindings is not None,
+        preview_lines=page.preview_lines,
+    )
     height_flag = f"--height={height}" if bindings is not None else f"--height=~{height}"
-    if bindings is not None:
+
+    hints = _resolve_footer_hints(bindings, page.item_name)
+    initial_footer = hints["empty_wide"] if is_wide else hints["empty_narrow"]
+    initial_header = page.subtitle if is_wide else (page.subtitle_narrow or page.subtitle)
+
+    if bindings is not None and bindings.next_pos_file is not None:
         next_pos_q = _sh_quote(bindings.next_pos_file)
         load_bind = (
             f"--bind=load:transform:if [ -f {next_pos_q} ]; then "
@@ -410,12 +901,36 @@ def select_with_fzf(
         )
     else:
         load_bind = f"--bind=load:pos({default_index})+unbind(load)"
+
+    footer_fn = _sh_footer_fn(hints, wide_threshold)
+    is_flat_expr = _sh_is_flat_expr(bindings)
+    hdr_wide_q = _sh_quote(fzf_action("change-header", page.subtitle))
+    hdr_narrow_q = _sh_quote(fzf_action("change-header", page.subtitle_narrow or page.subtitle))
+    if page.subtitle_narrow:
+        resize_script = (
+            f"{footer_fn}{is_flat_expr}; "
+            f'if [ "$FZF_COLUMNS" -ge {wide_threshold} ]; then '
+            f'printf "change-with-nth(2)+%s+%s" {hdr_wide_q} "$(_f "$is_flat")"; '
+            "else "
+            f'printf "change-with-nth(3)+%s+%s" {hdr_narrow_q} "$(_f "$is_flat")"; '
+            "fi"
+        )
+    else:
+        resize_script = (
+            f"{footer_fn}{is_flat_expr}; "
+            f'if [ "$FZF_COLUMNS" -ge {wide_threshold} ]; then '
+            'printf "change-with-nth(2)+%s" "$(_f "$is_flat")"; '
+            "else "
+            'printf "change-with-nth(3)+%s" "$(_f "$is_flat")"; '
+            "fi"
+        )
+
     command = [
         executable,
         "--read0",
         "--print0",
         "--delimiter=\t",
-        "--with-nth=" + ("2" if columns >= WIDE_THRESHOLD else "3"),
+        "--with-nth=" + ("2" if is_wide else "3"),
         "--accept-nth=1",
         "--header-lines=1",
         "--no-multi-line",
@@ -427,17 +942,21 @@ def select_with_fzf(
         "--border-label-pos=3",
         "--padding=0,1",
         "--header-first",
-        f"--header={page.subtitle}",
+        f"--header={initial_header}",
         "--prompt=搜索 › ",
         f"--ghost={page.ghost}",
         "--info=inline-right",
+        "--exact",
         "--no-sort",
         "--cycle",
         "--no-hscroll",
+        "--ellipsis=",
         "--highlight-line",
         "--pointer=›",
         "--gutter= ",
-        "--preview=" + _preview_script(bindings, page.item_name),
+        f"--footer={initial_footer}",
+        "--footer-border=line",
+        "--preview=" + _preview_script(page.item_name),
         f"--preview-window=down,{preview_lines},wrap,border-top",
         "--sync",
         "--no-tty-default",
@@ -445,26 +964,32 @@ def select_with_fzf(
         load_bind,
         "--bind=enter:accept-non-empty,double-click:accept-non-empty,ctrl-c:abort,"
         "ctrl-j:down,ctrl-k:up,ctrl-n:down,ctrl-p:up,tab:down,shift-tab:up,ctrl-u:clear-query",
-        '--bind=esc:transform:if [ -n "$FZF_QUERY" ]; then '
-        "printf '%s' 'clear-query'; else printf '%s' 'abort'; fi",
-        f'--bind=resize:transform:if [ "$FZF_COLUMNS" -ge {WIDE_THRESHOLD} ]; then '
-        "printf '%s' 'change-with-nth(2)'; else printf '%s' 'change-with-nth(3)'; fi",
+        f"--bind=resize:transform:{resize_script}",
     ]
     if bindings is not None:
-        command.extend(_build_dynamic_binds(bindings, page.subtitle))
-    if "NO_COLOR" in os.environ:
-        command.append("--color=bw")
+        command.extend(_build_dynamic_binds(bindings, page, hints))
     else:
+        command.append(f"--bind=change:transform:{footer_fn}_f 0")
+        command.append(
+            '--bind=esc:transform:if [ -n "$FZF_QUERY" ]; then '
+            "printf '%s' 'clear-query'; else printf '%s' 'abort'; fi"
+        )
+    if use_color:
+        command.append("--ansi")
         command.append(
             "--color=16,fg:-1,bg:-1,fg+:-1:reverse,bg+:-1,"
             "hl:4:bold,hl+:4:reverse:bold,pointer:4:bold,prompt:4:bold,"
-            "header:-1:dim,footer:-1,info:-1:dim,border:4,label:4:bold,gutter:-1,"
+            "header:-1:dim,footer:-1:dim,info:-1:dim,border:4,label:4:bold,gutter:-1,"
             "preview-fg:-1,preview-bg:-1"
         )
+    else:
+        command.append("--color=bw")
+
+    pad_width = max(SEARCH_PAD_WIDTH, columns + 40)
     env = {key: value for key, value in os.environ.items() if not key.startswith("FZF_")}
     result = subprocess.run(
         command,
-        input=format_records(page),
+        input=format_records(page, search_pad_width=pad_width, color=use_color),
         stdout=subprocess.PIPE,
         text=True,
         env=env,
@@ -524,18 +1049,32 @@ def select_with_text(
                     return resolved
             lowered = value.casefold()
             tokens = lowered.split()
-            matches = [
-                row for row in current.rows
-                if all(token in f"{row.key} {row.wide_summary} {row.search_text}".casefold()
-                       for token in tokens)
+            matched = [
+                (idx, row)
+                for idx, row in enumerate(current.rows, 1)
+                if all(
+                    token
+                    in strip_ansi(
+                        f"{row.key} {row.wide_summary} {row.narrow_summary} {row.search_text}"
+                    ).casefold()
+                    for token in tokens
+                )
             ]
-            if len(matches) == 1:
-                return matches[0].key
-            print(
-                f"匹配到多个{current.item_name}，请输入更完整的名称或序号。" if matches
-                else f"没有匹配的{current.item_name}，请重新输入。",
-                file=sys.stderr,
-            )
+            if len(matched) == 1:
+                return matched[0][1].key
+            if matched:
+                print(
+                    f"匹配到多个{current.item_name}，请输入更完整的名称或序号：",
+                    file=sys.stderr,
+                )
+                for idx, row in matched:
+                    label = display_text(row.plain_label or row.narrow_summary)
+                    print(f"  {idx:>2}. {label}", file=sys.stderr)
+            else:
+                print(
+                    f"没有匹配的{current.item_name}，请重新输入。",
+                    file=sys.stderr,
+                )
 
 
 def select(

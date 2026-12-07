@@ -22,14 +22,14 @@ sys.path.insert(0, str(SCRIPTS))
 import model_picker
 
 OPTIONS = [
-    {"model": "gpt-sol", "label": "GPT Sol"},
+    {"model": "gpt-sol", "label": "GPT Sol", "description": "上下文 500K · Codex"},
     {"model": "kimi-pro", "label": "Kimi Pro"},
     {"model": "grok-fast", "label": "Grok Fast"},
     {"model": "j-k-special", "label": "J/K Special"},
 ]
 MODELS = {
     "gpt-sol": {"context_tokens": 500_000, "billing_source": "OpenAI Codex 订阅"},
-    "kimi-pro": {"context_tokens": 1_048_576, "billing_source": "Kimi Code 额度"},
+    "kimi-pro": {"context_tokens": 1_048_576, "billing_source": "Kimi Code 额度", "default_effort": "max"},
     "grok-fast": {"context_tokens": 500_000, "billing_source": "Grok Build 额度"},
     "j-k-special": {"context_tokens": 500_000, "billing_source": "测试"},
 }
@@ -44,10 +44,49 @@ except KeyboardInterrupt:
     print('CANCELLED', flush=True)
     raise SystemExit(130)
 """
+EFFORT_HARNESS = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from model_picker import select_model_and_effort
+cfg = json.loads(sys.argv[2])
+try:
+    sel = select_model_and_effort(
+        cfg['options'],
+        cfg['models'],
+        cfg['default'],
+        settings=cfg.get('settings'),
+        extra=cfg.get('extra'),
+        cli_effort=cfg.get('cli_effort'),
+        remembered_efforts=cfg.get('remembered_efforts'),
+        remembered_base_efforts=cfg.get('remembered_base_efforts'),
+        is_resume=cfg.get('is_resume', False),
+    )
+    print('RESULT=' + json.dumps({
+        'model': sel.model,
+        'effort': sel.effort,
+        'effort_source': sel.effort_source,
+        'explicit_effort': sel.explicit_effort,
+        'base_effort': sel.base_effort,
+    }), flush=True)
+except KeyboardInterrupt:
+    print('CANCELLED', flush=True)
+    raise SystemExit(130)
+"""
 
 
 class PickerPTY:
-    def __init__(self, columns=100, lines=30, default="grok-fast", extra_env=None):
+    def __init__(
+        self,
+        columns=100,
+        lines=30,
+        default="grok-fast",
+        extra_env=None,
+        *,
+        options=None,
+        models=None,
+        effort_mode=False,
+        extra_cfg=None,
+    ):
         self.default = default
         self.master, self.slave = pty.openpty()
         self.resize(columns, lines)
@@ -56,9 +95,20 @@ class PickerPTY:
         for key in ("LINES", "COLUMNS"):
             env.pop(key, None)
         env.update(extra_env or {})
+        use_options = OPTIONS if options is None else options
+        use_models = MODELS if models is None else models
+        if effort_mode:
+            cfg = {"options": use_options, "models": use_models, "default": default}
+            if extra_cfg:
+                cfg.update(extra_cfg)
+            cmd = [sys.executable, "-c", EFFORT_HARNESS, str(SCRIPTS), json.dumps(cfg)]
+        else:
+            cmd = [
+                sys.executable, "-c", HARNESS, str(SCRIPTS),
+                json.dumps(use_options), json.dumps(use_models), default,
+            ]
         self.proc = subprocess.Popen(
-            [sys.executable, "-c", HARNESS, str(SCRIPTS), json.dumps(OPTIONS),
-             json.dumps(MODELS), default],
+            cmd,
             stdin=self.slave, stdout=self.slave, stderr=self.slave,
             env=env, start_new_session=True,
         )
@@ -68,6 +118,7 @@ class PickerPTY:
     def resize(self, columns, lines):
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", lines, columns, 0, 0))
         if hasattr(self, "proc"):
+            self.output = b""
             os.killpg(self.proc.pid, signal.SIGWINCH)
 
     def wait_for(self, text, timeout=5):
@@ -101,6 +152,22 @@ class PickerPTY:
             raise AssertionError("Unexpected exit code")
         if termios.tcgetattr(self.slave) != self.before:
             raise AssertionError("Terminal settings were not restored")
+
+    def finish_result(self):
+        self.wait_for("RESULT=")
+        self.wait_for("\n")
+        deadline = time.monotonic() + 3
+        while b"\n" not in self.output.partition(b"RESULT=")[2]:
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"Incomplete RESULT line: {self.output[-400:]!r}")
+            if select.select([self.master], [], [], .05)[0]:
+                self.output += os.read(self.master, 65536)
+        if self.proc.wait(timeout=3) != 0:
+            raise AssertionError("Unexpected exit code")
+        if termios.tcgetattr(self.slave) != self.before:
+            raise AssertionError("Terminal settings were not restored")
+        raw = self.output.partition(b"RESULT=")[2].splitlines()[0].decode()
+        return json.loads(raw)
 
     def close(self):
         if self.proc.poll() is None:
@@ -260,9 +327,12 @@ class InteractivePickerTests(unittest.TestCase):
     def test_narrow_terminal_and_resize(self):
         picker = self.picker(columns=48, lines=18)
         picker.resize(100, 30)
+        picker.wait_for("用量来源")
+        picker.wait_for("Ctrl+T 展开")
         picker.send(b"kimi")
         picker.wait_for("kimi-pro")
         picker.resize(48, 18)
+        picker.wait_for("Esc 清空 · Enter")
         picker.send(b"\r")
         picker.finish("SELECTED=kimi-pro")
 
@@ -271,6 +341,179 @@ class InteractivePickerTests(unittest.TestCase):
                                        "FZF_DEFAULT_OPTS_FILE": "/does/not/exist"})
         picker.send(b"\r")
         picker.finish("SELECTED=grok-fast")
+
+    def test_arrow_keys_step_effort_on_empty_query_and_clamp_boundaries(self):
+        picker = self.picker(effort_mode=True, default="grok-fast")
+        # Already at left boundary ("default"): Left clamps cleanly with no wrap to max.
+        picker.send(b"\x1b[D")
+        time.sleep(0.15)
+        # Step right twice: default -> low -> medium, then left once -> low.
+        picker.send(b"\x1b[C")
+        picker.wait_for("[LOW]")
+        picker.send(b"\x1b[C")
+        picker.wait_for("[MED]")
+        picker.send(b"\x1b[D")
+        picker.wait_for("[LOW]")
+        picker.send(b"\r")
+        res = picker.finish_result()
+        self.assertEqual(res["model"], "grok-fast")
+        self.assertEqual(res["effort"], "low")
+        self.assertTrue(res["explicit_effort"])
+        self.assertEqual(res["effort_source"], "manual")
+        self.assertIn("推理 low".encode(), picker.output)
+
+    def test_arrow_keys_step_effort_with_active_filter_query(self):
+        picker = self.picker(effort_mode=True, default="grok-fast")
+        picker.send(b"kimi")
+        picker.wait_for("kimi-pro")
+        # kimi-pro starts at route default "max"; Left steps to xhigh even while filtered.
+        picker.send(b"\x1b[D")
+        picker.wait_for("[XH]")
+        # Stepping Right past max clamps at max (never wraps to default).
+        picker.send(b"\x1b[C")
+        picker.wait_for("[MAX]")
+        picker.send(b"\x1b[C")
+        time.sleep(0.15)
+        picker.send(b"\x1b[D")
+        picker.wait_for("[XH]")
+        picker.send(b"\r")
+        res = picker.finish_result()
+        self.assertEqual(res["model"], "kimi-pro")
+        self.assertEqual(res["effort"], "xhigh")
+        self.assertTrue(res["explicit_effort"])
+
+    def test_auto_flat_on_effort_token_while_multi_word_model_names_stay_in_model_view(self):
+        options = [
+            {"model": "kimi-pro", "label": "Kimi Pro"},
+            {"model": "kimi-highspeed", "label": "Kimi Pro Highspeed"},
+            {"model": "qwen3.8-max", "label": "Qwen 3.8 Max"},
+            {"model": "gpt-sol", "label": "GPT Sol"},
+        ]
+        models = {
+            "kimi-pro": {"context_tokens": 1_048_576, "billing_source": "Kimi"},
+            "kimi-highspeed": {"context_tokens": 1_048_576, "billing_source": "Kimi"},
+            "qwen3.8-max": {"context_tokens": 1_000_000, "billing_source": "百炼"},
+            "gpt-sol": {"context_tokens": 500_000, "billing_source": "Codex"},
+        }
+        # Two-word model name "gpt sol" stays in model view and Left/Right still steps.
+        picker = self.picker(effort_mode=True, options=options, models=models, default="kimi-pro")
+        picker.send(b"gpt sol")
+        picker.wait_for("gpt-sol")
+        picker.send(b"\x1b[C")
+        picker.wait_for("[LOW]")
+        picker.send(b"\r")
+        res = picker.finish_result()
+        self.assertEqual((res["model"], res["effort"]), ("gpt-sol", "low"))
+
+        # "qwen max" matches model name "Qwen 3.8 Max" and stays in model view.
+        picker = self.picker(effort_mode=True, options=options, models=models, default="kimi-pro")
+        picker.send(b"qwen max")
+        picker.wait_for("qwen3.8-max")
+        picker.send(b"\x1b[C")
+        picker.wait_for("[LOW]")
+        picker.send(b"\r")
+        res = picker.finish_result()
+        self.assertEqual((res["model"], res["effort"]), ("qwen3.8-max", "low"))
+
+        # "kimi high" triggers auto-flat even though "Kimi Pro Highspeed" exists.
+        picker = self.picker(effort_mode=True, options=options, models=models, default="kimi-pro")
+        picker.send(b"kimi high")
+        picker.wait_for("全部档位")
+        picker.wait_for("[HIGH]")
+        picker.send(b"\r")
+        res = picker.finish_result()
+        self.assertEqual((res["model"], res["effort"], res["explicit_effort"]), ("kimi-pro", "high", True))
+
+    def test_hidden_search_text_matches_in_wide_and_narrow_views(self):
+        options = [
+            {"model": "gpt-sol", "label": "GPT Sol"},
+            {"model": "gcp/gemini-4-argon", "label": "Gemini 4 Argon"},
+        ]
+        models = {
+            "gpt-sol": {"context_tokens": 500_000, "billing_source": "OpenAI Codex 订阅"},
+            "gcp/gemini-4-argon": {"context_tokens": 1_048_576, "billing_source": "Google Cloud"},
+        }
+        for cols in (100, 48):
+            with self.subTest(cols=cols):
+                picker = self.picker(
+                    columns=cols, lines=18, effort_mode=True,
+                    options=options, models=models, default="gpt-sol",
+                )
+                picker.send(b"gcp")
+                picker.wait_for("gcp/gemini-4-argon")
+                picker.send(b"\r")
+                res = picker.finish_result()
+                self.assertEqual(res["model"], "gcp/gemini-4-argon")
+
+                picker = self.picker(
+                    columns=cols, lines=18, effort_mode=True,
+                    options=options, models=models, default="gcp/gemini-4-argon",
+                )
+                picker.send(b"codex")
+                picker.wait_for("gpt-sol")
+                picker.send(b"\r")
+                res = picker.finish_result()
+                self.assertEqual(res["model"], "gpt-sol")
+
+    def test_layered_escape_clears_query_then_collapses_flat_then_aborts(self):
+        picker = self.picker(effort_mode=True, default="grok-fast")
+        # Open manual flat view via Ctrl+T.
+        picker.send(b"\x14")
+        picker.wait_for("全部档位")
+        # Type query inside flat view.
+        picker.send(b"kimi")
+        picker.wait_for("kimi-pro")
+        # 1st Esc clears query, remains in flat view.
+        picker.send(b"\x1b")
+        picker.wait_for("Esc 返回")
+        self.assertIsNone(picker.proc.poll())
+        # 2nd Esc collapses flat view back to model view.
+        picker.send(b"\x1b")
+        picker.wait_for("选择模型")
+        picker.wait_for("←/→ 调档")
+        self.assertIsNone(picker.proc.poll())
+        # 3rd Esc aborts.
+        picker.send(b"\x1b")
+        picker.finish("CANCELLED", 130)
+
+    def test_subprocess_helper_fallback_steps_effort_without_socket(self):
+        picker = self.picker(
+            effort_mode=True,
+            default="grok-fast",
+            extra_env={"AIPANE_PICKER_NO_SOCKET": "1"},
+        )
+        picker.send(b"\x1b[C")
+        picker.wait_for("[LOW]")
+        picker.send(b"\r")
+        res = picker.finish_result()
+        self.assertEqual((res["model"], res["effort"], res["explicit_effort"]), ("grok-fast", "low", True))
+
+    def test_custom_effort_levels_and_fixed_model_behave_cleanly(self):
+        options = [
+            {"model": "fixed-m", "label": "Fixed Model"},
+            {"model": "short-m", "label": "Short Levels"},
+        ]
+        models = {
+            "fixed-m": {"context_tokens": 200_000, "billing_source": "Local", "effort_levels": []},
+            "short-m": {"context_tokens": 200_000, "billing_source": "Local", "effort_levels": ["low", "high"]},
+        }
+        picker = self.picker(effort_mode=True, options=options, models=models, default="fixed-m")
+        picker.send(b"\x1b[C")
+        time.sleep(0.15)
+        picker.send(b"\r")
+        res = picker.finish_result()
+        self.assertEqual((res["model"], res["effort"], res["effort_source"]), ("fixed-m", None, "fixed"))
+
+        picker = self.picker(effort_mode=True, options=options, models=models, default="short-m")
+        picker.send(b"\x1b[C")
+        picker.wait_for("[LOW]")
+        picker.send(b"\x1b[C")
+        picker.wait_for("[HIGH]")
+        picker.send(b"\x1b[C")
+        time.sleep(0.15)
+        picker.send(b"\r")
+        res = picker.finish_result()
+        self.assertEqual((res["model"], res["effort"]), ("short-m", "high"))
 
 
 class TextPickerTests(unittest.TestCase):
@@ -282,6 +525,23 @@ class TextPickerTests(unittest.TestCase):
         self.assertEqual(self.pick("\n"), "grok-fast")
         self.assertEqual(self.pick("2\n"), "kimi-pro")
         self.assertEqual(self.pick("kimi\n"), "kimi-pro")
+
+    def test_text_resolver_supports_inline_model_and_effort(self):
+        options = [
+            {"model": "kimi-k3", "label": "Kimi K3"},
+            {"model": "qwen3.8-max", "label": "Qwen 3.8 Max"},
+        ]
+        models = {
+            "kimi-k3": {"context_tokens": 1_048_576, "billing_source": "Kimi"},
+            "qwen3.8-max": {"context_tokens": 1_000_000, "billing_source": "百炼"},
+        }
+        entries = model_picker._build_entries(options, models)
+        session = model_picker.ClaudePickerSession(entries, "kimi-k3", color=False)
+        self.assertEqual(session.resolve_text_input("1 high"), "v:1:high")
+        self.assertEqual(session.resolve_text_input("kimi xh"), "v:1:xhigh")
+        # "qwen max" matches model name directly, not effort override.
+        self.assertIsNone(session.resolve_text_input("qwen max"))
+        self.assertEqual(session.resolve_text_input("qwen max high"), "v:2:high")
 
     def test_eof_and_q_cancel(self):
         for value in ("", "q\n"):
@@ -297,10 +557,63 @@ class TextPickerTests(unittest.TestCase):
 
     def test_labels_cannot_inject_terminal_controls_or_split_records(self):
         options = [{"model": "gpt-sol", "label": "模型\x1b[2J\t\x00\n$(touch /tmp/never)"}]
-        records = model_picker.picker_records(options, MODELS, "gpt-sol")
-        self.assertEqual(records.count("\0"), 2)
-        self.assertNotIn("\x1b", records)
-        self.assertEqual(records.split("\0")[1].count("\t"), 3)
+        colored = model_picker.picker_records(options, MODELS, "gpt-sol", color=True)
+        self.assertEqual(colored.count("\0"), 2)
+        self.assertNotIn("\x1b[2J", colored)
+        self.assertEqual(colored.split("\0")[1].count("\t"), 4)
+
+        plain = model_picker.picker_records(options, MODELS, "gpt-sol", color=False)
+        self.assertEqual(plain.count("\0"), 2)
+        self.assertNotIn("\x1b", plain)
+        self.assertEqual(plain.split("\0")[1].count("\t"), 4)
+
+    def test_responsive_wide_and_narrow_widths_never_overflow(self):
+        options = [
+            {"model": "openrouter/claude-sonnet-5.5", "label": "Claude Sonnet 5.5 · OpenRouter"},
+            {"model": "minimax-m4", "label": "MiniMax M4"},
+        ]
+        models = {
+            "openrouter/claude-sonnet-5.5": {"context_tokens": 1_000_000, "billing_source": "OpenRouter API"},
+            "minimax-m4": {
+                "context_tokens": 1_000_000,
+                "auto_compact_window": 524_288,
+                "billing_source": "MiniMax M Plan（中国区）",
+                "default_effort": "high",
+            },
+        }
+        entries = model_picker._build_entries(options, models)
+        self.assertLessEqual(model_picker.cell_width(model_picker.GHOST_TEXT), 27)
+        for hint in (
+            model_picker.EMPTY_HINT_NARROW,
+            model_picker.ACTIVE_HINT_NARROW,
+            model_picker.FLAT_EMPTY_HINT_NARROW,
+            model_picker.FLAT_ACTIVE_HINT_NARROW,
+        ):
+            self.assertLessEqual(model_picker.cell_width(hint), 36)
+        for cols in (78, 80, 90, 100, 120):
+            session = model_picker.ClaudePickerSession(entries, "minimax-m4", columns=cols, color=False)
+            for view in ("model", "flat"):
+                page = session.build_page(view)
+                self.assertLessEqual(model_picker.cell_width(page.header_wide), cols - 8)
+                self.assertLessEqual(model_picker.cell_width(page.header_narrow), 36)
+                for row in page.rows:
+                    self.assertLessEqual(model_picker.cell_width(row.wide_summary), cols - 8)
+                    self.assertLessEqual(model_picker.cell_width(row.narrow_summary), 36)
+            if cols >= 120:
+                page = session.build_page("model")
+                self.assertIn("MiniMax M Plan（中国区）", page.rows[1].wide_summary)
+                self.assertIn("压缩 512K", page.rows[1].details)
+
+    def test_symlink_import_finds_shared_tui_picker(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            link = Path(td) / "model_picker.py"
+            link.symlink_to(SCRIPTS / "model_picker.py")
+            res = subprocess.run(
+                [sys.executable, "-c", f"import sys; sys.path.insert(0, {td!r}); import model_picker; print(model_picker.tui_picker.__file__)"],
+                capture_output=True, text=True, check=True, timeout=5,
+            )
+            self.assertIn("lib/tui_picker.py", res.stdout)
 
 
 if __name__ == "__main__":

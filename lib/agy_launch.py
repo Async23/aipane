@@ -8,7 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
-import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -40,11 +40,21 @@ from tui_picker import (
     PickerPage,
     PickerRow,
     PickerServer,
+    WIDE_THRESHOLD,
     cell,
+    cell_width,
+    color_enabled,
     display_text,
+    format_effort_bar,
     format_records,
+    reload_action,
     select,
-    socket_client_binary,
+    strip_ansi,
+    style_badge,
+    style_bold,
+    style_dim,
+    style_warn,
+    write_records_atomic,
 )
 
 
@@ -526,6 +536,7 @@ def get_catalog_for_route(
     force_refresh: bool = False,
     allow_background_refresh: bool = True,
     launcher_script: Path | None = None,
+    quiet: bool = False,
 ) -> Catalog:
     sig = binary_signature(binary)
     cached = load_cached_catalog(route_cfg.name, environment=base_env)
@@ -536,7 +547,7 @@ def get_catalog_for_route(
             try_background_refresh(launcher_script, route=route_cfg.name, environment=base_env)
         return cached
 
-    if not force_refresh and sys.stderr.isatty():
+    if not quiet and not force_refresh and sys.stderr.isatty():
         print(f"正在拉取 Antigravity 模型列表（{route_cfg.label}）…", file=sys.stderr, flush=True)
     try:
         return fetch_live_catalog(
@@ -549,10 +560,11 @@ def get_catalog_for_route(
         )
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         if cached is not None:
-            print(
-                f"aipane-agy-launch: 在线刷新失败（{error}），继续使用本地缓存",
-                file=sys.stderr,
-            )
+            if not quiet:
+                print(
+                    f"aipane-agy-launch: 在线刷新失败（{error}），继续使用本地缓存",
+                    file=sys.stderr,
+                )
             return Catalog(
                 route=cached.route,
                 fetched_at=cached.fetched_at,
@@ -561,10 +573,11 @@ def get_catalog_for_route(
                 families=cached.families,
                 source="stale-cache",
             )
-        print(
-            f"aipane-agy-launch: 无法获取模型列表（{error}），使用保底目录",
-            file=sys.stderr,
-        )
+        if not quiet:
+            print(
+                f"aipane-agy-launch: 无法获取模型列表（{error}），使用保底目录",
+                file=sys.stderr,
+            )
         return fallback_catalog(
             route_cfg.name,
             settings_model=settings_model,
@@ -573,38 +586,193 @@ def get_catalog_for_route(
         )
 
 
-def _format_effort_bar(family: ModelFamily, active_label: str, *, wide: bool) -> str:
+_QUOTA_ZERO_RE = re.compile(r"(?:^|[\s/周])0%")
+
+
+def _canonical_effort_lock(effort_lock: str | None) -> str | None:
+    if not effort_lock or not isinstance(effort_lock, str):
+        return None
+    cleaned = effort_lock.strip().casefold()
+    if not cleaned:
+        return None
+    return EFFORT_ALIASES.get(cleaned, cleaned)
+
+
+def _apply_effort_lock(
+    catalog: Catalog,
+    route_name: str,
+    efforts: dict[str, str],
+    effort_lock: str | None,
+    *,
+    overwrite_existing: bool = True,
+) -> None:
+    canonical_lock = _canonical_effort_lock(effort_lock)
+    if not canonical_lock:
+        return
+    for family in catalog.families:
+        fam_key = f"{route_name}:{family.name}"
+        if not overwrite_existing and fam_key in efforts:
+            continue
+        for variant in family.variants:
+            if variant.effort == canonical_lock or variant.variant_label.casefold() == canonical_lock:
+                efforts[fam_key] = variant.variant_label
+                break
+
+
+def _format_effort_bar(
+    family: ModelFamily,
+    active_label: str,
+    *,
+    wide: bool,
+    max_width: int | None = None,
+    color: bool = True,
+) -> str:
     if not family.adjustable:
-        if family.variants[0].effort:
-            return f"固定 ({EFFORT_SHORT.get(family.variants[0].effort, family.variants[0].effort)})"
-        return "固定"
-    if not wide:
-        token = EFFORT_SHORT.get(active_label, active_label)
-        return f"[{token.upper()}]"
-    parts: list[str] = []
-    for variant in family.variants:
-        label = variant.variant_label
-        short = EFFORT_SHORT.get(label, label)
-        if label == active_label:
-            parts.append(f"[{short.upper()}]")
-        else:
-            parts.append(short)
-    return " · ".join(parts)
+        effort = family.variants[0].effort
+        if effort:
+            short = EFFORT_SHORT.get(effort, effort)
+            fixed_label = "固定" if wide else f"固定({short})"
+            return format_effort_bar(
+                [effort],
+                effort,
+                wide=wide,
+                short_map=EFFORT_SHORT,
+                fixed_label=fixed_label,
+                max_width=max_width,
+                color=color,
+            )
+        return format_effort_bar(
+            [],
+            "",
+            wide=wide,
+            short_map=EFFORT_SHORT,
+            fixed_label="固定",
+            max_width=max_width,
+            color=color,
+        )
+    levels = [variant.variant_label for variant in family.variants]
+    return format_effort_bar(
+        levels,
+        active_label,
+        wide=wide,
+        short_map=EFFORT_SHORT,
+        fixed_label="固定",
+        max_width=max_width,
+        color=color,
+    )
+
+
+def _style_quota_cell(q_compact: str, *, color: bool) -> str:
+    if not q_compact:
+        return style_dim("—", color=color)
+    if "待刷新" in q_compact or _QUOTA_ZERO_RE.search(q_compact):
+        return style_warn(q_compact, color=color)
+    return style_dim(q_compact, color=color)
 
 
 def _catalog_freshness_note(catalog: Catalog, now: float) -> str:
     if catalog.source == "fallback":
-        return "离线保底目录（按 Ctrl+R 同步）"
+        return "离线保底目录（Ctrl+R 同步）"
     if catalog.source == "stale-cache":
-        return "离线缓存（按 Ctrl+R 重试同步）"
+        return "离线缓存（Ctrl+R 重试）"
     if catalog.fetched_at <= 0:
         return ""
     age = max(0.0, now - catalog.fetched_at)
     if age < 60:
-        return "目录刚同步"
+        return "刚同步"
     if age < 3600:
-        return f"目录 {int(age // 60)}m 前同步"
-    return f"目录 {int(age // 3600)}h 前同步"
+        return f"{int(age // 60)}m 前同步"
+    return f"{int(age // 3600)}h 前同步"
+
+
+def _picker_subtitles(effort_lock: str | None) -> tuple[str, str]:
+    canonical = _canonical_effort_lock(effort_lock)
+    if canonical:
+        return (
+            f"预置档位 {canonical} · ←/→ 可随时调整",
+            f"预置档位 {canonical}",
+        )
+    return (
+        "多词按模型筛选，加档位词自动展开",
+        "输入筛选，加档位自动展开",
+    )
+
+
+def _variant_match_tokens(variant: ModelVariant) -> set[str]:
+    tokens: set[str] = set()
+    if variant.effort:
+        tokens.add(variant.effort.casefold())
+        short = EFFORT_SHORT.get(variant.effort)
+        if short:
+            tokens.add(short.casefold())
+        for alias, canon in EFFORT_ALIASES.items():
+            if canon == variant.effort:
+                tokens.add(alias.casefold())
+    if variant.variant_label and variant.variant_label != "fixed":
+        lbl = variant.variant_label.casefold()
+        tokens.add(lbl)
+        short = EFFORT_SHORT.get(lbl)
+        if short:
+            tokens.add(short.casefold())
+    return tokens
+
+
+def _collect_auto_flat_tokens(catalogs: list[Catalog]) -> tuple[str, ...]:
+    tokens: list[str] = list(EFFORT_ALIASES.keys())
+    seen = set(tokens)
+    for catalog in catalogs:
+        for variant in catalog.variants:
+            if variant.variant_label and variant.variant_label != "fixed":
+                lbl = variant.variant_label.casefold()
+                if lbl not in seen:
+                    seen.add(lbl)
+                    tokens.append(lbl)
+    return tuple(tokens)
+
+
+def _should_auto_flat(catalog: Catalog, query: str) -> bool:
+    """Expand to flat only when a multi-word query targets an actual effort/variant tag."""
+    tokens = query.strip().casefold().split()
+    if len(tokens) < 2:
+        return False
+    # If every token matches a family name directly (e.g. "claude opus", "gemini 4 neon",
+    # "gemini 3.8 flash", "gemini carbon"), keep family view so ←/→ stepping stays active.
+    for family in catalog.families:
+        fam_lower = family.name.casefold()
+        if all(tok in fam_lower for tok in tokens):
+            return False
+    for family in catalog.families:
+        if not family.adjustable:
+            continue
+        fam_lower = family.name.casefold()
+        for variant in family.variants:
+            v_tokens = _variant_match_tokens(variant)
+            slug_lower = variant.slug.casefold()
+            for idx, tok in enumerate(tokens):
+                if tok not in v_tokens:
+                    continue
+                others = [t for i, t in enumerate(tokens) if i != idx]
+                if all(t in fam_lower or t in slug_lower for t in others):
+                    return True
+    return False
+
+
+def _filtered_pos(page: PickerPage, target_key: str, query: str) -> int:
+    """Compute 1-based fzf position of target_key under --exact --no-sort filtering."""
+    tokens = query.strip().casefold().split()
+    if not tokens:
+        for idx, row in enumerate(page.rows, 1):
+            if row.key == target_key:
+                return idx
+        return page.default_index
+    matched_pos = 0
+    for row in page.rows:
+        haystack = f"{strip_ansi(row.wide_summary)} {row.search_text}".casefold()
+        if all(tok in haystack for tok in tokens):
+            matched_pos += 1
+            if row.key == target_key:
+                return matched_pos
+    return 1
 
 
 def build_picker_page(
@@ -618,46 +786,91 @@ def build_picker_page(
     has_multiple_routes: bool,
     scheme: str,
     effort_lock: str | None = None,
+    color: bool | None = None,
 ) -> PickerPage:
+    del has_multiple_routes
+    use_color = color_enabled() if color is None else color
     now = time.time()
     freshness = _catalog_freshness_note(catalog, now)
     view_tag = "全部变体" if view == "flat" else "模型家族"
     border_label = f" Antigravity · {route_cfg.label} · {view_tag} "
-    subtitle_parts = ["本次启动使用所选模型"]
-    if has_multiple_routes:
-        subtitle_parts.append("Ctrl+G 切路由")
-    subtitle_parts.append("Ctrl+T 切视图")
-    subtitle_parts.append("Ctrl+R 同步")
-    if effort_lock:
-        subtitle_parts.append(f"预置档位 {effort_lock}")
-    subtitle = " · ".join(subtitle_parts)
+    subtitle, subtitle_narrow = _picker_subtitles(effort_lock)
 
     rows: list[PickerRow] = []
     default_index = 1
 
+    # Show the quota column only on plan route when at least one row has a quota readout.
+    quota_cache: dict[str, tuple[str, str]] = {}
+    if route_cfg.name == "plan" and quota_snapshot:
+        for group in ("gemini", "3p", "argon"):
+            quota_cache[group] = format_quota_for_group(group, quota_snapshot, now=now)
+
+    def _quota_for(display_name: str) -> tuple[str, str]:
+        if route_cfg.name != "plan":
+            return "", f"按量计费 · GCP {route_cfg.project} ({route_cfg.location})"
+        group = quota_group_for_model(display_name)
+        return quota_cache.get(group, ("", ""))
+
     if view == "flat":
-        name_width = min(30, max(18, *(len(v.display_name) for v in catalog.variants)))
-        header_wide = f"{cell('模型变体', name_width)}  {cell('配额余量', 20)}  标记"
-        header_narrow = f"{cell('模型变体', 26)}  标记"
+        effective_default = catalog.resolve_identifier(default_slug) or catalog.variants[0]
+        effective_default_slug = effective_default.slug
+        show_quota = route_cfg.name == "plan" and any(
+            bool(_quota_for(v.display_name)[0]) for v in catalog.variants
+        )
+        quota_width = 16
+        name_cap = 30 if show_quota else 34
+        name_width = min(
+            name_cap,
+            max(20, *(cell_width(v.display_name) for v in catalog.variants)),
+        )
+        if show_quota:
+            header_wide = f"{cell('模型变体', name_width)}  {cell('配额余量', quota_width)}  标记"
+        else:
+            header_wide = f"{cell('模型变体', name_width)}  标记"
+        narrow_name_w = 30
+        header_narrow = f"{cell('模型变体', narrow_name_w)}  标记"
+
         for idx, variant in enumerate(catalog.variants, 1):
-            group = quota_group_for_model(variant.display_name)
-            q_compact, q_detail = (
-                format_quota_for_group(group, quota_snapshot, now=now)
-                if route_cfg.name == "plan"
-                else (route_cfg.label, f"按量计费 · GCP {route_cfg.project} ({route_cfg.location})")
-            )
-            badge = "默认" if variant.slug == default_slug else ""
-            if badge:
+            q_compact, q_detail = _quota_for(variant.display_name)
+            is_default = variant.slug == effective_default_slug
+            if is_default:
                 default_index = idx
-            wide = f"{cell(variant.display_name, name_width)}  {cell(q_compact or '—', 20)}  {badge}".rstrip()
-            narrow = f"{cell(variant.display_name, 26)}  {badge}".rstrip()
+            badge = style_badge("默认", color=use_color) if is_default else ""
+            if show_quota:
+                q_styled = _style_quota_cell(q_compact, color=use_color)
+                wide = (
+                    f"{cell(variant.display_name, name_width)}  {cell(q_styled, quota_width)}"
+                    + (f"  {badge}" if badge else "")
+                ).rstrip()
+            else:
+                wide = (
+                    f"{cell(variant.display_name, name_width)}"
+                    + (f"  {badge}" if badge else "")
+                ).rstrip()
+            narrow = (
+                f"{cell(variant.display_name, narrow_name_w)}"
+                + (f"  {badge}" if badge else "")
+            ).rstrip()
+            meta_parts = [f"主题 {scheme}"]
+            if freshness:
+                meta_parts.append(freshness)
             detail_lines = [
-                f"{variant.slug}  ({variant.display_name})",
+                f"{style_bold(variant.display_name, color=use_color)}  {style_dim(variant.slug, color=use_color)}",
                 q_detail or f"路由：{route_cfg.label}",
-                f"主题：{scheme}" + (f" · {freshness}" if freshness else ""),
+                style_dim(" · ".join(meta_parts), color=use_color),
             ]
             short_effort = EFFORT_SHORT.get(variant.variant_label, variant.variant_label)
-            search_tokens = f"{variant.slug} {variant.display_name} {variant.family} {variant.variant_label} {short_effort}"
+            search_tokens = " ".join(
+                part
+                for part in (
+                    variant.slug,
+                    variant.display_name,
+                    variant.family,
+                    variant.variant_label,
+                    short_effort,
+                )
+                if part
+            )
             rows.append(
                 PickerRow(
                     key=f"slug:{variant.slug}",
@@ -669,13 +882,10 @@ def build_picker_page(
                 )
             )
     else:
-        name_width = min(22, max(16, *(len(f.name) for f in catalog.families)))
-        effort_width = 26
-        header_wide = f"{cell('模型家族', name_width)}  {cell('推理档位 (Ctrl+H/L)', effort_width)}  {cell('配额余量', 18)}"
-        header_narrow = f"{cell('模型家族', 20)}  {cell('档位', 10)}"
         default_variant = catalog.resolve_identifier(default_slug)
         default_family = default_variant.family if default_variant else catalog.families[0].name
-        for idx, family in enumerate(catalog.families, 1):
+        resolved_rows: list[tuple[ModelFamily, ModelVariant, str, str]] = []
+        for family in catalog.families:
             fam_key = f"{route_cfg.name}:{family.name}"
             preferred_label = efforts.get(fam_key, "")
             active_variant = family.variants[0]
@@ -689,31 +899,74 @@ def build_picker_page(
                     (v for v in family.variants if v.slug == family.default_variant_slug),
                     family.variants[0],
                 )
-            q_group = quota_group_for_model(active_variant.display_name)
-            q_compact, q_detail = (
-                format_quota_for_group(q_group, quota_snapshot, now=now)
-                if route_cfg.name == "plan"
-                else (route_cfg.label, f"按量计费 · GCP {route_cfg.project} ({route_cfg.location})")
+            q_compact, q_detail = _quota_for(active_variant.display_name)
+            resolved_rows.append((family, active_variant, q_compact, q_detail))
+
+        show_quota = route_cfg.name == "plan" and any(bool(item[2]) for item in resolved_rows)
+        quota_width = 16
+        if show_quota:
+            name_width = min(20, max(16, *(cell_width(f.name) for f in catalog.families)))
+            effort_width = 24
+            header_wide = (
+                f"{cell('模型家族', name_width)}  {cell('推理档位 (←/→)', effort_width)}  "
+                f"{cell('配额余量', quota_width)}  标记"
             )
-            badge = "默认" if family.name == default_family else ""
-            if badge:
+        else:
+            name_width = min(24, max(16, *(cell_width(f.name) for f in catalog.families)))
+            effort_width = 26
+            header_wide = f"{cell('模型家族', name_width)}  {cell('推理档位 (←/→)', effort_width)}  标记"
+        narrow_name_w = 18
+        narrow_effort_w = 10
+        header_narrow = f"{cell('模型家族', narrow_name_w)}  {cell('档位', narrow_effort_w)}  标记"
+
+        for idx, (family, active_variant, q_compact, q_detail) in enumerate(resolved_rows, 1):
+            is_default = family.name == default_family
+            if is_default:
                 default_index = idx
-            bar_wide = _format_effort_bar(family, active_variant.variant_label, wide=True)
-            bar_narrow = _format_effort_bar(family, active_variant.variant_label, wide=False)
-            wide = (
-                f"{cell(family.name, name_width)}  {cell(bar_wide, effort_width)}  "
-                f"{cell(q_compact or '—', 18)}" + (f"  {badge}" if badge else "")
-            ).rstrip()
+            badge = style_badge("默认", color=use_color) if is_default else ""
+            bar_wide = _format_effort_bar(
+                family,
+                active_variant.variant_label,
+                wide=True,
+                max_width=effort_width,
+                color=use_color,
+            )
+            bar_narrow = _format_effort_bar(
+                family,
+                active_variant.variant_label,
+                wide=False,
+                max_width=narrow_effort_w,
+                color=use_color,
+            )
+            if show_quota:
+                q_styled = _style_quota_cell(q_compact, color=use_color)
+                wide = (
+                    f"{cell(family.name, name_width)}  {cell(bar_wide, effort_width)}  "
+                    f"{cell(q_styled, quota_width)}" + (f"  {badge}" if badge else "")
+                ).rstrip()
+            else:
+                wide = (
+                    f"{cell(family.name, name_width)}  {cell(bar_wide, effort_width)}"
+                    + (f"  {badge}" if badge else "")
+                ).rstrip()
             narrow = (
-                f"{cell(family.name, 20)}  {cell(bar_narrow, 10)}" + (f"  {badge}" if badge else "")
+                f"{cell(family.name, narrow_name_w)}  {cell(bar_narrow, narrow_effort_w)}"
+                + (f"  {badge}" if badge else "")
             ).rstrip()
-            avail = " / ".join(v.variant_label for v in family.variants)
+
+            avail_short = " / ".join(
+                EFFORT_SHORT.get(v.variant_label, v.variant_label) for v in family.variants
+            )
+            meta_parts = [
+                f"可选：{avail_short}" if family.adjustable else "固定配置（不可调档）",
+                scheme,
+            ]
+            if freshness:
+                meta_parts.append(freshness)
             detail_lines = [
-                f"{active_variant.slug}  ({active_variant.display_name})",
-                (f"可选档位：{avail}（Ctrl+H/L 调节）" if family.adjustable else "固定配置（不可调档）"),
-                (q_detail or f"路由：{route_cfg.label}")
-                + f" · 主题 {scheme}"
-                + (f" · {freshness}" if freshness else ""),
+                f"{style_bold(active_variant.display_name, color=use_color)}  {style_dim(active_variant.slug, color=use_color)}",
+                q_detail or f"路由：{route_cfg.label}",
+                style_dim(" · ".join(meta_parts), color=use_color),
             ]
             search_tokens = " ".join([
                 family.name,
@@ -740,7 +993,8 @@ def build_picker_page(
         default_index=default_index,
         border_label=border_label,
         subtitle=subtitle,
-        ghost="输入名称或档位，如 neon xh / opus low",
+        subtitle_narrow=subtitle_narrow,
+        ghost="名称或档位，如 neon xh",
     )
 
 
@@ -763,7 +1017,6 @@ def _save_ui_state(state_file: Path, ui_state: dict[str, Any]) -> None:
     atomic_write_json(state_file, ui_state)
 
 
-_socket_client_binary = socket_client_binary
 _PickerServer = PickerServer
 
 
@@ -793,6 +1046,13 @@ class _PickerSession:
     def _route_cfg(self) -> RouteConfig:
         return self.routes.get(self.ui_state["route"]) or self.routes["plan"]
 
+    def _use_color(self) -> bool:
+        return color_enabled(self.env)
+
+    def _launcher_script(self) -> Path | None:
+        raw = self.ui_state.get("launcher_script")
+        return Path(raw) if isinstance(raw, str) and raw else None
+
     def _current_quota(self) -> dict[str, Any] | None:
         qpath = quota_snapshot_path(self.env)
         try:
@@ -815,7 +1075,9 @@ class _PickerSession:
             settings_model=self.ui_state.get("settings_model", ""),
             remembered_slug=self.ui_state.get("default_by_route", {}).get(route_cfg.name, ""),
             force_refresh=force_refresh,
-            allow_background_refresh=False,
+            allow_background_refresh=not force_refresh,
+            launcher_script=self._launcher_script(),
+            quiet=True,
         )
         self.catalogs[route_cfg.name] = catalog
         return catalog
@@ -831,20 +1093,22 @@ class _PickerSession:
             has_multiple_routes=len(self.routes) > 1,
             scheme=self.ui_state["scheme"],
             effort_lock=self.ui_state.get("effort_lock"),
+            color=self._use_color(),
         )
-        return page, format_records(page)
+        pad_width = int(self.ui_state.get("search_pad_width") or 320)
+        return page, format_records(page, search_pad_width=pad_width, color=self._use_color())
 
-    def _reload_action(self, *, view: str, records: str) -> str:
-        raw_records_file = self.ui_state.get("records_file")
-        if raw_records_file:
-            target = Path(raw_records_file)
-            tmp = target.with_suffix(".tmp")
-            tmp.write_text(records, encoding="utf-8")
-            os.replace(tmp, target)
-            return f"reload-sync(cat {shlex.quote(str(target))})"
-        helper_cmd = " ".join(shlex.quote(p) for p in self.ui_state["helper_command"])
-        state_q = shlex.quote(str(self.state_file))
-        return f"reload-sync({helper_cmd} render --state {state_q} --view {view})"
+    def _reload_action(
+        self,
+        *,
+        records: str,
+        pos: int | str | None = None,
+        border_label: str | None = None,
+        header: str | None = None,
+    ) -> str:
+        target = Path(self.ui_state["records_file"])
+        write_records_atomic(target, records)
+        return reload_action(target, pos=pos, border_label=border_label, header=header)
 
     def render(self, view: str | None = None) -> str:
         route_cfg = self._route_cfg()
@@ -856,6 +1120,16 @@ class _PickerSession:
     def refresh(self) -> str:
         route_cfg = self._route_cfg()
         catalog = self._catalog(route_cfg, force_refresh=True)
+        effort_lock = self.ui_state.get("effort_lock")
+        if effort_lock:
+            _apply_effort_lock(
+                catalog,
+                route_cfg.name,
+                self.ui_state["efforts"],
+                effort_lock,
+                overwrite_existing=False,
+            )
+            _save_ui_state(self.state_file, self.ui_state)
         view = "flat" if (
             Path(self.ui_state["manual_flat_flag"]).exists()
             or Path(self.ui_state["auto_flat_flag"]).exists()
@@ -888,64 +1162,105 @@ class _PickerSession:
                 family.variants[0],
             )
             idx = labels.index(default_v.variant_label)
-        next_label = labels[(idx + delta) % len(labels)]
+        next_idx = max(0, min(len(labels) - 1, idx + delta))
+        if next_idx == idx:
+            return ""
+        next_label = labels[next_idx]
         self.ui_state["efforts"][fam_key] = next_label
         _save_ui_state(self.state_file, self.ui_state)
-        Path(self.ui_state["next_pos_file"]).write_text(f"{pos}\n", encoding="utf-8")
         _, records = self._build_records(route_cfg=route_cfg, catalog=catalog, view="family")
-        return self._reload_action(view="family", records=records)
+        return self._reload_action(records=records, pos=pos)
+
+    def sync_query(self, key: str, pos: str, query: str) -> str:
+        del pos
+        manual_flag = Path(self.ui_state["manual_flat_flag"])
+        if manual_flag.exists():
+            return ""
+        auto_flag = Path(self.ui_state["auto_flat_flag"])
+        route_cfg = self._route_cfg()
+        catalog = self._catalog(route_cfg, force_refresh=False)
+        want_flat = _should_auto_flat(catalog, query)
+
+        q_norm = " ".join(query.strip().casefold().split())
+        suppressed = str(self.ui_state.get("suppress_auto_flat_query") or "")
+        if suppressed:
+            if q_norm and suppressed.startswith(q_norm):
+                want_flat = False
+            else:
+                self.ui_state["suppress_auto_flat_query"] = ""
+                _save_ui_state(self.state_file, self.ui_state)
+
+        currently_auto_flat = auto_flag.exists()
+        if want_flat and not currently_auto_flat:
+            auto_flag.write_text("1", encoding="utf-8")
+            self.ui_state["view"] = "flat"
+            _save_ui_state(self.state_file, self.ui_state)
+            label = Path(self.ui_state["flat_label_file"]).read_text(encoding="utf-8")
+            _, records = self._build_records(route_cfg=route_cfg, catalog=catalog, view="flat")
+            return self._reload_action(records=records, pos=1, border_label=label)
+
+        if not want_flat and currently_auto_flat:
+            auto_flag.unlink(missing_ok=True)
+            self.ui_state["view"] = "family"
+            _save_ui_state(self.state_file, self.ui_state)
+            label = Path(self.ui_state["family_label_file"]).read_text(encoding="utf-8")
+            page, records = self._build_records(route_cfg=route_cfg, catalog=catalog, view="family")
+            target_pos = page.default_index
+            if query.strip():
+                target_key = ""
+                if key.startswith("slug:"):
+                    variant = catalog.resolve_identifier(key.removeprefix("slug:"))
+                    if variant is not None:
+                        target_key = f"family:{variant.family}"
+                target_pos = _filtered_pos(page, target_key, query) if target_key else 1
+            return self._reload_action(records=records, pos=target_pos, border_label=label)
+
+        return ""
 
     def toggle_view(self, key: str, pos: str, query: str) -> str:
         del pos
         route_cfg = self._route_cfg()
         manual_flag = Path(self.ui_state["manual_flat_flag"])
         auto_flag = Path(self.ui_state["auto_flat_flag"])
-        next_pos_file = Path(self.ui_state["next_pos_file"])
+        currently_auto = auto_flag.exists() and not manual_flag.exists()
         currently_flat = manual_flag.exists() or auto_flag.exists()
         catalog = self._catalog(route_cfg, force_refresh=False)
         if currently_flat:
             manual_flag.unlink(missing_ok=True)
             auto_flag.unlink(missing_ok=True)
             self.ui_state["view"] = "family"
-            target_pos = 1
+            if currently_auto and query.strip():
+                self.ui_state["suppress_auto_flat_query"] = " ".join(query.strip().casefold().split())
+            else:
+                self.ui_state["suppress_auto_flat_query"] = ""
+            target_key = ""
             if key.startswith("slug:"):
                 v = catalog.resolve_identifier(key.removeprefix("slug:"))
                 if v is not None:
                     self.ui_state["efforts"][f"{route_cfg.name}:{v.family}"] = v.variant_label
-                    for idx, fam in enumerate(catalog.families, 1):
-                        if fam.name == v.family:
-                            target_pos = idx
-                            break
+                    target_key = f"family:{v.family}"
             _save_ui_state(self.state_file, self.ui_state)
-            if not query.strip():
-                next_pos_file.write_text(f"{target_pos}\n", encoding="utf-8")
-            else:
-                next_pos_file.unlink(missing_ok=True)
             label = Path(self.ui_state["family_label_file"]).read_text(encoding="utf-8")
-            _, records = self._build_records(route_cfg=route_cfg, catalog=catalog, view="family")
-            return self._reload_action(view="family", records=records) + f"+change-border-label({label})"
+            page, records = self._build_records(route_cfg=route_cfg, catalog=catalog, view="family")
+            target_pos = _filtered_pos(page, target_key, query) if target_key else (1 if query.strip() else page.default_index)
+            return self._reload_action(records=records, pos=target_pos, border_label=label)
 
         manual_flag.write_text("1", encoding="utf-8")
         auto_flag.unlink(missing_ok=True)
         self.ui_state["view"] = "flat"
-        target_pos = 1
+        self.ui_state["suppress_auto_flat_query"] = ""
+        target_key = ""
         if key.startswith("family:"):
             fam_name = key.removeprefix("family:")
             pref = self.ui_state["efforts"].get(f"{route_cfg.name}:{fam_name}", "")
             v = catalog.resolve_family_and_effort(fam_name, pref)
             if v is not None:
-                for idx, item in enumerate(catalog.variants, 1):
-                    if item.slug == v.slug:
-                        target_pos = idx
-                        break
+                target_key = f"slug:{v.slug}"
         _save_ui_state(self.state_file, self.ui_state)
-        if not query.strip():
-            next_pos_file.write_text(f"{target_pos}\n", encoding="utf-8")
-        else:
-            next_pos_file.unlink(missing_ok=True)
         label = Path(self.ui_state["flat_label_file"]).read_text(encoding="utf-8")
-        _, records = self._build_records(route_cfg=route_cfg, catalog=catalog, view="flat")
-        return self._reload_action(view="flat", records=records) + f"+change-border-label({label})"
+        page, records = self._build_records(route_cfg=route_cfg, catalog=catalog, view="flat")
+        target_pos = _filtered_pos(page, target_key, query) if target_key else (1 if query.strip() else page.default_index)
+        return self._reload_action(records=records, pos=target_pos, border_label=label)
 
     def toggle_route(self, query: str) -> str:
         route_cfg = self._route_cfg()
@@ -961,20 +1276,61 @@ class _PickerSession:
             or Path(self.ui_state["auto_flat_flag"]).exists()
         ) else "family"
         self.ui_state["view"] = view
-        _save_ui_state(self.state_file, self.ui_state)
         catalog = self._catalog(next_cfg, force_refresh=False)
+
+        effort_lock = self.ui_state.get("effort_lock")
+        applied_routes = set(self.ui_state.get("applied_lock_routes") or [])
+        if effort_lock and next_route not in applied_routes:
+            _apply_effort_lock(catalog, next_route, self.ui_state["efforts"], effort_lock, overwrite_existing=True)
+            applied_routes.add(next_route)
+            self.ui_state["applied_lock_routes"] = sorted(applied_routes)
+            default_slug = self.ui_state["default_by_route"].get(next_route, "")
+            resolved = catalog.resolve_identifier(default_slug) or catalog.variants[0]
+            locked = catalog.resolve_family_and_effort(resolved.family, _canonical_effort_lock(effort_lock))
+            if locked is not None:
+                self.ui_state["default_by_route"][next_route] = locked.slug
+
+        _save_ui_state(self.state_file, self.ui_state)
         page, records = self._build_records(route_cfg=next_cfg, catalog=catalog, view=view)
-        next_pos_file = Path(self.ui_state["next_pos_file"])
         if not query.strip():
-            next_pos_file.write_text(f"{page.default_index}\n", encoding="utf-8")
+            target_pos = page.default_index
         else:
-            next_pos_file.unlink(missing_ok=True)
+            default_key = page.rows[page.default_index - 1].key if page.rows else ""
+            target_pos = _filtered_pos(page, default_key, query) if default_key else 1
         label = (
             Path(self.ui_state["flat_label_file"]).read_text(encoding="utf-8")
             if view == "flat"
             else Path(self.ui_state["family_label_file"]).read_text(encoding="utf-8")
         )
-        return self._reload_action(view=view, records=records) + f"+change-border-label({label})"
+        columns = int(self.ui_state.get("columns") or WIDE_THRESHOLD)
+        is_narrow = columns < WIDE_THRESHOLD
+        status_header: str | None = None
+        if catalog.source == "stale-cache":
+            self.ui_state["custom_header_active"] = True
+            _save_ui_state(self.state_file, self.ui_state)
+            status_header = (
+                f"{next_cfg.label}：离线缓存（Ctrl+R 重试）"
+                if is_narrow
+                else f"{next_cfg.label}：在线刷新失败，继续使用缓存（Ctrl+R 重试）"
+            )
+        elif catalog.source == "fallback":
+            self.ui_state["custom_header_active"] = True
+            _save_ui_state(self.state_file, self.ui_state)
+            status_header = (
+                f"{next_cfg.label}：保底目录（Ctrl+R 同步）"
+                if is_narrow
+                else f"{next_cfg.label}：无法拉取目录，使用保底目录（Ctrl+R 同步）"
+            )
+        elif self.ui_state.get("custom_header_active"):
+            self.ui_state["custom_header_active"] = False
+            _save_ui_state(self.state_file, self.ui_state)
+            status_header = page.subtitle_narrow if is_narrow else page.subtitle
+        return self._reload_action(
+            records=records,
+            pos=target_pos,
+            border_label=label,
+            header=status_header,
+        )
 
     def dispatch(self, raw_line: str) -> str:
         parts = raw_line.rstrip("\r\n").split("\x1f")
@@ -989,6 +1345,11 @@ class _PickerSession:
         if action == "render":
             view = parts[1] if len(parts) > 1 and parts[1] else None
             return self.render(view)
+        if action == "sync-query":
+            key = parts[1] if len(parts) > 1 else ""
+            pos = parts[2] if len(parts) > 2 else "1"
+            query = parts[3] if len(parts) > 3 else ""
+            return self.sync_query(key, pos, query)
         if action == "toggle-view":
             key = parts[1] if len(parts) > 1 else ""
             pos = parts[2] if len(parts) > 2 else "1"
@@ -1028,6 +1389,12 @@ def handle_helper_command(argv: list[str]) -> int:
         pos = argv[argv.index("--pos") + 1] if "--pos" in argv else "1"
         sys.stdout.write(session.step(key, delta, pos))
         return 0
+    if action == "sync-query":
+        key = argv[argv.index("--key") + 1] if "--key" in argv else ""
+        pos = argv[argv.index("--pos") + 1] if "--pos" in argv else "1"
+        query = argv[argv.index("--query") + 1] if "--query" in argv else ""
+        sys.stdout.write(session.sync_query(key, pos, query))
+        return 0
     if action == "toggle-view":
         key = argv[argv.index("--key") + 1] if "--key" in argv else ""
         pos = argv[argv.index("--pos") + 1] if "--pos" in argv else "1"
@@ -1057,14 +1424,11 @@ def resolve_default_selection(
     settings_model = str(agy_settings.get("model") or "").strip()
     last_seen = str(picker_state.get("last_seen_settings_model") or "").strip()
 
-    # 1. Determine route priority: explicit flag > explicit env > session route > settings drift > remembered.
-    env_route = (env.get("AIPANE_AGY_ROUTE") or "").strip().lower()
+    # 1. Determine route priority: explicit flag > session route > settings drift > remembered.
     settings_changed = bool(settings_model and last_seen and settings_model != last_seen)
 
     if parsed.route and parsed.route in routes:
         route = parsed.route
-    elif env_route and env_route in routes and env.get("AIPANE_AUTO_RESUME") == "1":
-        route = env_route
     elif session_route and session_route in routes:
         route = session_route
     elif settings_changed:
@@ -1092,6 +1456,30 @@ def resolve_default_selection(
     if settings_model:
         return route, settings_model
     return route, ""
+
+
+def _build_footer_hints(*, has_multiple_routes: bool) -> dict[str, str]:
+    if has_multiple_routes:
+        return {
+            "empty_query_hint_wide": "↑/↓ · ←/→ 调档 · Ctrl+G 路线 · Ctrl+T 展开 · Ctrl+R 刷新 · Enter 启动",
+            "empty_query_hint_narrow": "↑/↓ 选 · ←/→ 调档 · Enter · Esc 取消",
+            "active_query_hint_wide": "↑/↓ 选 · ←/→ 调档 · Enter 启动 · Esc 清空 · Ctrl+C 取消",
+            "active_query_hint_narrow": "↑/↓ 选 · ←/→ 调档 · Esc 清空 · Enter",
+            "flat_empty_hint_wide": "↑/↓ 选 · Ctrl+G 路线 · Ctrl+R 刷新 · Enter 启动 · Esc 返回",
+            "flat_empty_hint_narrow": "↑/↓ 选 · Enter 启动 · Esc 返回",
+            "flat_active_hint_wide": "↑/↓ 选 · Enter 启动 · Esc 清空 · Ctrl+C 取消",
+            "flat_active_hint_narrow": "↑/↓ 选 · Esc 清空 · Enter 启动",
+        }
+    return {
+        "empty_query_hint_wide": "↑/↓ 选 · ←/→ 调档 · Ctrl+T 展开 · Ctrl+R 刷新 · Enter 启动 · Esc 取消",
+        "empty_query_hint_narrow": "↑/↓ 选 · ←/→ 调档 · Enter · Esc 取消",
+        "active_query_hint_wide": "↑/↓ 选 · ←/→ 调档 · Enter 启动 · Esc 清空 · Ctrl+C 取消",
+        "active_query_hint_narrow": "↑/↓ 选 · ←/→ 调档 · Esc 清空 · Enter",
+        "flat_empty_hint_wide": "↑/↓ 选 · Ctrl+T 返回 · Ctrl+R 刷新 · Enter 启动 · Esc 返回",
+        "flat_empty_hint_narrow": "↑/↓ 选 · Enter 启动 · Esc 返回",
+        "flat_active_hint_wide": "↑/↓ 选 · Enter 启动 · Esc 清空 · Ctrl+C 取消",
+        "flat_active_hint_narrow": "↑/↓ 选 · Esc 清空 · Enter 启动",
+    }
 
 
 def run_interactive_picker(
@@ -1131,22 +1519,26 @@ def run_interactive_picker(
         efforts[f"{route_cfg.name}:{resolved_initial.family}"] = resolved_initial.variant_label
 
     # If caller passed --effort without --model, pre-position every supporting family to that effort.
-    if effort_lock:
-        canonical_lock = EFFORT_ALIASES.get(effort_lock.strip().casefold(), effort_lock.strip().casefold())
-        for family in catalog.families:
-            for v in family.variants:
-                if v.effort == canonical_lock:
-                    efforts[f"{route_cfg.name}:{family.name}"] = v.variant_label
-                    break
+    applied_lock_routes: list[str] = []
+    canonical_lock = _canonical_effort_lock(effort_lock)
+    if canonical_lock:
+        _apply_effort_lock(catalog, route_cfg.name, efforts, canonical_lock, overwrite_existing=True)
+        applied_lock_routes.append(route_cfg.name)
         locked_initial = catalog.resolve_family_and_effort(resolved_initial.family, canonical_lock)
         if locked_initial is not None:
             resolved_initial = locked_initial
 
     default_by_route: dict[str, str] = {route_cfg.name: resolved_initial.slug}
+    known_catalogs: list[Catalog] = [catalog]
     for name in routes:
-        if name != route_cfg.name and isinstance(by_route, dict) and isinstance(by_route.get(name), str):
-            default_by_route[name] = by_route[name]
+        if name != route_cfg.name:
+            if isinstance(by_route, dict) and isinstance(by_route.get(name), str):
+                default_by_route[name] = by_route[name]
+            other_cached = load_cached_catalog(name, environment=base_env)
+            if other_cached is not None:
+                known_catalogs.append(other_cached)
 
+    use_color = color_enabled(base_env)
     quota = load_quota_snapshot(base_env)
     page = build_picker_page(
         catalog,
@@ -1158,7 +1550,11 @@ def run_interactive_picker(
         has_multiple_routes=len(routes) > 1,
         scheme=scheme,
         effort_lock=effort_lock,
+        color=use_color,
     )
+
+    columns = shutil.get_terminal_size().columns
+    search_pad_width = max(320, columns + 40)
 
     with tempfile.TemporaryDirectory(prefix="agyp-") as tmp:
         os.chmod(tmp, 0o700)
@@ -1168,10 +1564,8 @@ def run_interactive_picker(
         manual_flag = tmp_dir / "manual_flat.flag"
         family_label_file = tmp_dir / "label_family.txt"
         flat_label_file = tmp_dir / "label_flat.txt"
-        next_pos_file = tmp_dir / "next_pos.txt"
         records_file = tmp_dir / "r.dat"
         sock_path = tmp_dir / "s"
-        next_pos_file.write_text(f"{page.default_index}\n", encoding="utf-8")
         helper_command = (sys.executable, str(launcher_script), "--_picker-helper")
         ui_state: dict[str, Any] = {
             "route": route_cfg.name,
@@ -1179,15 +1573,20 @@ def run_interactive_picker(
             "efforts": efforts,
             "default_by_route": default_by_route,
             "binary": str(binary),
+            "launcher_script": str(launcher_script),
             "settings_model": settings_model,
             "scheme": scheme,
             "effort_lock": effort_lock,
+            "applied_lock_routes": applied_lock_routes,
+            "suppress_auto_flat_query": "",
+            "custom_header_active": False,
+            "columns": columns,
+            "search_pad_width": search_pad_width,
             "helper_command": list(helper_command),
             "auto_flat_flag": str(auto_flag),
             "manual_flat_flag": str(manual_flag),
             "family_label_file": str(family_label_file),
             "flat_label_file": str(flat_label_file),
-            "next_pos_file": str(next_pos_file),
             "records_file": str(records_file),
         }
         _write_label_files(ui_state, route_cfg)
@@ -1217,7 +1616,6 @@ def run_interactive_picker(
                 nxt = names[(names.index(text_state["route"]) + 1) % len(names)]
                 text_state["route"] = nxt
                 ui_state["route"] = nxt
-                _save_ui_state(state_file, ui_state)
                 nxt_cfg = routes[nxt]
                 nxt_cat = get_catalog_for_route(
                     binary,
@@ -1225,9 +1623,15 @@ def run_interactive_picker(
                     base_env=base_env,
                     settings_model=settings_model,
                     remembered_slug=default_by_route.get(nxt, ""),
-                    allow_background_refresh=False,
+                    allow_background_refresh=True,
+                    launcher_script=launcher_script,
                 )
+                if canonical_lock and nxt not in ui_state["applied_lock_routes"]:
+                    _apply_effort_lock(nxt_cat, nxt, ui_state["efforts"], canonical_lock, overwrite_existing=True)
+                    ui_state["applied_lock_routes"].append(nxt)
+                _save_ui_state(state_file, ui_state)
                 text_state["catalog"] = nxt_cat
+                session.catalogs[nxt] = nxt_cat
                 return build_picker_page(
                     nxt_cat,
                     route_cfg=nxt_cfg,
@@ -1238,6 +1642,7 @@ def run_interactive_picker(
                     has_multiple_routes=len(routes) > 1,
                     scheme=scheme,
                     effort_lock=effort_lock,
+                    color=use_color,
                 )
             if lowered == "r":
                 cur_cfg = routes[text_state["route"]]
@@ -1249,7 +1654,11 @@ def run_interactive_picker(
                     force_refresh=True,
                     allow_background_refresh=False,
                 )
+                if canonical_lock:
+                    _apply_effort_lock(refreshed, cur_cfg.name, ui_state["efforts"], canonical_lock, overwrite_existing=False)
+                    _save_ui_state(state_file, ui_state)
                 text_state["catalog"] = refreshed
+                session.catalogs[cur_cfg.name] = refreshed
                 return build_picker_page(
                     refreshed,
                     route_cfg=cur_cfg,
@@ -1260,6 +1669,7 @@ def run_interactive_picker(
                     has_multiple_routes=len(routes) > 1,
                     scheme=scheme,
                     effort_lock=effort_lock,
+                    color=use_color,
                 )
             tokens = lowered.split()
             if len(tokens) >= 2 or (len(tokens) == 1 and tokens[0] in EFFORT_ALIASES):
@@ -1267,7 +1677,10 @@ def run_interactive_picker(
                 matches = [
                     v for v in cur_cat.variants
                     if all(
-                        tok in f"{v.slug} {v.display_name} {EFFORT_SHORT.get(v.variant_label, v.variant_label)}".casefold()
+                        (
+                            tok in f"{v.slug} {v.display_name} {v.variant_label} {EFFORT_SHORT.get(v.variant_label, v.variant_label)}".casefold()
+                            or EFFORT_ALIASES.get(tok, tok) in f"{v.slug} {v.display_name} {v.variant_label}".casefold()
+                        )
                         for tok in tokens
                     )
                 ]
@@ -1275,7 +1688,13 @@ def run_interactive_picker(
                     return f"slug:{matches[0].slug}"
             return None
 
-        extra_text = "g 切路由 · r 同步" if len(routes) > 1 else "r 同步"
+        extra_text = (
+            "名称 档位(如 neon low) · g 切路由 · r 同步"
+            if len(routes) > 1
+            else "名称 档位(如 neon low) · r 同步"
+        )
+        footer_hints = _build_footer_hints(has_multiple_routes=len(routes) > 1)
+        auto_flat_tokens = _collect_auto_flat_tokens(known_catalogs)
         with _PickerServer(session, sock_path, env=base_env) as server:
             bindings = DynamicBindings(
                 helper_command=helper_command,
@@ -1284,13 +1703,16 @@ def run_interactive_picker(
                 manual_flat_flag=manual_flag,
                 family_label_file=family_label_file,
                 flat_label_file=flat_label_file,
-                next_pos_file=next_pos_file,
+                next_pos_file=None,
                 socket_path=server.socket_path,
                 nc_executable=server.nc_executable,
                 allow_step=True,
                 allow_view_toggle=True,
                 allow_route_toggle=len(routes) > 1,
                 allow_refresh=True,
+                auto_flat_tokens=auto_flat_tokens,
+                use_query_view_sync=True,
+                **footer_hints,
             )
             selected_key = select(
                 page,
@@ -1298,20 +1720,22 @@ def run_interactive_picker(
                 text_resolver=text_resolver,
                 extra_text_prompt=extra_text,
             )
+            used_socket = server.socket_path is not None
         final_ui = _load_ui_state(state_file)
 
     final_route_cfg = routes.get(final_ui["route"]) or route_cfg
-    final_catalog = (
-        catalog
-        if final_route_cfg.name == route_cfg.name and load_cached_catalog(route_cfg.name, environment=base_env) is None
-        else get_catalog_for_route(
+    if used_socket and final_route_cfg.name in session.catalogs:
+        final_catalog = session.catalogs[final_route_cfg.name]
+    elif final_route_cfg.name == route_cfg.name and load_cached_catalog(route_cfg.name, environment=base_env) is None:
+        final_catalog = catalog
+    else:
+        final_catalog = get_catalog_for_route(
             binary,
             final_route_cfg,
             base_env=base_env,
             settings_model=settings_model,
             allow_background_refresh=False,
         )
-    )
     if selected_key.startswith("slug:"):
         chosen = final_catalog.resolve_identifier(selected_key.removeprefix("slug:"))
         if chosen is None:
