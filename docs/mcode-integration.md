@@ -5,10 +5,14 @@ MiniMax Code and Codex. `AIPANE_MCODE_LAUNCH_CMD` overrides the default `mcode`
 command. Single-tool arguments are passed through, for example
 `ai m --model minimax/MiniMax-M4`.
 
-Interactive TUI runs follow MiniMax Code's own permission policy (`permissionMode: auto`
-by default, configurable via `/permission` or `~/.minimax/config.yaml`); the TUI
-does not accept a `--permission` CLI flag (`--permission` applies only to
-`mcode exec`).
+Interactive TUI runs do not accept a `--permission` CLI flag (`--permission` applies
+only to `mcode exec`) and default to `permissionMode: auto`. For unattended parity
+with the other 7 `ai` launchers, set top-level `permissionMode: bypassPermissions` in
+`~/.minimax/config.yaml` (or run `/permission full` in the TUI): this keeps built-in
+`rm -rf /`/`~` and `mavis-trash` safety guards plus `ask_user` prompts intact, and
+`aipane-cold-critique`'s `mcode exec --permission smart` overrides it cleanly per
+invocation. Avoid `permissionMode: off`, which is incompatible with the TUI status bar
+and `/permission` picker in `mcode` 0.8.4.
 
 `mcode --session <id>` requires an already-existing session, so `aipane` does
 not pre-allocate launch-time session IDs for `m`. Manual resume (`air m`) runs

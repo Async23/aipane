@@ -131,6 +131,7 @@ For optional pre-launch model pickers, see
 [Claude Code model picker](docs/claude-model-picker.md),
 [Antigravity CLI](docs/antigravity-integration.md), and
 [Pi model & thinking picker](docs/pi-model-picker.md).
+MiniMax Code's TUI has no CLI permission flag and defaults to `auto`; for unattended parity, set `permissionMode: bypassPermissions` in `~/.minimax/config.yaml` (see [MiniMax Code integration](docs/mcode-integration.md)).
 
 ## `ai` Launcher
 
