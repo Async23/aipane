@@ -4,7 +4,7 @@
 
 ## Context
 
-`aipane` orchestrates 7 coding-agent CLIs whose native session logs live in heterogeneous formats (plain JSONL, concatenated `.zstd` frames for dsh-TUI, per-workspace directories, and nested subagent files). Cross-agent handoffs and historical lookup require three orthogonal operations: exact session-ID export, recent metadata listing, and content search.
+`aipane` orchestrates 8 coding-agent CLIs whose native session logs live in heterogeneous formats (plain JSONL, concatenated `.zstd` frames for dsh-TUI, SQLite metadata paired with dated JSONL transcripts for MiniMax Code, per-workspace directories, and nested subagent files). Cross-agent handoffs and historical lookup require three orthogonal operations: exact session-ID export, recent metadata listing, and content search.
 
 ## Decision
 

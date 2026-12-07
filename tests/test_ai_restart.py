@@ -1434,6 +1434,57 @@ class AiRestartTests(unittest.TestCase):
         ).stdout.strip()
         self.assertEqual(marker, "codex")
 
+    def test_mcode_node_process_title_is_verified_and_duplicate_session_rejected(self):
+        sid = "mvs_0123456789abcdef0123456789abcdef"
+        node_bin = shutil.which("node")
+        if node_bin:
+            script = self.tmp / "fake-mcode.js"
+            script.write_text(
+                'process.title = "minimax-code"; setInterval(() => {}, 1000);\n',
+                encoding="utf-8",
+            )
+            launch_cmd = shlex.join([node_bin, str(script), "--session", sid])
+        else:
+            source = self.tmp / "minimax-code.c"
+            source.write_text(
+                "#include <unistd.h>\nint main(void) { sleep(120); return 0; }\n",
+                encoding="utf-8",
+            )
+            binary = self.tmp / "minimax-code"
+            subprocess.run(["cc", str(source), "-o", str(binary)], check=True, capture_output=True, text=True)
+            launch_cmd = shlex.join([str(binary), "--session", sid])
+
+        self.extra_environment = {
+            "TEST_TOOL": "mcode",
+            "TEST_SID": sid,
+            "TEST_AGENT_COMMAND": launch_cmd,
+            "MINIMAX_DATA_DIR": str(self.tmp / "minimax-data"),
+            "AI_RESTORE_VERIFY_TIMEOUT": "3",
+        }
+        result = self.run_restart("--yes", "--force")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("verified 1 AI pane(s) resumed", result.stdout)
+        self.assertEqual(
+            json.loads((self.tmp / "aipane-state/restore-pending.json").read_text())["items"],
+            [],
+        )
+        registry = self.tmp / "aipane-state/registry.jsonl"
+        binding = json.loads(registry.read_text().splitlines()[-1])
+        self.assertEqual((binding["pane"], binding["tool"], binding["sid"]), (self.pane_id, "m", sid))
+
+        # Two panes requesting the same mcode session must be rejected before respawn.
+        second = self.tmux(
+            "split-window", "-d", "-P", "-F",
+            "#{session_name}:#{window_index}.#{pane_index}",
+            "-t", self.target, "sleep 120",
+        ).stdout.strip()
+        self.extra_environment["TEST_SECOND_TARGET"] = second
+        before = self.tmux("list-panes", "-a", "-F", "#{pane_id}:#{pane_pid}").stdout
+        duplicate = self.run_restart("--yes", "--force")
+        self.assertNotEqual(duplicate.returncode, 0, duplicate.stdout)
+        self.assertIn("session conflict", duplicate.stderr)
+        self.assertEqual(self.tmux("list-panes", "-a", "-F", "#{pane_id}:#{pane_pid}").stdout, before)
+
 
 if __name__ == "__main__":
     unittest.main()

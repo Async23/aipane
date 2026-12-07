@@ -44,10 +44,10 @@ git clone https://github.com/Async23/aipane.git ~/.aipane
 source ~/.zshrc
 ```
 
-Try zero-index session discovery across all 7 coding CLIs and preview orphan process cleanup right away:
+Try zero-index session discovery across all 8 coding CLIs and preview orphan process cleanup right away:
 
 ```bash
-aipane-sessions list --limit 10   # list recent Claude/Codex/dsh/Grok/Pi/Kimi/Antigravity sessions
+aipane-sessions list --limit 10   # list recent Claude/Codex/dsh/Grok/Pi/Kimi/Antigravity/MCode sessions
 killmcp --dry-run                 # preview stale/orphaned MCP helper processes
 killrod --dry-run                 # preview leftover Rod & Playwright headless Chromium processes
 ai cxp --layout main-left         # split 3 panes: Claude Code + Codex + Pi
@@ -67,12 +67,12 @@ Add `Cmd` key chords, per-pane input broadcast, multi-line wrapped window tabs w
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg" />
-  <img alt="aipane systems architecture: 7 AI CLIs, lifecycle and runtime evidence adapters, orchestration, crash-safe recovery, zero-index session lookup, and hygiene/skills" src="docs/assets/architecture-light.svg" width="100%" />
+  <img alt="aipane systems architecture: 8 AI CLIs, lifecycle and runtime evidence adapters, orchestration, crash-safe recovery, zero-index session lookup, and hygiene/skills" src="docs/assets/architecture-light.svg" width="100%" />
 </picture>
 
-- **Evidence-backed activity state ([`lib/agent_activity.py`](lib/agent_activity.py), [`integrations/`](integrations/README.md))**: separates fast tmux UI markers from authoritative runtime evidence across 7 heterogeneous CLIs (`busy` / `idle` / `unknown`), updating projections only on explicit reconcile/repair paths.
+- **Evidence-backed activity state ([`lib/agent_activity.py`](lib/agent_activity.py), [`integrations/`](integrations/README.md))**: separates fast tmux UI markers from authoritative runtime evidence across 8 heterogeneous CLIs (`busy` / `idle` / `unknown`), updating projections only on explicit reconcile/repair paths.
 - **Crash-safe restart & single-writer guards ([`lib/recovery_plan.py`](lib/recovery_plan.py), [`docs/recovery-runtime.md`](docs/recovery-runtime.md))**: seals destructive pane restarts into versioned, digest-protected plans, persists recovery intent before pane replacement, enforces pane/socket guards and single-writer session uniqueness, and supports immutable runtime releases with atomic `current`/`previous` rollback (`bin/aipane-release`).
-- **Zero-index cross-agent session CLI & standalone Skills ([`bin/aipane-sessions`](bin/aipane-sessions), [`skills/`](skills/README.md))**: queries local transcripts across all 7 coding agents without a background indexer, paired with 7 standalone Chinese workflow skills installable via `npx skills add`.
+- **Zero-index cross-agent session CLI & standalone Skills ([`bin/aipane-sessions`](bin/aipane-sessions), [`skills/`](skills/README.md))**: queries local transcripts across all 8 coding agents without a background indexer, paired with 7 standalone Chinese workflow skills installable via `npx skills add`.
 - **Contract & live-tmux verification ([`tests/`](tests/))**: automated Python, shell, and Node test suites covering activity contracts, sealed recovery plans, retry/pending-intent state machines, release rollback, and live isolated tmux sessions.
 
 ## Features
@@ -80,7 +80,7 @@ Add `Cmd` key chords, per-pane input broadcast, multi-line wrapped window tabs w
 | Command / surface | Description |
 |---|---|
 | `ai [--new\|-n] [--layout\|-l <layout>] <tools_string> [tool_args...]` | Launch one AI CLI directly or orchestrate multiple CLIs in tmux panes |
-| `aipane-sessions <list\|find\|read\|yank>` | Query, search, export, or copy local sessions across 7 AI CLIs with zero background indexers |
+| `aipane-sessions <list\|find\|read\|yank>` | Query, search, export, or copy local sessions across 8 AI CLIs with zero background indexers |
 | `killmcp [options]` | Clean up stale detached/orphaned MCP helper processes |
 | `killrod [options]` | Force-clean matching Rod/Leakless browser processes and Playwright `chrome-headless-shell` processes |
 | Optional Ghostty + tmux workstation | Cmd↔tmux key bridge, per-pane broadcast, multi-line window list, `Cmd+Opt+P` session picker (not loaded by `init.zsh`) |
@@ -94,7 +94,7 @@ Add `Cmd` key chords, per-pane input broadcast, multi-line wrapped window tabs w
 - macOS and zsh (for `init.zsh` and workstation scripts; standalone `skills/` work on any OS)
 - `~/.local/bin` on `PATH` for CLI helpers linked by `./install.sh`
 - tmux for multi-tool `ai` launches, or whenever `--new`/`--layout` is used (`fzf` for interactive workstation popups)
-- Whichever AI CLIs you actually use: Claude Code (`claude`), Codex (`codex`), dsh-TUI (`dsh-tui`), Grok (`grok`), Pi (`pi`), Kimi Code (`kimi`), or Antigravity CLI (`agy`)
+- Whichever AI CLIs you actually use: Claude Code (`claude`), Codex (`codex`), dsh-TUI (`dsh-tui`), Grok (`grok`), Pi (`pi`), Kimi Code (`kimi`), Antigravity CLI (`agy`), or MiniMax Code (`mcode`)
 
 Single-tool calls such as `ai x` run in the current shell and do not require tmux unless `--new` or `--layout` is supplied.
 
@@ -121,6 +121,7 @@ export AIPANE_GROK_LAUNCH_CMD="grok --always-approve"
 export AIPANE_PI_LAUNCH_CMD="pi"
 export AIPANE_KIMI_LAUNCH_CMD="kimi --auto"
 export AIPANE_AGY_LAUNCH_CMD="agy"
+export AIPANE_MCODE_LAUNCH_CMD="mcode"
 ```
 
 `ai --help` displays the effective launcher commands after these overrides are loaded.
@@ -144,6 +145,7 @@ Tool keys and default commands:
 | `p` | Pi | `pi` |
 | `k` | Kimi Code | `kimi --auto` |
 | `a` | Antigravity CLI | `agy` |
+| `m` | MiniMax Code | `mcode` |
 
 Examples:
 
@@ -163,9 +165,9 @@ ai cc                                     # duplicate keys launch duplicate tool
 
 To enable the optional `air` command, run `ln -s "$AIPANE_ROOT/bin/aipane-resume" ~/.local/bin/air`
 after loading `init.zsh`. Use `air x` to choose a Codex session or `air d <session-id>` to
-resume a specific dsh session. All seven tool keys use the same syntax and launcher settings.
+resume a specific dsh session. All eight tool keys use the same syntax and launcher settings.
 dsh, Grok and Antigravity list local CLI sessions for the current directory. The other
-four tools open their native session pickers.
+five tools open their native session pickers (`air m` opens `mcode --session`).
 
 Available layouts:
 
@@ -248,7 +250,7 @@ If Ghostty is already running, reload config with **Cmd+Shift+,** (`reload_confi
 
 - **In-place crash-safe restart (`ai-restart`)**: preview, recovery records, and immutable runtime snapshots (`bin/aipane-release`) are documented in [`docs/recovery-runtime.md`](docs/recovery-runtime.md).
 - **macOS completion notifications**: native per-agent notifier bundles, click-to-focus tmux pane routing, and sound overrides are indexed in [`docs/agent-notifications.md`](docs/agent-notifications.md).
-- **dsh-TUI, Antigravity & Pi adapters**: activity, exact session recovery, pre-launch model pickers, and notification setup are documented in [`docs/dsh-integration.md`](docs/dsh-integration.md), [`docs/antigravity-integration.md`](docs/antigravity-integration.md), and [`docs/pi-model-picker.md`](docs/pi-model-picker.md).
+- **dsh-TUI, Antigravity, MiniMax Code & Pi adapters**: activity, exact session recovery, pre-launch model pickers, and notification setup are documented in [`docs/dsh-integration.md`](docs/dsh-integration.md), [`docs/antigravity-integration.md`](docs/antigravity-integration.md), [`docs/mcode-integration.md`](docs/mcode-integration.md), and [`docs/pi-model-picker.md`](docs/pi-model-picker.md).
 
 ## Process Cleanup
 
@@ -311,7 +313,7 @@ See [skills/README.md](skills/README.md) for the complete catalog, per-skill dep
 ├── cmd/                     # ai/pane and kill* zsh commands
 ├── bin/                     # aipane-*, ai-restart, and tmux-* executables
 ├── conf/                    # optional Ghostty + tmux fragments (not sourced by init.zsh)
-├── integrations/            # lifecycle & notification adapters across 7 AI CLIs
+├── integrations/            # lifecycle & notification adapters across 8 AI CLIs
 ├── skills/                  # aipane-* Agent Skills (see skills/README.md)
 ├── scripts/                 # reproducible synthetic SVG & demo GIF generator
 ├── docs/                    # workstation guide, cheatsheet, recovery runtime, assets & ADRs

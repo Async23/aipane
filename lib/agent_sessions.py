@@ -1,7 +1,7 @@
-"""Zero-index local session discovery, search, and lossless export for 7 AI CLIs.
+"""Zero-index local session discovery, search, and lossless export for 8 AI CLIs.
 
 Supported agents (aligned with aipane/integrations):
-  claude, codex, dsh, grok, pi, kimi, antigravity (alias: agy)
+  claude, codex, dsh, grok, pi, kimi, antigravity (alias: agy), mcode (alias: minimax, minimax-code)
 
 Primitives:
   list  - Metadata / recency listing pruned by agent + mtime window
@@ -19,12 +19,14 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
 import urllib.parse
 import uuid
 from collections import deque
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Mapping
@@ -35,7 +37,7 @@ if _LIB_DIR not in sys.path:
 
 import codex_sessions  # noqa: E402
 
-ALL_AGENTS = ("claude", "codex", "dsh", "grok", "pi", "kimi", "antigravity")
+ALL_AGENTS = ("claude", "codex", "dsh", "grok", "pi", "kimi", "antigravity", "mcode")
 AGENT_ALIASES = {
     "agy": "antigravity",
     "antigravity-cli": "antigravity",
@@ -44,9 +46,19 @@ AGENT_ALIASES = {
     "claude_code": "claude",
     "dsh-tui": "dsh",
     "kimi-code": "kimi",
+    "m": "mcode",
+    "minimax": "mcode",
+    "minimax-code": "mcode",
     "pi_agent": "pi",
     "pi-agent": "pi",
 }
+MCODE_SYSTEM_REMINDER_RE = re.compile(
+    r"<(?:system-reminder|background-task-finished)\b[^>]*>.*?</(?:system-reminder|background-task-finished)>",
+    re.S | re.I,
+)
+MCODE_PTC_PREAMBLE_RE = re.compile(
+    r"^\s*PTC is enabled for this turn\.[^\n]*(?:\r?\n)*"
+)
 UUID_RE = re.compile(
     r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
 )
@@ -247,6 +259,233 @@ def _codex_home(
     return (h / ".codex").expanduser()
 
 
+def _mcode_home(
+    home: Path | None = None,
+    *,
+    environment: Mapping[str, str] | None = None,
+) -> Path:
+    env = os.environ if environment is None else environment
+    for key in ("MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"):
+        val = env.get(key)
+        if val and val.strip():
+            return Path(val.strip()).expanduser()
+    h = home or Path(env.get("HOME") or str(Path.home()))
+    return (h / ".minimax").expanduser()
+
+
+def _mcode_data_root_from_path(path: Path) -> Path | None:
+    cur = path.parent
+    for _ in range(10):
+        if cur.name == "sessions" and cur.parent.name == "v2":
+            return cur.parent.parent
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def _load_mcode_sqlite_sessions(data_root: Path) -> dict[str, dict[str, Any]]:
+    db_path = data_root / "v2" / "sqlite" / "runtime-state.sqlite"
+    if not db_path.is_file():
+        return {}
+    wanted = (
+        "session_id",
+        "workspace_dir",
+        "project_workspace_dir",
+        "title",
+        "created_at_ms",
+        "updated_at_ms",
+        "status",
+        "archived",
+        "visibility",
+        "session_kind",
+        "parent_session_id",
+        "history_relative_dir",
+    )
+    try:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as conn:
+            table_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(local_runtime_sessions)").fetchall()
+            }
+            cols = [c for c in wanted if c in table_cols]
+            if "session_id" not in cols:
+                return {}
+            rows = conn.execute(
+                f"SELECT {', '.join(cols)} FROM local_runtime_sessions"
+            ).fetchall()
+    except (sqlite3.Error, OSError, ValueError):
+        return {}
+
+    out: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        item = {col: row[i] for i, col in enumerate(cols)}
+        sid = item.get("session_id")
+        if isinstance(sid, str) and sid.strip():
+            out[sid.strip()] = item
+    return out
+
+
+def _mcode_subagent_info(sid: str, row: dict[str, Any] | None) -> tuple[bool, str | None]:
+    if not isinstance(row, dict):
+        return False, None
+    kind = str(row.get("session_kind") or "").strip().lower()
+    raw_parent = row.get("parent_session_id")
+    parent_sid = raw_parent.strip() if isinstance(raw_parent, str) and raw_parent.strip() else None
+    if parent_sid == sid:
+        parent_sid = None
+    is_sub = kind in ("task", "peek") or bool(parent_sid)
+    return is_sub, parent_sid
+
+
+def _mcode_session_id_from_dir(sdir: Path) -> str:
+    manifest = sdir / "manifest.json"
+    if manifest.is_file():
+        try:
+            obj = json.loads(manifest.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(obj, dict):
+                sid = obj.get("sessionId")
+                if isinstance(sid, str) and sid.strip():
+                    return sid.strip()
+        except (OSError, ValueError):
+            pass
+    dname = sdir.name
+    marker = "-session_"
+    if marker in dname:
+        enc = dname.split(marker, 1)[1]
+        if enc:
+            try:
+                pad = "=" * ((4 - len(enc) % 4) % 4)
+                decoded = base64.urlsafe_b64decode((enc + pad).encode("ascii")).decode("utf-8")
+                if decoded and "/" not in decoded and "\x00" not in decoded and decoded.isprintable():
+                    return decoded
+            except Exception:
+                pass
+    return dname
+
+
+def _slice_utf16_range(text: str, start: Any, end: Any) -> str | None:
+    if (
+        not isinstance(start, int)
+        or isinstance(start, bool)
+        or not isinstance(end, int)
+        or isinstance(end, bool)
+        or start < 0
+        or end < start
+    ):
+        return None
+    encoded = text.encode("utf-16-le")
+    total_units = len(encoded) // 2
+    if end > total_units:
+        return None
+    if start == end:
+        return ""
+    return encoded[start * 2 : end * 2].decode("utf-16-le", errors="replace")
+
+
+def _extract_mcode_user_text(msg: dict[str, Any]) -> str:
+    genuine = msg.get("genuineUserQueryText")
+    if isinstance(genuine, str) and genuine.strip():
+        return genuine
+    content = msg.get("content")
+    if isinstance(content, str):
+        raw_text = content
+    elif isinstance(content, list):
+        text_parts = [
+            item["text"]
+            for item in content
+            if isinstance(item, dict)
+            and item.get("type") == "text"
+            and isinstance(item.get("text"), str)
+        ]
+        raw_text = "\n".join(text_parts) if text_parts else extract_text_from_content(content)
+    elif isinstance(content, dict):
+        raw_text = extract_text_from_content(content)
+    else:
+        raw_text = ""
+    if not raw_text:
+        return ""
+    ctr = msg.get("canonicalTextRange")
+    if isinstance(ctr, dict):
+        sliced = _slice_utf16_range(raw_text, ctr.get("startOffset"), ctr.get("endOffset"))
+        if sliced is not None:
+            return sliced
+    stripped = MCODE_SYSTEM_REMINDER_RE.sub("", raw_text)
+    stripped = MCODE_PTC_PREAMBLE_RE.sub("", stripped)
+    return stripped.strip()
+
+
+def _extract_mcode_assistant_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        if content.get("type") == "text" and isinstance(content.get("text"), str):
+            return content["text"]
+        return ""
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif (
+                isinstance(item, dict)
+                and item.get("type") == "text"
+                and isinstance(item.get("text"), str)
+            ):
+                parts.append(item["text"])
+        return "\n".join(parts)
+    return ""
+
+
+def _mcode_sqlite_preview(session_id: str, transcript_path: Path) -> str:
+    data_root = _mcode_data_root_from_path(transcript_path)
+    if data_root is None:
+        return ""
+    db_path = data_root / "v2" / "sqlite" / "runtime-state.sqlite"
+    if not db_path.is_file():
+        return ""
+    try:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as conn:
+            msg_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(local_runtime_message_rows)").fetchall()
+            }
+            if {"session_id", "role", "data_json"}.issubset(msg_cols):
+                order_col = "created_at_ms ASC, id ASC" if {"created_at_ms", "id"}.issubset(msg_cols) else "rowid ASC"
+                rows = conn.execute(
+                    f"SELECT data_json FROM local_runtime_message_rows "
+                    f"WHERE session_id = ? AND role = 'user' ORDER BY {order_col} LIMIT 10",
+                    (session_id,),
+                ).fetchall()
+                for (raw_json,) in rows:
+                    if not isinstance(raw_json, str) or not raw_json.strip():
+                        continue
+                    try:
+                        obj = json.loads(raw_json)
+                    except ValueError:
+                        continue
+                    if isinstance(obj, dict):
+                        msg_content = obj.get("msg_content")
+                        if isinstance(msg_content, str) and msg_content.strip() and not is_noise_user_text(msg_content):
+                            return clean_preview(msg_content)
+            sess_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(local_runtime_sessions)").fetchall()
+            }
+            if {"session_id", "title"}.issubset(sess_cols):
+                row = conn.execute(
+                    "SELECT title FROM local_runtime_sessions WHERE session_id = ? LIMIT 1",
+                    (session_id,),
+                ).fetchone()
+                if row and isinstance(row[0], str) and row[0].strip():
+                    return clean_preview(row[0])
+    except (sqlite3.Error, OSError, ValueError):
+        return ""
+    return ""
+
+
 def _pi_encoded_cwd_name(cwd: Path) -> str:
     resolved = str(cwd.resolve())
     return "--" + re.sub(r"[/\\:]", "-", re.sub(r"^[/\\]", "", resolved)) + "--"
@@ -369,6 +608,9 @@ def agent_roots(
                     seen.add(p)
                     roots.append((p, {}))
         return roots
+    if agent == "mcode":
+        base = _mcode_home(home, environment=environment)
+        return [(base / "v2" / "sessions", {"data_root": base})]
     return []
 
 
@@ -635,6 +877,66 @@ def discover_agent_files(
                             break
                 found.append(
                     SessionFile("kimi", sid, p, st.st_mtime, st.st_size, is_sub, parent_sid)
+                )
+
+    elif agent == "mcode":
+        for root, meta_info in agent_roots("mcode", home, environment=environment):
+            data_root = meta_info.get("data_root")
+            if not isinstance(data_root, Path):
+                data_root = root.parent.parent
+            sqlite_rows = _load_mcode_sqlite_sessions(data_root)
+            seen_mcode_keys: set[tuple[Path, int, int]] = set()
+            if not root.is_dir():
+                continue
+            try:
+                root_resolved = root.resolve()
+            except OSError:
+                root_resolved = root
+            for sid, row in sqlite_rows.items():
+                rel = row.get("history_relative_dir")
+                if not isinstance(rel, str) or not rel.strip():
+                    continue
+                rel_path = Path(rel.strip())
+                if rel_path.is_absolute() or ".." in rel_path.parts:
+                    continue
+                cand = root / rel_path / "messages.jsonl"
+                try:
+                    if not cand.is_file():
+                        continue
+                    cand_resolved = cand.resolve()
+                    try:
+                        within = cand_resolved.is_relative_to(root_resolved)
+                    except (ValueError, AttributeError):
+                        within = str(cand_resolved).startswith(str(root_resolved) + os.sep)
+                    if not within:
+                        continue
+                    st = cand.stat()
+                except OSError:
+                    continue
+                pkey = _meta_cache_key(cand)
+                if pkey in seen_mcode_keys:
+                    continue
+                seen_mcode_keys.add(pkey)
+                is_sub, parent_sid = _mcode_subagent_info(sid, row)
+                found.append(
+                    SessionFile("mcode", sid, cand, st.st_mtime, st.st_size, is_sub, parent_sid)
+                )
+            for p in root.rglob("messages.jsonl"):
+                try:
+                    if not p.is_file():
+                        continue
+                    st = p.stat()
+                except OSError:
+                    continue
+                pkey = _meta_cache_key(p)
+                if pkey in seen_mcode_keys:
+                    continue
+                seen_mcode_keys.add(pkey)
+                sid = _mcode_session_id_from_dir(p.parent)
+                row = sqlite_rows.get(sid)
+                is_sub, parent_sid = _mcode_subagent_info(sid, row)
+                found.append(
+                    SessionFile("mcode", sid, p, st.st_mtime, st.st_size, is_sub, parent_sid)
                 )
 
     return _dedup_session_files(found)
@@ -934,9 +1236,15 @@ def extract_preview(
                     text = extract_text_from_content(msg.get("content"))
             elif rec.get("role") == "user":
                 text = extract_text_from_content(rec.get("content"))
+        elif sf.agent == "mcode":
+            msg = rec.get("message")
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                text = _extract_mcode_user_text(msg)
 
         if text and not is_noise_user_text(text):
             return clean_preview(text)
+    if sf.agent == "mcode":
+        return _mcode_sqlite_preview(sf.session_id, sf.path)
     return ""
 
 
@@ -1400,6 +1708,27 @@ def resolve_session_sources(
             ) and sf.path not in seen_paths:
                 result.append(sf)
                 seen_paths.add(sf.path)
+
+    elif target_agent == "mcode":
+        parent_map: dict[str, list[SessionFile]] = {}
+        for sf in all_agent_files:
+            if sf.path in seen_paths or _path_cache_key(sf.path) in seen_paths:
+                continue
+            if sf.parent_id:
+                parent_map.setdefault(sf.parent_id, []).append(sf)
+        queue = [m.session_id for m in matches]
+        visited_sids = set(queue)
+        while queue:
+            cur = queue.pop(0)
+            for child in sorted(parent_map.get(cur, []), key=lambda s: (s.mtime, str(s.path))):
+                ck = _path_cache_key(child.path)
+                if child.path not in seen_paths and ck not in seen_paths:
+                    result.append(child)
+                    seen_paths.add(child.path)
+                    seen_paths.add(ck)
+                    if child.session_id not in visited_sids:
+                        visited_sids.add(child.session_id)
+                        queue.append(child.session_id)
 
     return result
 
@@ -2769,6 +3098,55 @@ def _parse_timeline_events_with_stats(
                             }
                         )
 
+        elif agent == "mcode":
+            msg = rec.get("message")
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if role not in ("user", "assistant"):
+                continue
+            if not ts:
+                msg_ts = msg.get("timestamp")
+                if isinstance(msg_ts, (int, float)):
+                    sec = msg_ts / 1000.0 if msg_ts > 1e12 else float(msg_ts)
+                    ts = iso_local(sec)
+                elif isinstance(msg_ts, str):
+                    ts = msg_ts
+            if role == "user":
+                txt = _extract_mcode_user_text(msg)
+                if txt.strip() and not is_noise_user_text(txt):
+                    events.append(
+                        {
+                            "line": idx,
+                            "ts": ts,
+                            "kind": "user",
+                            "text": fmt(txt),
+                        }
+                    )
+            elif role == "assistant":
+                content = msg.get("content")
+                txt = _extract_mcode_assistant_text(content)
+                if txt.strip():
+                    events.append(
+                        {
+                            "line": idx,
+                            "ts": ts,
+                            "kind": "assistant",
+                            "text": fmt(txt),
+                        }
+                    )
+                if isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, dict) and block.get("type") == "toolCall":
+                            events.append(
+                                {
+                                    "line": idx,
+                                    "ts": ts,
+                                    "kind": "tool_call",
+                                    "tool": block.get("name"),
+                                }
+                            )
+
     if agent == "grok" and full:
         for ev in events:
             if "text" in ev:
@@ -3749,6 +4127,8 @@ def read_session(
                 # never silently fall back to default ~/.codex and return another
                 # profile's same-SID history as complete.
                 unknown_pane_codex_home = True
+        if target_pane.agent == "mcode" and target_pane.storage_root:
+            env["MINIMAX_DATA_DIR"] = target_pane.storage_root
         resolved_pane_info = target_pane.as_dict()
 
     if not session_id:
@@ -4172,6 +4552,18 @@ def _extract_turn_from_record(agent: str, rec: dict[str, Any], line_no: int) -> 
                 txt = extract_text_from_content(rec.get("content"))
                 if txt.strip() and (role != "user" or not is_noise_user_text(txt)):
                     return {"line": line_no, "kind": role, "text": clean_preview(txt, 300)}
+    elif agent == "mcode":
+        msg = rec.get("message")
+        if isinstance(msg, dict):
+            role = msg.get("role")
+            if role == "user":
+                txt = _extract_mcode_user_text(msg)
+                if txt.strip() and not is_noise_user_text(txt):
+                    return {"line": line_no, "kind": "user", "text": clean_preview(txt, 300)}
+            elif role == "assistant":
+                txt = _extract_mcode_assistant_text(msg.get("content"))
+                if txt.strip():
+                    return {"line": line_no, "kind": "assistant", "text": clean_preview(txt, 300)}
     return None
 
 
@@ -4256,6 +4648,9 @@ def _line_may_be_turn(agent: str, raw: bytes) -> bool:
             return True
     elif agent == "kimi":
         if b'"user"' in raw or b'"assistant"' in raw or b'"content.part"' in raw:
+            return True
+    elif agent == "mcode":
+        if b'"message"' in raw and (b'"user"' in raw or b'"assistant"' in raw):
             return True
     else:
         return True
@@ -4869,7 +5264,7 @@ def audit_session_storage_drift(
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="aipane-sessions",
-        description="Zero-index local session discovery, live tmux topology, search, and export across 7 AI CLIs.",
+        description="Zero-index local session discovery, live tmux topology, search, and export across 8 AI CLIs.",
     )
     sub = p.add_subparsers(dest="subcmd", required=True)
 

@@ -56,6 +56,9 @@ class AipaneDoctorTests(unittest.TestCase):
                 "AIPANE_DSH_NOTIFIER_APP",
                 "CODEX_HOME",
                 "PI_CODING_AGENT_DIR",
+                "MINIMAX_DATA_DIR",
+                "MAVIS_DATA_DIR",
+                "AIPANE_MCODE_NOTIFIER_APP",
             }
         }
         return subprocess.run(
@@ -626,6 +629,102 @@ class AipaneDoctorTests(unittest.TestCase):
         bad = self.run_doctor(PI_CODING_AGENT_DIR=str(pi_dir))
         self.assertEqual(bad.returncode, 1)
         self.assertIn("registration does not point to this checkout", bad.stdout)
+
+    def test_mcode_registrations_verify_regular_file_enabled_helpers_notifier_and_config(self) -> None:
+        self.configure_core()
+        mcode_dir = self.home / ".minimax"
+        mcode_dir.mkdir(parents=True)
+        hooks_path = mcode_dir / "hooks.json"
+
+        template_hooks = {
+            "enabled": True,
+            "hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": "$HOME/.local/bin/aipane-mcode-activity", "timeout": 5}]}],
+                "SessionEnd": [{"hooks": [{"type": "command", "command": "$HOME/.local/bin/aipane-mcode-activity", "timeout": 5}]}],
+                "UserPromptSubmit": [{"hooks": [{"type": "command", "command": "$HOME/.local/bin/aipane-mcode-activity", "timeout": 5}]}],
+                "PreToolUse": [
+                    {"hooks": [{"type": "command", "command": "$HOME/.local/bin/aipane-mcode-activity", "timeout": 5}]},
+                    {"matcher": "ask_user", "hooks": [{"type": "command", "command": "$HOME/.local/bin/aipane-mcode-notify", "timeout": 8}]},
+                ],
+                "PermissionRequest": [
+                    {"hooks": [
+                        {"type": "command", "command": "$HOME/.local/bin/aipane-mcode-activity", "timeout": 5},
+                        {"type": "command", "command": "$HOME/.local/bin/aipane-mcode-notify", "timeout": 8},
+                    ]}
+                ],
+                "PostToolUse": [{"hooks": [{"type": "command", "command": "$HOME/.local/bin/aipane-mcode-activity", "timeout": 5}]}],
+                "Stop": [
+                    {"hooks": [
+                        {"type": "command", "command": "$HOME/.local/bin/aipane-mcode-activity", "timeout": 5},
+                        {"type": "command", "command": "$HOME/.local/bin/aipane-mcode-notify", "timeout": 8},
+                    ]}
+                ],
+            },
+        }
+
+        # 1. Symlinked hooks.json must fail (mcode rejects symlinks escaping ~/.minimax).
+        external = self.home / "outside-hooks.json"
+        external.write_text(json.dumps(template_hooks), encoding="utf-8")
+        hooks_path.symlink_to(external)
+        sym_res = self.run_doctor()
+        self.assertEqual(sym_res.returncode, 1)
+        self.assertIn("must be a regular file", sym_res.stdout)
+        hooks_path.unlink()
+
+        # 2. Missing "enabled": true fails.
+        hooks_path.write_text(json.dumps({"hooks": template_hooks["hooks"]}), encoding="utf-8")
+        disabled_res = self.run_doctor()
+        self.assertEqual(disabled_res.returncode, 1)
+        self.assertIn('"enabled": true is required', disabled_res.stdout)
+
+        # 3. Valid hooks.json without helpers or notifier app fails cleanly.
+        hooks_path.write_text(json.dumps(template_hooks), encoding="utf-8")
+        for helper in ("aipane-mcode-activity", "aipane-mcode-notify", "aipane-mcode-focus"):
+            self.executable(helper)
+        missing_res = self.run_doctor()
+        self.assertEqual(missing_res.returncode, 1)
+        self.assertIn("aipane-mcode-activity: missing", missing_res.stdout)
+        self.assertIn("aipane-mcode-notify: missing", missing_res.stdout)
+        self.assertIn("aipane-mcode-focus: missing", missing_res.stdout)
+        self.assertIn("run bin/build-mcode-notifier", missing_res.stdout)
+
+        # 4. Link helpers + install valid MCode Notifier.app, but omit tui.notifications.when: never -> PASS with warning.
+        for helper in ("aipane-mcode-activity", "aipane-mcode-notify", "aipane-mcode-focus"):
+            self.link(helper)
+        app = self.home / "Applications/MCode Notifier.app/Contents"
+        (app / "MacOS").mkdir(parents=True)
+        (app / "Resources").mkdir()
+        exe = app / "MacOS/mcode-notifier"
+        exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        exe.chmod(0o755)
+        with (app / "Info.plist").open("wb") as stream:
+            plistlib.dump(
+                {
+                    "CFBundleIdentifier": "com.alfheim.mcode-notifier",
+                    "CFBundleExecutable": "mcode-notifier",
+                    "CFBundleIconFile": "MCode",
+                },
+                stream,
+            )
+        (app / "Resources/MCode.icns").write_bytes(b"icns")
+        (mcode_dir / "config.yaml").write_text(
+            "defaultModel: minimax/MiniMax-M4\nprovider:\n  minimax:\n    apiKey: sk-secret-never-echo\n",
+            encoding="utf-8",
+        )
+        warn_res = self.run_doctor()
+        self.assertEqual(warn_res.returncode, 0, warn_res.stdout + warn_res.stderr)
+        self.assertIn("tui.notifications.when is not set to 'never'", warn_res.stdout)
+        self.assertNotIn("sk-secret-never-echo", warn_res.stdout + warn_res.stderr)
+
+        # 5. Configure tui.notifications.when: never -> PASS with OK and no duplicate-notify warning.
+        (mcode_dir / "config.yaml").write_text(
+            "defaultModel: minimax/MiniMax-M4\ntui:\n  notifications:\n    when: never\n",
+            encoding="utf-8",
+        )
+        clean_res = self.run_doctor()
+        self.assertEqual(clean_res.returncode, 0, clean_res.stdout + clean_res.stderr)
+        self.assertIn("tui.notifications.when is 'never'", clean_res.stdout)
+        self.assertNotIn("may duplicate aipane-mcode-notify", clean_res.stdout)
 
 
 if __name__ == "__main__":

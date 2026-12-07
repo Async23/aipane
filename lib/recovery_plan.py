@@ -37,6 +37,7 @@ TOOL_TAGS = {
     "codex": "x",
     "kimi": "k",
     "dsh": "d",
+    "mcode": "m",
 }
 BINDING_TOOLS = frozenset(TOOL_TAGS) | frozenset(TOOL_TAGS.values())
 
@@ -63,22 +64,34 @@ def session_identity(item: dict[str, Any], environment: dict[str, str] | None = 
         ) / "sessions"
     elif tool == "agy":
         storage = item.get("agy_home") or home / ".gemini/antigravity-cli"
+    elif tool == "mcode":
+        storage = (
+            item.get("mcode_home")
+            or environment.get("MINIMAX_DATA_DIR")
+            or environment.get("MAVIS_DATA_DIR")
+            or home / ".minimax"
+        )
     else:
         storage = item.get("cwd", "")
     return SessionIdentity(tool, str(Path(os.path.expandvars(str(storage))).expanduser().resolve()), str(item.get("sid", "")))
 
 
 def ensure_unique_sessions(items: list[dict[str, Any]]) -> None:
-    """Codex and Antigravity conversations have one writer per data directory."""
+    """Codex, Antigravity, and MiniMax Code conversations have one writer per data directory."""
+    labels = {
+        "codex": "Codex",
+        "agy": "Antigravity",
+        "mcode": "MiniMax Code",
+    }
     claims: dict[SessionIdentity, str] = {}
     for item in items:
-        if item.get("restorable") is not True or item.get("tool") not in {"codex", "agy"} or not item.get("sid"):
+        if item.get("restorable") is not True or item.get("tool") not in labels or not item.get("sid"):
             continue
         identity = session_identity(item)
         prior = claims.get(identity)
         if prior is not None:
             raise RecoveryPlanError(
-                f"session conflict: {'Codex' if identity.tool == 'codex' else 'Antigravity'} conversation {identity.sid} is requested by "
+                f"session conflict: {labels[identity.tool]} conversation {identity.sid} is requested by "
                 f"both {prior} and {item['target']} in {identity.store}; select one pane before restarting"
             )
         claims[identity] = item["target"]

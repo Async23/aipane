@@ -33,6 +33,7 @@ CONFIG_PATHS = (
     ".codex/config.toml",
     ".claude/settings.json",
     ".kimi-code/config.toml",
+    ".minimax/hooks.json",
 )
 KNOWN_REGISTRATION_LINKS = (
     (
@@ -333,6 +334,194 @@ def inspect_agy_registrations(audit: Audit, root: Path, home: Path) -> set[str]:
     return helpers
 
 
+def _mcode_tui_notifications_disabled(config_path: Path) -> bool:
+    """Check whether config.yaml sets tui.notifications.when: never (stdlib-only, read-only)."""
+    if not config_path.is_file():
+        return False
+    try:
+        lines = config_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    tui_indent: int | None = None
+    notif_indent: int | None = None
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        # Strip trailing comment safely when not quoted
+        body = re.sub(r"\s+#.*$", "", stripped).strip()
+        if tui_indent is not None and indent <= tui_indent:
+            tui_indent = None
+            notif_indent = None
+        if notif_indent is not None and indent <= notif_indent:
+            notif_indent = None
+        if tui_indent is None:
+            if body == "tui:" or body.startswith("tui:"):
+                rest = body[4:].strip()
+                if rest:
+                    if re.search(
+                        r"\bnotifications\s*:\s*\{[^}]*\bwhen\s*:\s*['\"]?never['\"]?",
+                        rest,
+                    ):
+                        return True
+                else:
+                    tui_indent = indent
+            continue
+        if notif_indent is None:
+            if body == "notifications:" or body.startswith("notifications:"):
+                rest = body[len("notifications:") :].strip()
+                if rest:
+                    if re.search(r"\bwhen\s*:\s*['\"]?never['\"]?", rest):
+                        return True
+                else:
+                    notif_indent = indent
+            continue
+        if body.startswith("when:"):
+            value = body[5:].strip().strip("'\"").strip().lower()
+            if value == "never":
+                return True
+    return False
+
+
+def check_mcode_notifier(audit: Audit, home: Path) -> None:
+    app = Path(
+        os.environ.get("AIPANE_MCODE_NOTIFIER_APP")
+        or home / "Applications/MCode Notifier.app"
+    ).expanduser()
+    executable = app / "Contents/MacOS/mcode-notifier"
+    metadata = app / "Contents/Info.plist"
+    try:
+        with metadata.open("rb") as stream:
+            info = plistlib.load(stream)
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        audit.fail(
+            f"{display_path(app, home)}: missing/invalid notifier App; run bin/build-mcode-notifier"
+        )
+        return
+    if (
+        info.get("CFBundleIdentifier") != "com.alfheim.mcode-notifier"
+        or info.get("CFBundleExecutable") != "mcode-notifier"
+        or not executable.is_file()
+        or not os.access(executable, os.X_OK)
+    ):
+        audit.fail(
+            f"{display_path(app, home)}: invalid mcode notifier identity or executable; rebuild with bin/build-mcode-notifier"
+        )
+        return
+    icon = str(info.get("CFBundleIconFile", ""))
+    if icon and not icon.endswith(".icns"):
+        icon += ".icns"
+    if not icon or not (app / "Contents/Resources" / icon).is_file():
+        audit.fail(
+            f"{display_path(app, home)}: notification icon is missing; rebuild with bin/build-mcode-notifier"
+        )
+        return
+    audit.ok(f"{display_path(app, home)}: mcode notification sender and icon")
+
+
+def inspect_mcode_registrations(audit: Audit, root: Path, home: Path) -> set[str]:
+    """Audit ~/.minimax/hooks.json, mcode helpers, MCode Notifier.app, and duplicate-notify config."""
+    raw_dir = os.environ.get("MINIMAX_DATA_DIR") or os.environ.get("MAVIS_DATA_DIR")
+    mcode_home = Path(raw_dir).expanduser() if raw_dir else (home / ".minimax")
+    hooks_path = mcode_home / "hooks.json"
+    if not is_present(hooks_path):
+        return set()
+
+    shown = display_path(hooks_path, home)
+    is_regular = True
+    if hooks_path.is_symlink():
+        is_regular = False
+        audit.fail(
+            f"{shown}: must be a regular file inside {display_path(mcode_home, home)} "
+            "(mcode rejects symlinks escaping its data directory)"
+        )
+    elif not hooks_path.is_file():
+        audit.fail(f"{shown}: not a regular file")
+        return set()
+
+    try:
+        data = json.loads(hooks_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        audit.fail(f"{shown}: cannot parse JSON ({type(error).__name__})")
+        return set()
+    if not isinstance(data, dict):
+        audit.fail(f"{shown}: top-level JSON must be an object")
+        return set()
+
+    enabled_ok = data.get("enabled") is True
+    if not enabled_ok:
+        audit.fail(f'{shown}: top-level "enabled": true is required by mcode')
+
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        audit.fail(f'{shown}: missing "hooks" object')
+        return set()
+
+    helpers: set[str] = set()
+    activity_events: set[str] = set()
+    for event_name, groups in hooks.items():
+        if not isinstance(groups, list):
+            continue
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            handlers = group.get("hooks")
+            if not isinstance(handlers, list):
+                continue
+            for handler in handlers:
+                if not isinstance(handler, dict):
+                    continue
+                timeout = handler.get("timeout")
+                if timeout is not None and (
+                    not isinstance(timeout, int)
+                    or isinstance(timeout, bool)
+                    or timeout < 1
+                    or timeout > 10
+                ):
+                    audit.fail(
+                        f"{shown}: {event_name} handler timeout must be an integer 1..10"
+                    )
+                cmd = handler.get("command")
+                if not isinstance(cmd, str):
+                    continue
+                normalized_cmd = re.sub(r"\\+/", "/", cmd)
+                found = LOCAL_BIN_ENTRYPOINT.findall(normalized_cmd)
+                helpers.update(found)
+                if "aipane-mcode-activity" in found:
+                    activity_events.add(str(event_name))
+
+    has_activity = "aipane-mcode-activity" in helpers
+    has_notify = "aipane-mcode-notify" in helpers
+    if has_activity:
+        missing_events = [
+            ev
+            for ev in ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd")
+            if ev not in activity_events
+        ]
+        if missing_events:
+            audit.warn(
+                f"{shown}: aipane-mcode-activity missing lifecycle events: "
+                + ", ".join(missing_events)
+            )
+    if has_notify:
+        helpers.add("aipane-mcode-focus")
+        check_mcode_notifier(audit, home)
+        config_path = mcode_home / "config.yaml"
+        if _mcode_tui_notifications_disabled(config_path):
+            audit.ok(
+                f"{display_path(config_path, home)}: tui.notifications.when is 'never'"
+            )
+        else:
+            audit.warn(
+                f"{display_path(config_path, home)}: tui.notifications.when is not set to 'never'; "
+                "mcode built-in Ghostty notifications may duplicate aipane-mcode-notify"
+            )
+    if is_regular and enabled_ok and (has_activity or has_notify):
+        audit.ok(f"{shown}: mcode hooks enabled")
+    return helpers
+
+
 def inspect_pi_registrations(audit: Audit, root: Path, home: Path) -> set[str]:
     pi_dir = Path(os.environ.get("PI_CODING_AGENT_DIR") or (home / ".pi/agent")).expanduser()
     bind_ext = pi_dir / "extensions/aipane-bind.ts"
@@ -532,6 +721,7 @@ def main() -> int:
     checked.update(inspect_dsh_registrations(audit, root, home))
     checked.update(inspect_agy_registrations(audit, root, home))
     checked.update(inspect_pi_registrations(audit, root, home))
+    checked.update(inspect_mcode_registrations(audit, root, home))
     for name in sorted(checked):
         check_entrypoint(audit, root, home, name)
     inspect_session_storage_drift(

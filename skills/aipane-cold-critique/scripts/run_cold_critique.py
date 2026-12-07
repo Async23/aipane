@@ -2,10 +2,10 @@
 """
 零前情双边对抗冷审执行脚本（零第三方依赖，仅使用 Python 3.9+ 标准库）。
 
-支持并发调用与 aipane 对齐的 7 个本地编程 Agent CLI 及任意 OpenAI 兼容 API
+支持并发调用与 aipane 对齐的 8 个本地编程 Agent CLI 及任意 OpenAI 兼容 API
 （所有 CLI 均在每次新建的独立空临时目录中运行）：
   - claude / grok / pi / dsh（别名 dsh-tui） / openai: 硬禁工具
-  - codex / agy（别名 antigravity） / kimi: 沙箱/配置隔离 + 提示词约束
+  - codex / agy（别名 antigravity） / kimi / mcode（别名 minimax、minimax-code）: 沙箱/配置隔离 + 提示词约束
 
 可通过 COLD_CRITIQUE_CHANNELS 环境变量配置默认通道列表（逗号或分号分隔）。
 """
@@ -162,6 +162,11 @@ BACKEND_REGISTRY: tuple[BackendInfo, ...] = (
         False, (), "argv",
     ),
     BackendInfo(
+        "mcode", "cli", "mcode", "sandbox",
+        "沙箱/提示词约束（mcode exec --permission smart + 空临时目录 + stdin 传正文，无硬禁工具开关）",
+        True, ("default",) + STD_EFFORTS, "stdin", ("minimax", "minimax-code"),
+    ),
+    BackendInfo(
         "openai", "http", None, "hard",
         "硬禁工具（纯文本 Chat Completions API，无 tools 字段）",
         True, STD_EFFORTS[:4], "http_json",
@@ -196,7 +201,7 @@ _FAST_MODIFIER_RE = re.compile(
     re.IGNORECASE,
 )
 _CHANNEL_SPLIT_RE = re.compile(
-    r"\s*(?:[,;]|\s+\+\s+|\+(?=(?:codex|agy|antigravity|claude|grok|dsh|dsh-tui|pi|kimi|openai)\b))\s*",
+    r"\s*(?:[,;]|\s+\+\s+|\+(?=(?:codex|agy|antigravity|claude|grok|dsh|dsh-tui|pi|kimi|mcode|minimax-code|minimax|openai)\b))\s*",
     re.IGNORECASE,
 )
 _MODEL_EFFORT_SUFFIX_RE = re.compile(r"^(.+?)-(low|medium|high|xhigh|max)$", re.IGNORECASE)
@@ -288,7 +293,10 @@ def parse_channel_spec(raw: str) -> ChannelSpec:
     backend = normalize_backend_name(backend_raw)
     if backend not in BACKEND_MAP:
         allowed = ", ".join(SUPPORTED_BACKENDS)
-        raise ValueError(f"不支持的后端 '{backend_raw.strip()}'，可选：{allowed}（别名：dsh-tui→dsh，antigravity→agy）。")
+        raise ValueError(
+            f"不支持的后端 '{backend_raw.strip()}'，可选：{allowed}"
+            "（别名：dsh-tui→dsh，antigravity→agy，minimax/minimax-code→mcode）。"
+        )
     if backend != "openai" and env_prefix is not None:
         raise ValueError(f"只有 openai 后端支持 '#{env_prefix}' 环境变量前缀。")
     if fast and backend != "codex":
@@ -500,7 +508,7 @@ def check_argv_prompt_warnings(specs: list[ChannelSpec], full_prompt: str) -> li
             seen.add(spec.backend)
             warnings.append(
                 f"通道 '{spec.backend}' 通过命令行参数传递正文，当前长度 {prompt_bytes} 字节已超过安全阈值 {limit} 字节，"
-                "可能触发操作系统参数长度限制；超长文本建议改用支持 stdin/文件的后端（codex/agy/claude/grok/dsh/pi/openai）。"
+                "可能触发操作系统参数长度限制；超长文本建议改用支持 stdin/文件的后端（codex/agy/claude/grok/dsh/pi/mcode/openai）。"
             )
     return warnings
 
@@ -766,6 +774,132 @@ def _probe_agy_local(home: pathlib.Path) -> dict[str, Any]:
     return _probe_meta(default_model, None, [], "local_config" if default_model else "none")
 
 
+def _strip_yaml_scalar(raw: str) -> str | None:
+    s = raw.strip()
+    if not s or s.startswith("#"):
+        return None
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        return _clean_str(s[1:-1])
+    if " #" in s:
+        s = s.split(" #", 1)[0].rstrip()
+    return _clean_str(s)
+
+
+def _resolve_mcode_config_path(home: pathlib.Path, env: dict[str, str] | None = None) -> pathlib.Path:
+    src = os.environ if env is None else env
+    for key in ("MCODE_CONFIG_DIR", "MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"):
+        custom = (src.get(key) or "").strip()
+        if custom:
+            base = pathlib.Path(custom).expanduser()
+            return base if base.suffix.lower() in (".yaml", ".yml") and base.is_file() else (base / "config.yaml")
+    return home / ".minimax" / "config.yaml"
+
+
+def _probe_mcode_local(home: pathlib.Path, env: dict[str, str] | None = None) -> dict[str, Any]:
+    """只读解析 ~/.minimax/config.yaml 中的默认模型、默认 effort 与候选模型（绝不读取 API 密钥）。"""
+    cfg_path = _resolve_mcode_config_path(home, env=env)
+    if not cfg_path.is_file():
+        return _probe_meta()
+    text = cfg_path.read_text(encoding="utf-8", errors="replace")
+
+    default_model: str | None = None
+    default_effort: str | None = None
+    ordered_models: list[str | None] = []
+    defined_models: list[str | None] = []
+
+    top_section: str | None = None
+    provider_indent: int | None = None
+    current_provider: str | None = None
+    sub_section: str | None = None
+    sub_indent: int | None = None
+    models_key_indent: int | None = None
+
+    for raw_line in text.splitlines():
+        if not raw_line.strip() or raw_line.lstrip().startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        stripped = raw_line.strip()
+
+        if indent == 0:
+            top_section = None
+            provider_indent = None
+            current_provider = None
+            sub_section = None
+            sub_indent = None
+            models_key_indent = None
+            if m := re.match(r"^defaultModel\s*:\s*(.*)$", stripped):
+                default_model = _strip_yaml_scalar(m.group(1))
+            elif re.match(r"^defaultModelThinking\s*:\s*(?:#.*)?$", stripped):
+                top_section = "defaultModelThinking"
+            elif re.match(r"^providers?\s*:\s*(?:#.*)?$", stripped):
+                top_section = "provider"
+            continue
+
+        if top_section == "defaultModelThinking":
+            if m := re.match(r"^effort\s*:\s*(.*)$", stripped):
+                default_effort = _strip_yaml_scalar(m.group(1))
+            continue
+
+        if top_section != "provider":
+            continue
+
+        if provider_indent is None or indent <= provider_indent:
+            if m := re.match(r"^(['\"]?)([A-Za-z0-9._-]+)\1\s*:\s*(?:#.*)?$", stripped):
+                provider_indent = indent
+                current_provider = m.group(2)
+            else:
+                current_provider = None
+            sub_section = None
+            sub_indent = None
+            models_key_indent = None
+            continue
+
+        if not current_provider:
+            continue
+
+        if sub_indent is not None and indent <= sub_indent:
+            if not (sub_section == "model_order" and indent == sub_indent and stripped.startswith("- ")):
+                sub_section = None
+                sub_indent = None
+                models_key_indent = None
+
+        if sub_section is None:
+            if re.match(r"^model_order\s*:\s*(?:#.*)?$", stripped):
+                sub_section = "model_order"
+                sub_indent = indent
+            elif re.match(r"^models\s*:\s*(?:#.*)?$", stripped):
+                sub_section = "models"
+                sub_indent = indent
+                models_key_indent = None
+            elif re.match(r"^options\s*:\s*(?:#.*)?$", stripped):
+                sub_section = "ignored"
+                sub_indent = indent
+            continue
+
+        if sub_section == "ignored":
+            continue
+
+        if sub_section == "model_order":
+            if m := re.match(r"^-\s+(.*)$", stripped):
+                mid = _strip_yaml_scalar(m.group(1))
+                if mid:
+                    ordered_models.append(mid if "/" in mid else f"{current_provider}/{mid}")
+            continue
+
+        if sub_section == "models":
+            if models_key_indent is None:
+                models_key_indent = indent
+            if indent == models_key_indent:
+                if m := re.match(r"^(?:(['\"])([^'\"]+)\1|([^:#\s][^:#]*?))\s*:\s*(?:#.*)?$", stripped):
+                    mid = _clean_str(m.group(2) or m.group(3))
+                    if mid:
+                        defined_models.append(mid if "/" in mid else f"{current_provider}/{mid}")
+
+    models = ordered_models + defined_models
+    source = "local_config" if (default_model or default_effort or models) else "none"
+    return _probe_meta(default_model, default_effort, models, source)
+
+
 _LOCAL_PROBES: dict[str, Callable[[pathlib.Path], dict[str, Any]]] = {
     "codex": _probe_codex_local,
     "claude": _probe_claude_local,
@@ -774,6 +908,7 @@ _LOCAL_PROBES: dict[str, Callable[[pathlib.Path], dict[str, Any]]] = {
     "kimi": _probe_kimi_local,
     "dsh": _probe_dsh_local,
     "agy": _probe_agy_local,
+    "mcode": _probe_mcode_local,
 }
 
 
@@ -870,7 +1005,7 @@ def probe_backend_models(
     probe_fn = _LOCAL_PROBES.get(backend)
     if probe_fn is None:
         return _probe_meta()
-    local = probe_fn(home_dir)
+    local = _probe_mcode_local(home_dir, env=env) if backend == "mcode" else probe_fn(home_dir)
     if backend not in ("agy", "grok", "pi"):
         return local
     if backend != "agy" and local["models"] and not refresh_models:
@@ -965,6 +1100,8 @@ def _infer_model_family(backend: str, default_model: str | None) -> str:
             return "deepseek"
         if "kimi" in m or re.search(r"(?:^|[/-])k[23](?:\.|$|[/-])", m):
             return "moonshot"
+        if "minimax" in m or re.search(r"(?:^|[/-])m[234](?:\.|$|[/-])", m):
+            return "minimax"
         if "qwen" in m:
             return "qwen"
     fallback = {
@@ -974,6 +1111,7 @@ def _infer_model_family(backend: str, default_model: str | None) -> str:
         "grok": "xai",
         "dsh": "deepseek",
         "kimi": "moonshot",
+        "mcode": "minimax",
     }
     return fallback.get(backend, backend)
 
@@ -1208,6 +1346,42 @@ def build_dsh_command(spec: ChannelSpec, patch_path: str, executable: str | None
     return [executable or "dsh", "--profile", "headless", "--patch", patch_path, "--permission-mode", "read-only", "--approval-policy", "never", "-"]
 
 
+def build_mcode_command(
+    spec: ChannelSpec,
+    executable: str | None = None,
+    *,
+    mode: str = "critique",
+    scout_cwd: str | None = None,
+) -> list[str]:
+    cmd = [
+        executable or "mcode",
+        "exec",
+        "--permission", "smart",
+        "--output-format", "json",
+        "--input", "-",
+    ]
+    if mode == "scout" and scout_cwd:
+        cmd.extend(["--cwd", scout_cwd])
+    if spec.model:
+        cmd.extend(["--model", spec.model])
+    if spec.effort:
+        cmd.extend(["--effort", spec.effort])
+    return cmd
+
+
+def _extract_mcode_model(parsed: dict[str, Any]) -> str | None:
+    model_val = parsed.get("model")
+    if isinstance(model_val, str):
+        return _clean_str(model_val)
+    if isinstance(model_val, dict):
+        pid = _clean_str(model_val.get("providerId"))
+        mid = _clean_str(model_val.get("modelId") or model_val.get("id") or model_val.get("model"))
+        if pid and mid:
+            return f"{pid}/{mid}" if "/" not in mid else mid
+        return mid
+    return None
+
+
 def build_openai_payload(model: str, full_prompt: str, effort: str | None = None) -> dict[str, Any]:
     payload: dict[str, Any] = {"model": model, "messages": [{"role": "user", "content": full_prompt}]}
     if effort:
@@ -1391,7 +1565,7 @@ def _format_exec_error(exc: Exception, backend: str) -> str:
     if isinstance(exc, OSError) and getattr(exc, "errno", None) in (7, 206):
         return (
             f"命令行参数超出系统长度上限（{exc}）。"
-            f"通道 '{backend}' 通过参数传正文，超长文本请改用 codex/agy/claude/grok/dsh/pi/openai。"
+            f"通道 '{backend}' 通过参数传正文，超长文本请改用 codex/agy/claude/grok/dsh/pi/mcode/openai。"
         )
     return str(exc)
 
@@ -1460,6 +1634,14 @@ def _run_cli_channel(
                     _temp_file("cold_critique_dsh_patch_", ".yml", build_dsh_patch_yaml(spec.model, mode=mode))
                 )
                 cmd, stdin_text = build_dsh_command(spec, patch, executable=exe), full_prompt
+            elif spec.backend == "mcode":
+                cmd = build_mcode_command(
+                    spec,
+                    executable=exe,
+                    mode=mode,
+                    scout_cwd=run_cwd if mode == "scout" else None,
+                )
+                stdin_text = full_prompt
             else:
                 raise ValueError(f"未知 CLI 后端：{spec.backend}")
 
@@ -1502,6 +1684,23 @@ def _run_cli_channel(
                                 model=_clean_str(parsed.get("model")) or spec.model,
                                 usage=parsed.get("usage"),
                             )
+                elif spec.backend == "mcode" and raw_out:
+                    parsed = _parse_last_json_object(raw_out)
+                    if parsed is not None and parsed.get("status") == "succeeded":
+                        output_val = parsed.get("output")
+                        resp = (
+                            output_val.strip()
+                            if isinstance(output_val, str)
+                            else (json.dumps(output_val, ensure_ascii=False).strip() if output_val is not None else "")
+                        )
+                        if resp:
+                            return _ok_result(
+                                spec,
+                                resp,
+                                elapsed,
+                                model=_extract_mcode_model(parsed) or spec.model,
+                                usage=parsed.get("usage"),
+                            )
                 elif spec.backend in ("claude", "grok") and raw_out:
                     parsed = _parse_last_json_object(raw_out)
                     if parsed is None:
@@ -1512,6 +1711,23 @@ def _run_cli_channel(
                         if spec.backend == "grok" and not model and isinstance(parsed.get("modelUsage"), dict) and parsed["modelUsage"]:
                             model = next(iter(parsed["modelUsage"].keys()))
                         return _ok_result(spec, resp, elapsed, model=model, usage=parsed.get("usage"))
+
+            if spec.backend == "mcode" and raw_out:
+                parsed = _parse_last_json_object(raw_out)
+                if parsed is not None and isinstance(parsed.get("error"), dict):
+                    err_obj = parsed["error"]
+                    detail = " / ".join(
+                        p for p in (_clean_str(err_obj.get("code")), _clean_str(err_obj.get("message"))) if p
+                    )
+                    if detail:
+                        sid = _clean_str(parsed.get("sessionId"))
+                        sid_part = f" session={sid}" if sid else ""
+                        return _err_result(
+                            spec,
+                            f"rc={proc.returncode} status={parsed.get('status')}{sid_part} error={detail}",
+                            elapsed,
+                            model=_extract_mcode_model(parsed) or spec.model,
+                        )
 
             err = f"rc={proc.returncode} stderr={proc.stderr.strip()[:400]} stdout={raw_out[:400]}"
             return _err_result(spec, err, elapsed)
@@ -1572,7 +1788,7 @@ def run_channel(
         if mode == "scout":
             raise ValueError(
                 "后端 'openai' 为纯文本 HTTP 接口，无网页检索或只读文件能力；"
-                "--mode scout 请选用具备只读检索能力的 CLI 通道（如 codex、agy、claude、grok、pi、dsh、kimi）。"
+                "--mode scout 请选用具备只读检索能力的 CLI 通道（如 codex、agy、claude、grok、pi、dsh、kimi、mcode）。"
             )
         return _run_openai(spec, full_prompt, timeout_s)
     if spec.backend in BACKEND_MAP:
@@ -1703,7 +1919,7 @@ def execute_channels(
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="零前情、禁工具的多通道对抗冷审执行器（对齐 aipane 7 个 CLI：claude/codex/dsh/grok/pi/kimi/agy，并保留 openai 兼容 API）。"
+        description="零前情、禁工具的多通道对抗冷审执行器（对齐 aipane 8 个 CLI：claude/codex/dsh/grok/pi/kimi/agy/mcode，并保留 openai 兼容 API）。"
     )
     parser.add_argument("--file", "-f", help="待审 Markdown/文本文件路径（省略时从 stdin 读取）")
     parser.add_argument(
@@ -1846,13 +2062,13 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
     if not specs:
         parser.error(
-            "未自动探测到可用后端。请安装任一受支持 CLI（claude/codex/dsh/grok/pi/kimi/agy），"
+            "未自动探测到可用后端。请安装任一受支持 CLI（claude/codex/dsh/grok/pi/kimi/agy/mcode），"
             "配置 COLD_CRITIQUE_CHANNELS，或配置 OPENAI_API_KEY 后显式传入 -c openai:<model>。"
         )
     if args.mode == "scout" and any(s.backend == "openai" for s in specs):
         parser.error(
             "后端 'openai' 为纯文本 HTTP 接口，无网页检索或只读文件能力；"
-            "--mode scout 请选用具备只读检索能力的 CLI 通道（如 codex、agy、claude、grok、pi、dsh、kimi）。"
+            "--mode scout 请选用具备只读检索能力的 CLI 通道（如 codex、agy、claude、grok、pi、dsh、kimi、mcode）。"
         )
 
     if args.file:

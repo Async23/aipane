@@ -193,21 +193,36 @@ class WindowWrapCliTests(unittest.TestCase):
             "npx @deepseek-ai/dsh",
             "claude --dangerously-skip-permissions --resume session-1",
             "node /tmp/node_modules/@mariozechner/pi-coding-agent/dist/cli.js",
+            "/Users/test/.local/bin/mcode",
+            "/Users/test/.local/bin/mcode --session mvs_0123456789abcdef0123456789abcdef",
+            "minimax-code",
+            "node /Users/test/.local/bin/mcode",
+            "node /Users/test/.local/lib/node_modules/@minimax-ai/code/cli.js",
+            "npx @minimax-ai/code",
+            "npm exec --yes @minimax-ai/code@0.8.4",
         ):
             with self.subTest(command=command):
                 self.assertTrue(runs_agent(command))
 
         for command in (
             "zsh",
+            "node",
             "node /tmp/node_modules/vite/bin/vite.js",
             "npm install @openai/codex",
+            "npm install @minimax-ai/code",
             "python3 worker.py --label codex",
             "sleep 30",
             "echo dsh",
+            "echo mcode",
+            "code .",
             "node worker.js --label dsh-tui",
+            "node worker.js --label minimax-code",
+            "node worker.js mcode",
             "node -e dsh",
+            "node -e minimax-code",
             "node /tmp/node_modules/@deepseek-ai/dsh-tools/lib/bin.js",
             "node /tmp/node_modules/@deepseek-harness-tui/dsh-tui-utils/bin/main.js",
+            "node /tmp/node_modules/@minimax-ai/code-tools/cli.js",
             "npm install @deepseek-ai/dsh",
             "npx echo dsh",
         ):
@@ -224,6 +239,8 @@ class WindowWrapCliTests(unittest.TestCase):
             ("%3", "300", "2.1.319", ""),
             ("%4", "400", "node", ""),
             ("%5", "500", "zsh", ""),
+            ("%6", "600", "node", ""),
+            ("%7", "700", "node", ""),
         ]
         processes = {
             100: (1, "zsh"), 101: (100, "codex --yolo"),
@@ -232,6 +249,8 @@ class WindowWrapCliTests(unittest.TestCase):
             300: (1, "zsh"), 301: (300, "claude --resume session-1"),
             400: (1, "zsh"), 401: (400, "node /tmp/dsh-tui"),
             500: (1, "zsh"), 501: (500, "agent-browser daemon"),
+            600: (1, "zsh"), 601: (600, "minimax-code"),
+            700: (1, "zsh"), 701: (700, "node /tmp/server.js"),
         }
         runner = mock.Mock(return_value=subprocess.CompletedProcess(
             [], 0, stdout="\n".join(separator.join(row) for row in rows), stderr="",
@@ -247,8 +266,10 @@ class WindowWrapCliTests(unittest.TestCase):
         self.assertIn("%1 @tmux-window-wrap-agent 100:codex", writes)
         self.assertIn("%3 @tmux-window-wrap-agent 300:2.1.319", writes)
         self.assertIn("%4 @tmux-window-wrap-agent 400:node", writes)
+        self.assertIn("%6 @tmux-window-wrap-agent 600:node", writes)
         self.assertNotIn("%2", writes)
         self.assertNotIn("%5", writes)
+        self.assertNotIn("%7", writes)
 
     def test_agent_presence_clears_exited_tools_and_keeps_unknown_snapshots(self):
         namespace = runpy.run_path(str(SCRIPT))

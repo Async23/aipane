@@ -162,4 +162,46 @@ for tool in p g c; do
 done
 ZSH
 
+AIPANE_TEST_ROOT="$ROOT_DIR" zsh -df <<'ZSH'
+set -eu
+typeset -g _AIPANE_INIT_VERSION=10
+typeset -g _AIPANE_CORE_VERSION=7
+unset AIPANE_MCODE_LAUNCH_CMD AIPANE_NO_SESSION_ID TMUX_PANE
+typeset -ga received=()
+mcode() { received=("$@"); }
+
+source "$AIPANE_TEST_ROOT/init.zsh"
+if [[ "${AIPANE_MCODE_LAUNCH_CMD:-}" != "mcode" ]]; then
+  print -u2 -r -- "mcode default launcher was not loaded: ${AIPANE_MCODE_LAUNCH_CMD:-<unset>}"
+  exit 1
+fi
+_aipane_prepare_launch m
+if [[ -n "$REPLY_SID" || "$REPLY" != "mcode" ]]; then
+  print -u2 -r -- "mcode must not pre-allocate --session-id: REPLY=$REPLY REPLY_SID=$REPLY_SID"
+  exit 1
+fi
+ai m -- --session "mvs_0123456789abcdef0123456789abcdef"
+if [[ "${(j:|:)received}" != '--session|mvs_0123456789abcdef0123456789abcdef' ]]; then
+  print -u2 -r -- "reloaded ai m did not forward arguments intact: ${(j:|:)received}"
+  exit 1
+fi
+ZSH
+
+AIPANE_TEST_ROOT="$ROOT_DIR" zsh -df <<'ZSH'
+set -eu
+typeset -g _AIPANE_INIT_VERSION=10
+typeset -g _AIPANE_CORE_VERSION=7
+typeset -g AIPANE_MCODE_LAUNCH_CMD="custom-mcode --mode lightweight"
+unset TMUX_PANE
+typeset -ga received=()
+custom-mcode() { received=("$@"); }
+
+source "$AIPANE_TEST_ROOT/init.zsh"
+ai m "two words"
+if [[ "${(j:|:)received}" != '--mode|lightweight|two words' ]]; then
+  print -u2 "reload changed the user-owned mcode launcher"
+  exit 1
+fi
+ZSH
+
 print "init reload tests passed"

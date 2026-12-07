@@ -44,10 +44,10 @@ git clone https://github.com/Async23/aipane.git ~/.aipane
 source ~/.zshrc
 ```
 
-装好后可立即体验跨 7 个编程 CLI 的零索引本地会话检索与进程清理预演：
+装好后可立即体验跨 8 个编程 CLI 的零索引本地会话检索与进程清理预演：
 
 ```bash
-aipane-sessions list --limit 10   # 列出本机近期 Claude/Codex/dsh/Grok/Pi/Kimi/Antigravity 会话
+aipane-sessions list --limit 10   # 列出本机近期 Claude/Codex/dsh/Grok/Pi/Kimi/Antigravity/MCode 会话
 killmcp --dry-run                 # 预览过期或孤立的 MCP 辅助进程（不实际终止）
 killrod --dry-run                 # 预览残留的 Rod 与 Playwright 无头浏览器进程
 ai cxp --layout main-left         # 一键切分三窗格：Claude Code + Codex + Pi
@@ -67,12 +67,12 @@ ai cxp --layout main-left         # 一键切分三窗格：Claude Code + Codex 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg" />
-  <img alt="aipane 系统架构图：7 个 AI CLI、生命周期与运行时证据适配层、工作台编排、崩溃安全恢复、零索引会话检索与治理技能" src="docs/assets/architecture-light.svg" width="100%" />
+  <img alt="aipane 系统架构图：8 个 AI CLI、生命周期与运行时证据适配层、工作台编排、崩溃安全恢复、零索引会话检索与治理技能" src="docs/assets/architecture-light.svg" width="100%" />
 </picture>
 
-- **基于运行时证据的活动态判定（[`lib/agent_activity.py`](lib/agent_activity.py)、[`integrations/`](integrations/README.md)）**：面向 7 个异构 CLI 将 tmux 快速展示标记与权威运行态证据解耦，对外统一输出 `busy` / `idle` / `unknown`，仅在显式修复路径下物化新投影。
+- **基于运行时证据的活动态判定（[`lib/agent_activity.py`](lib/agent_activity.py)、[`integrations/`](integrations/README.md)）**：面向 8 个异构 CLI 将 tmux 快速展示标记与权威运行态证据解耦，对外统一输出 `busy` / `idle` / `unknown`，仅在显式修复路径下物化新投影。
 - **可验证的重启契约与原子发布回滚（[`lib/recovery_plan.py`](lib/recovery_plan.py)、[`docs/recovery-runtime.md`](docs/recovery-runtime.md)）**：将破坏性窗格重启封装为带 SHA-256 摘要与窗格守卫的 version 2 计划；执行器先原子落盘恢复意图再替换窗格，强制校验单写者会话唯一性，并配套只读运行副本的测试门禁与 `current` / `previous` 原子回滚（`bin/aipane-release`）。
-- **零索引跨工具会话检索与独立 Skills（[`bin/aipane-sessions`](bin/aipane-sessions)、[`skills/`](skills/README.md)）**：不常驻索引进程即可统一查询 7 个编程 Agent 的本地会话历史，并附带 7 个可独立安装的通用工作流 Skill。
+- **零索引跨工具会话检索与独立 Skills（[`bin/aipane-sessions`](bin/aipane-sessions)、[`skills/`](skills/README.md)）**：不常驻索引进程即可统一查询 8 个编程 Agent 的本地会话历史，并附带 7 个可独立安装的通用工作流 Skill。
 - **契约测试与隔离 tmux 实机验证（[`tests/`](tests/)）**：覆盖活动态契约、重启计划校验、重试与 pending 意图状态机、发布回滚与独立 tmux 服务实测的 Python / Shell / Node 自动化测试套件。
 
 ## 功能
@@ -80,7 +80,7 @@ ai cxp --layout main-left         # 一键切分三窗格：Claude Code + Codex 
 | 命令 / 表面 | 说明 |
 |---|---|
 | `ai [--new\|-n] [--layout\|-l <layout>] <tools_string> [tool_args...]` | 直接启动一个 AI CLI，或在 tmux 窗格中编排多个 CLI |
-| `aipane-sessions <list\|find\|read\|yank>` | 无后台索引查询、检索、导出或复制 7 个 AI CLI 的本地会话 |
+| `aipane-sessions <list\|find\|read\|yank>` | 无后台索引查询、检索、导出或复制 8 个 AI CLI 的本地会话 |
 | `killmcp [options]` | 清理过期、已分离或孤立的 MCP 辅助进程 |
 | `killrod [options]` | 强制清理匹配的 Rod/Leakless 浏览器进程和 Playwright `chrome-headless-shell` 进程 |
 | 可选 Ghostty + tmux 工作台 | Cmd↔tmux 键位桥、pane 级广播、窗口标签多行、`Cmd+Opt+P` 会话拾取器（**不会**被 `init.zsh` 加载） |
@@ -94,7 +94,7 @@ ai cxp --layout main-left         # 一键切分三窗格：Claude Code + Codex 
 - macOS 和 zsh（供 `init.zsh` 与工作台脚本使用；独立 `skills/` 不限操作系统）
 - `~/.local/bin` 已加入 `PATH`（供 `./install.sh` 软链的 CLI 工具使用）
 - tmux：供多工具 `ai` 调用，以及使用 `--new` 或 `--layout` 时使用（交互弹窗需安装 `fzf`）
-- 按需安装你实际使用的 AI CLI：Claude Code（`claude`）、Codex（`codex`）、dsh-TUI（`dsh-tui`）、Grok（`grok`）、Pi（`pi`）、Kimi Code（`kimi`）或 Antigravity CLI（`agy`）
+- 按需安装你实际使用的 AI CLI：Claude Code（`claude`）、Codex（`codex`）、dsh-TUI（`dsh-tui`）、Grok（`grok`）、Pi（`pi`）、Kimi Code（`kimi`）、Antigravity CLI（`agy`）或 MiniMax Code（`mcode`）
 
 `ai x` 这类单工具调用默认在当前 shell 中运行；未使用 `--new` 或 `--layout` 时不依赖 tmux。
 
@@ -121,6 +121,7 @@ export AIPANE_GROK_LAUNCH_CMD="grok --always-approve"
 export AIPANE_PI_LAUNCH_CMD="pi"
 export AIPANE_KIMI_LAUNCH_CMD="kimi --auto"
 export AIPANE_AGY_LAUNCH_CMD="agy"
+export AIPANE_MCODE_LAUNCH_CMD="mcode"
 ```
 
 加载这些覆盖值后，`ai --help` 会显示实际生效的启动命令。自定义 Codex 启动命令时建议保留 `-c check_for_update_on_startup=false`，原因见 [Codex 活动状态上报说明](docs/tmux-window-wrap.md#codex-launcher-and-activity)。可选的启动前模型菜单及安装方式见 [Claude Code 模型菜单](docs/claude-model-picker.md)、[Antigravity CLI](docs/antigravity-integration.md) 与 [Pi 模型与思考档位菜单](docs/pi-model-picker.md)。
@@ -138,6 +139,7 @@ export AIPANE_AGY_LAUNCH_CMD="agy"
 | `p` | Pi | `pi` |
 | `k` | Kimi Code | `kimi --auto` |
 | `a` | Antigravity CLI | `agy` |
+| `m` | MiniMax Code | `mcode` |
 
 示例：
 
@@ -157,8 +159,8 @@ ai cc                                     # 重复的键会启动重复的工具
 
 加载 `init.zsh` 后，运行一次 `ln -s "$AIPANE_ROOT/bin/aipane-resume" ~/.local/bin/air` 即可启用
 可选命令 `air`。用 `air x` 挑选 Codex 会话，用 `air d <会话ID>` 直接恢复指定的 dsh 会话。
-七个工具代号都支持这两种用法，并沿用 `ai` 的启动配置。dsh、Grok 和 Antigravity 列出当前目录的本地
-CLI 会话，另外四家打开各自的原生会话列表。
+八个工具代号都支持这两种用法，并沿用 `ai` 的启动配置。dsh、Grok 和 Antigravity 列出当前目录的本地
+CLI 会话，另外五家打开各自的原生会话列表（`air m` 调用 `mcode --session`）。
 
 可用布局：
 
@@ -241,7 +243,7 @@ source-file ~/.aipane/conf/tmux-window-wrap.conf
 
 - **原地安全重启（`ai-restart`）**：完整预览、失败记录处理与只读运行副本发布回滚（`bin/aipane-release`）统一见 [`docs/recovery-runtime.md`](docs/recovery-runtime.md)。
 - **macOS 完成通知**：各 Agent 专属通知 App、点击跳回目标 tmux 窗格与提示音覆盖入口记录在 [`docs/agent-notifications.md`](docs/agent-notifications.md)。
-- **dsh-TUI、Antigravity 与 Pi 集成**：活动态上报、精确会话恢复、启动前模型菜单与通知配置分别见 [`docs/dsh-integration.md`](docs/dsh-integration.md)、[`docs/antigravity-integration.md`](docs/antigravity-integration.md) 与 [`docs/pi-model-picker.md`](docs/pi-model-picker.md)。
+- **dsh-TUI、Antigravity、MiniMax Code 与 Pi 集成**：活动态上报、精确会话恢复、启动前模型菜单与通知配置分别见 [`docs/dsh-integration.md`](docs/dsh-integration.md)、[`docs/antigravity-integration.md`](docs/antigravity-integration.md)、[`docs/mcode-integration.md`](docs/mcode-integration.md) 与 [`docs/pi-model-picker.md`](docs/pi-model-picker.md)。
 
 ## 进程清理
 
@@ -304,7 +306,7 @@ npx skills add Async23/aipane --skill aipane-cold-critique
 ├── cmd/                     # ai/pane 与 kill* 命令
 ├── bin/                     # aipane-*、ai-restart 与 tmux-* 可执行文件
 ├── conf/                    # 可选 Ghostty + tmux 配置片段（不会被 init.zsh 加载）
-├── integrations/            # 7 个 AI CLI 的生命周期与通知 Adapter
+├── integrations/            # 8 个 AI CLI 的生命周期与通知 Adapter
 ├── skills/                  # aipane-* Agent Skills（完整索引见 skills/README.md）
 ├── scripts/                 # 可复现的合成 SVG 与演示 GIF 生成脚本
 ├── docs/                    # 工作台指南、键位速查、会话恢复机制、视觉资源与架构记录

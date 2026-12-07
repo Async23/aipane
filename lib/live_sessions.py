@@ -13,11 +13,13 @@ import json
 import os
 import re
 import shlex
+import sqlite3
 import stat
 import subprocess
 import time
 import urllib.parse
 import uuid
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -31,8 +33,56 @@ UUID_RE = re.compile(
 )
 CLAUDE_VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$")
 GENERIC_TITLES = frozenset(
-    {"", "agy", "antigravity", "codex", "codexx", "claude", "kimi", "dsh", "dsh-tui", "grok", "pi", "node"}
+    {
+        "",
+        "agy",
+        "antigravity",
+        "codex",
+        "codexx",
+        "claude",
+        "kimi",
+        "dsh",
+        "dsh-tui",
+        "grok",
+        "pi",
+        "node",
+        "mcode",
+        "minimax-code",
+    }
 )
+MCODE_STATUS_PREFIXES = frozenset(
+    {
+        "ready",
+        "working",
+        "needs approval",
+        "needs input",
+        "needs login",
+        "done",
+        "failed",
+        "stopped",
+        "error",
+    }
+)
+MCODE_PACKAGE_RE = re.compile(r"(?:^|/)@minimax-ai/code(?:@[^/\s]+)?(?:/|$)")
+MCODE_LSOF_PACKAGE_RE = re.compile(r"(?:^|/)@minimax-ai/code(?:/|$)")
+NODE_FLAGS_WITH_VALUE = frozenset(
+    {
+        "-r",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "--conditions",
+        "-C",
+        "--env-file",
+        "--env-file-if-exists",
+        "--max-old-space-size",
+        "--diagnostic-dir",
+        "--redirect-warnings",
+        "--title",
+    }
+)
+NODE_INLINE_CODE_FLAGS = frozenset({"-e", "--eval", "-p", "--print"})
 
 CANONICAL_AGENT = {
     "a": "antigravity",
@@ -48,6 +98,10 @@ CANONICAL_AGENT = {
     "grok": "grok",
     "k": "kimi",
     "kimi": "kimi",
+    "m": "mcode",
+    "mcode": "mcode",
+    "minimax": "mcode",
+    "minimax-code": "mcode",
     "p": "pi",
     "pi": "pi",
 }
@@ -59,6 +113,7 @@ DISPLAY_AGENT = {
     "dsh": "dsh",
     "grok": "grok",
     "kimi": "kimi",
+    "mcode": "mcode",
     "pi": "pi",
 }
 
@@ -208,6 +263,126 @@ def _is_pi_cmd(cmd: str) -> bool:
 def _is_dsh_cmd(cmd: str) -> bool:
     low = cmd.lower()
     return low in {"dsh", "dsh-tui", "dst"}
+
+
+def _split_cmd_tokens(raw: str) -> list[str]:
+    text = (raw or "").strip()
+    if not text:
+        return []
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+def _is_mcode_executable(token: str) -> bool:
+    base = os.path.basename((token or "").strip().lower().replace("\\", "/"))
+    return (
+        base in {"mcode", "minimax-code"}
+        or base.startswith("mcode-")
+        or base.startswith("minimax-code-")
+    )
+
+
+def _is_mcode_script_token(token: str) -> bool:
+    norm = (token or "").strip().lower().replace("\\", "/")
+    if not norm:
+        return False
+    return _is_mcode_executable(norm) or bool(MCODE_PACKAGE_RE.search(norm))
+
+
+def _find_node_script_token(args: list[str]) -> str:
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "--":
+            return args[idx + 1] if idx + 1 < len(args) else ""
+        if tok in NODE_INLINE_CODE_FLAGS or any(
+            tok.startswith(f"{flag}=") for flag in ("--eval", "--print")
+        ):
+            return ""
+        if tok in NODE_FLAGS_WITH_VALUE:
+            idx += 2
+            continue
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        return tok
+    return ""
+
+
+def _is_mcode_argv(tokens: list[str]) -> bool:
+    if not tokens:
+        return False
+    exe = tokens[0]
+    if _is_mcode_executable(exe):
+        return True
+    exe_base = os.path.basename(exe.lower().replace("\\", "/"))
+    if exe_base in {"node", "nodejs"}:
+        script = _find_node_script_token(tokens[1:])
+        return bool(script and _is_mcode_script_token(script))
+    return False
+
+
+def _is_mcode_cmd(cmd: str) -> bool:
+    return _is_mcode_argv(_split_cmd_tokens(cmd))
+
+
+def _is_mcode_ps_entry(comm_and_args: str) -> bool:
+    tokens = _split_cmd_tokens(comm_and_args)
+    if not tokens:
+        return False
+    if _is_mcode_executable(tokens[0]):
+        return True
+    first_base = os.path.basename(tokens[0].lower().replace("\\", "/"))
+    if first_base in {"node", "nodejs"}:
+        if len(tokens) >= 2 and os.path.basename(tokens[1].lower().replace("\\", "/")) in {"node", "nodejs"}:
+            return _is_mcode_argv(tokens[1:])
+        return _is_mcode_argv(tokens) or (len(tokens) >= 2 and _is_mcode_executable(tokens[1]))
+    return False
+
+
+def _extract_mcode_pane_title(raw: str) -> str:
+    text = " ".join((raw or "").split()).strip()
+    if not text:
+        return ""
+    if " | " in text:
+        parts = [part.strip() for part in text.split(" | ")]
+        if parts[-1].lower() in {"mcode", "minimax code", "minimax-code"}:
+            if len(parts) >= 3:
+                return _clean_title(" | ".join(parts[1:-1]).strip())
+            if len(parts) == 2:
+                return "" if parts[0].lower() in MCODE_STATUS_PREFIXES else _clean_title(parts[0])
+    return _clean_title(text)
+
+
+def _mcode_data_dir(environment: Mapping[str, str], home: Path) -> Path:
+    for key in ("MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"):
+        val = environment.get(key)
+        if val and val.strip():
+            return Path(val.strip()).expanduser()
+    return (home / ".minimax").expanduser()
+
+
+def _mcode_data_root_from_sqlite_path(path_str: str) -> str:
+    marker = "/v2/sqlite/runtime-state.sqlite"
+    idx = path_str.find(marker)
+    if idx <= 0:
+        return ""
+    tail = path_str[idx + len(marker) :]
+    if tail not in {"", "-wal", "-shm"}:
+        return ""
+    return path_str[:idx]
+
+
+def _norm_dir_key(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    try:
+        return str(Path(text).expanduser().resolve())
+    except OSError:
+        return os.path.normpath(os.path.expanduser(text))
 
 
 def _clean_title(raw: str) -> str:
@@ -423,7 +598,16 @@ def _run_lsof_batch(
             cur_pid = int(line[1:]) if line[1:].isdigit() else 0
             writable = False
             if cur_pid:
-                info.setdefault(cur_pid, {"ttys": set(), "writable_jsonl": [], "paths": []})
+                info.setdefault(
+                    cur_pid,
+                    {
+                        "ttys": set(),
+                        "writable_jsonl": [],
+                        "paths": [],
+                        "mcode_paths": [],
+                        "mcode_data_roots": [],
+                    },
+                )
         elif line.startswith("f"):
             writable = False
         elif line.startswith("a"):
@@ -437,6 +621,11 @@ def _run_lsof_batch(
                 entry["writable_jsonl"].append(name)
             if "pi-coding-agent" in name or "/.pi/" in name or "/pi/" in name:
                 entry["paths"].append(name)
+            mroot = _mcode_data_root_from_sqlite_path(name)
+            if mroot or MCODE_LSOF_PACKAGE_RE.search(name.lower().replace("\\", "/")):
+                entry["mcode_paths"].append(name)
+                if mroot and mroot not in entry["mcode_data_roots"]:
+                    entry["mcode_data_roots"].append(mroot)
     return info
 
 
@@ -828,8 +1017,9 @@ def _resolve_pi_node_pids(
     *,
     pgrep_runner: Callable[[list[str]], list[int]] | None = None,
     lsof_runner: Callable[[list[str]], str] | None = None,
-) -> set[str]:
-    """Return short TTYs where a live node process is confirmed to be Pi."""
+    node_lsof_data: Mapping[int, dict[str, Any]] | None = None,
+) -> tuple[set[str], dict[int, dict[str, Any]]]:
+    """Return (confirmed Pi short TTYs, cached node lsof data)."""
     candidates = [
         p
         for p in node_panes
@@ -837,16 +1027,192 @@ def _resolve_pi_node_pids(
         and (registry.get(p.pane_id) or {}).get("tool") in {"p", "pi"}
     ]
     if not candidates:
-        return set()
-    pids = _find_pids_by_name(("node",), pgrep_runner=pgrep_runner)
-    if not pids:
-        return set()
-    lsof_data = _run_lsof_batch(pids, lsof_runner=lsof_runner)
+        return set(), dict(node_lsof_data or {})
+    if node_lsof_data is not None:
+        lsof_data = dict(node_lsof_data)
+    else:
+        pids = _find_pids_by_name(("node",), pgrep_runner=pgrep_runner)
+        if not pids:
+            return set(), {}
+        lsof_data = _run_lsof_batch(pids, lsof_runner=lsof_runner)
     confirmed_ttys: set[str] = set()
     for entry in lsof_data.values():
         if entry["ttys"] and entry["paths"]:
             confirmed_ttys.update(entry["ttys"])
-    return confirmed_ttys
+    return confirmed_ttys, lsof_data
+
+
+def _run_ps_by_ttys(
+    ttys: list[str],
+    *,
+    ps_runner: Callable[[list[str]], str] | None = None,
+) -> str:
+    clean = sorted({t.removeprefix("/dev/").strip() for t in ttys if t and t.strip()})
+    if not clean:
+        return ""
+    args = ["ps", "-t", ",".join(clean), "-o", "tty=,comm=,args="]
+    try:
+        if ps_runner is not None:
+            return ps_runner(args)
+        res = subprocess.run(args, capture_output=True, text=True, timeout=2, check=False)
+        if res.returncode != 0:
+            return ""
+        return res.stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _collect_mcode_tty_state(
+    mcode_panes: list[RawPane],
+    candidate_node_panes: list[RawPane],
+    *,
+    node_lsof_data: Mapping[int, dict[str, Any]] | None = None,
+    pgrep_runner: Callable[[list[str]], list[int]] | None = None,
+    lsof_runner: Callable[[list[str]], str] | None = None,
+    ps_runner: Callable[[list[str]], str] | None = None,
+) -> dict[str, dict[str, str]]:
+    """Map confirmed mcode short TTY -> {'data_root': ...} without matching plain node."""
+    if not mcode_panes and not candidate_node_panes:
+        return {}
+    tty_state: dict[str, dict[str, str]] = {}
+
+    # 1. Fast path: mcode sets process.title = "minimax-code" (or runs as "mcode").
+    pids = _find_pids_by_name(("minimax-code", "mcode"), pgrep_runner=pgrep_runner)
+    if pids:
+        lsof_data = _run_lsof_batch(pids, lsof_runner=lsof_runner)
+        for entry in lsof_data.values():
+            ttys = entry.get("ttys") or set()
+            if not ttys:
+                continue
+            roots = entry.get("mcode_data_roots") or []
+            data_root = roots[0] if roots else ""
+            for tty in ttys:
+                slot = tty_state.setdefault(tty, {})
+                if data_root and not slot.get("data_root"):
+                    slot["data_root"] = data_root
+
+    # 2. Reuse node lsof data (or query injected runners) to detect early-boot @minimax-ai/code.
+    unresolved_nodes = [p for p in candidate_node_panes if p.short_tty and p.short_tty not in tty_state]
+    if unresolved_nodes:
+        effective_node_lsof = dict(node_lsof_data or {})
+        if not effective_node_lsof and (pgrep_runner is not None or lsof_runner is not None):
+            node_pids = _find_pids_by_name(("node",), pgrep_runner=pgrep_runner)
+            if node_pids:
+                effective_node_lsof = _run_lsof_batch(node_pids, lsof_runner=lsof_runner)
+        for entry in effective_node_lsof.values():
+            ttys = entry.get("ttys") or set()
+            mpaths = entry.get("mcode_paths") or []
+            if not ttys or not mpaths:
+                continue
+            roots = entry.get("mcode_data_roots") or []
+            data_root = roots[0] if roots else ""
+            for tty in ttys:
+                slot = tty_state.setdefault(tty, {})
+                if data_root and not slot.get("data_root"):
+                    slot["data_root"] = data_root
+
+    # 3. Fallback `ps -t` for any remaining node pane (catches early boot or platforms where pgrep misses).
+    unresolved_nodes = [p for p in candidate_node_panes if p.short_tty and p.short_tty not in tty_state]
+    if unresolved_nodes and (ps_runner is not None or (pgrep_runner is None and lsof_runner is None)):
+        ps_out = _run_ps_by_ttys([p.short_tty for p in unresolved_nodes], ps_runner=ps_runner)
+        for line in ps_out.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parts = stripped.split(None, 1)
+            if len(parts) < 2:
+                continue
+            tty_tok = parts[0].removeprefix("/dev/")
+            if _is_mcode_ps_entry(parts[1]):
+                tty_state.setdefault(tty_tok, {})
+
+    return tty_state
+
+
+def _load_mcode_sqlite_rows(data_root: Path) -> list[dict[str, Any]]:
+    db_path = data_root / "v2" / "sqlite" / "runtime-state.sqlite"
+    if not db_path.is_file():
+        return []
+    wanted = (
+        "session_id",
+        "workspace_dir",
+        "project_workspace_dir",
+        "title",
+        "created_at_ms",
+        "updated_at_ms",
+        "status",
+        "archived",
+        "visibility",
+        "session_kind",
+        "parent_session_id",
+        "history_relative_dir",
+    )
+    try:
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as conn:
+            table_cols = {
+                str(r[1])
+                for r in conn.execute("PRAGMA table_info(local_runtime_sessions)").fetchall()
+            }
+            cols = [c for c in wanted if c in table_cols]
+            if "session_id" not in cols:
+                return []
+            rows = conn.execute(
+                f"SELECT {', '.join(cols)} FROM local_runtime_sessions"
+            ).fetchall()
+    except (sqlite3.Error, OSError, ValueError):
+        return []
+
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        item = {col: row[i] for i, col in enumerate(cols)}
+        sid = item.get("session_id")
+        if isinstance(sid, str) and sid.strip():
+            item["session_id"] = sid.strip()
+            out.append(item)
+    return out
+
+
+def _resolve_mcode_sqlite_session(
+    rows: list[dict[str, Any]],
+    cwd: str,
+    pane_title: str,
+) -> dict[str, Any] | None:
+    target_cwd = _norm_dir_key(cwd)
+    if not target_cwd or not rows:
+        return None
+    candidates: list[dict[str, Any]] = []
+    for row in rows:
+        if row.get("archived"):
+            continue
+        kind = str(row.get("session_kind") or "conversation").strip().lower()
+        if kind != "conversation":
+            continue
+        ws = _norm_dir_key(str(row.get("workspace_dir") or ""))
+        pws = _norm_dir_key(str(row.get("project_workspace_dir") or ""))
+        if target_cwd not in {ws, pws}:
+            continue
+        candidates.append(row)
+    if not candidates:
+        return None
+
+    pane_mid = _extract_mcode_pane_title(pane_title)
+    pane_mid_low = pane_mid.lower() if pane_mid else ""
+
+    def _rank(row: dict[str, Any]) -> tuple[int, int, int]:
+        title_clean = _clean_title(str(row.get("title") or ""))
+        title_low = title_clean.lower()
+        title_score = 0
+        if pane_mid_low and title_low:
+            if title_low == pane_mid_low:
+                title_score = 2
+            elif title_low.startswith(pane_mid_low) or pane_mid_low.startswith(title_low):
+                title_score = 1
+        updated = _safe_int(str(row.get("updated_at_ms") or 0))
+        created = _safe_int(str(row.get("created_at_ms") or 0))
+        return (title_score, updated, created)
+
+    return max(candidates, key=_rank)
 
 
 def _resolve_single_raw_pane(
@@ -864,10 +1230,14 @@ def _resolve_single_raw_pane(
     environment: Mapping[str, str],
     home: Path,
     process_exists: Callable[[int], bool],
+    mcode_tty_map: Mapping[str, dict[str, str]] | None = None,
+    mcode_sqlite_cache: dict[Path, list[dict[str, Any]]] | None = None,
 ) -> LivePaneSession:
     cmd = pane.current_command
     act_rec = _parse_activity_record(pane.activity_record)
     reg_rec = registry.get(pane.pane_id) or {}
+    mcode_ttys = mcode_tty_map or {}
+    mcode_cache = mcode_sqlite_cache if mcode_sqlite_cache is not None else {}
 
     agent = ""
     sid = ""
@@ -1046,7 +1416,70 @@ def _resolve_single_raw_pane(
             sid = reg_rec["sid"]
             authority = "registry"
 
-    if not title:
+    # 8. MiniMax Code (explicit mcode/minimax-code binary or verified node running mcode)
+    elif _is_mcode_cmd(cmd) or (cmd.lower() == "node" and pane.short_tty in mcode_ttys):
+        agent = "mcode"
+        tty_info = mcode_ttys.get(pane.short_tty) or {}
+        mcode_act = act_rec.get("mcode") if (isinstance(act_rec, dict) and isinstance(act_rec.get("mcode"), dict)) else None
+        data_root_str = ""
+        if mcode_act and isinstance(mcode_act.get("data_dir"), str) and mcode_act["data_dir"].strip():
+            data_root_str = mcode_act["data_dir"].strip()
+        elif tty_info.get("data_root"):
+            data_root_str = tty_info["data_root"]
+        data_root = Path(data_root_str).expanduser() if data_root_str else _mcode_data_dir(environment, home)
+
+        if mcode_act and isinstance(mcode_act.get("session_id"), str) and mcode_act["session_id"].strip():
+            sid = mcode_act["session_id"].strip()
+            authority = "mcode_activity"
+            if isinstance(mcode_act.get("cwd"), str) and mcode_act["cwd"].strip():
+                cwd = mcode_act["cwd"].strip()
+            if data_root_str:
+                storage_root = str(data_root)
+        elif (
+            isinstance(act_rec, dict)
+            and act_rec.get("agent") == "mcode"
+            and isinstance(act_rec.get("session"), dict)
+            and isinstance(act_rec["session"].get("id"), str)
+            and act_rec["session"]["id"].strip()
+        ):
+            sid = act_rec["session"]["id"].strip()
+            authority = "mcode_activity"
+            if data_root_str:
+                storage_root = str(data_root)
+        elif reg_rec.get("tool") in {"m", "mcode"} and reg_rec.get("sid"):
+            sid = reg_rec["sid"]
+            authority = "registry"
+            if reg_rec.get("cwd") and not cwd:
+                cwd = reg_rec["cwd"]
+            if data_root_str:
+                storage_root = str(data_root)
+        elif not cwd and mcode_act and isinstance(mcode_act.get("cwd"), str) and mcode_act["cwd"].strip():
+            cwd = mcode_act["cwd"].strip()
+
+        sqlite_rows = mcode_cache.get(data_root)
+        if sqlite_rows is None:
+            sqlite_rows = _load_mcode_sqlite_rows(data_root)
+            mcode_cache[data_root] = sqlite_rows
+
+        if not sid and sqlite_rows:
+            matched_row = _resolve_mcode_sqlite_session(sqlite_rows, cwd, pane.pane_title)
+            if matched_row:
+                sid = str(matched_row["session_id"])
+                authority = "mcode_sqlite"
+                title = _clean_title(str(matched_row.get("title") or ""))
+                storage_root = str(data_root)
+        elif sid and sqlite_rows:
+            for row in sqlite_rows:
+                if row.get("session_id") == sid:
+                    title = _clean_title(str(row.get("title") or ""))
+                    if not storage_root:
+                        storage_root = str(data_root)
+                    break
+
+        if not title:
+            title = _extract_mcode_pane_title(pane.pane_title)
+
+    if not title and agent != "mcode":
         title = _clean_title(pane.pane_title)
 
     return LivePaneSession(
@@ -1089,6 +1522,7 @@ def list_live_panes(
     pgrep_runner: Callable[[list[str]], list[int]] | None = None,
     lsof_runner: Callable[[list[str]], str] | None = None,
     process_exists: Callable[[int], bool] | None = None,
+    ps_runner: Callable[[list[str]], str] | None = None,
 ) -> list[LivePaneSession]:
     """Resolve live tmux panes to their current authoritative AI session IDs."""
     env = dict(os.environ if environment is None else environment)
@@ -1108,6 +1542,7 @@ def list_live_panes(
     claude_panes = [p for p in raw_panes if _is_claude_cmd(p.current_command)]
     kimi_panes = [p for p in raw_panes if _is_kimi_cmd(p.current_command)]
     pi_explicit = [p for p in raw_panes if _is_pi_cmd(p.current_command)]
+    mcode_explicit = [p for p in raw_panes if _is_mcode_cmd(p.current_command)]
     node_or_dsh = [p for p in raw_panes if _is_dsh_cmd(p.current_command) or p.current_command.lower() == "node"]
 
     codex_tty_map, codex_tty_pids = _collect_codex_tty_state(
@@ -1127,7 +1562,7 @@ def list_live_panes(
     non_dsh_nodes = [p for p in node_or_dsh if p.pane_id not in dsh_by_pane]
 
     # Only read registry.jsonl when at least one pane may actually consult it.
-    needs_registry = bool(pi_explicit or non_dsh_nodes) or any(
+    needs_registry = bool(pi_explicit or mcode_explicit or non_dsh_nodes) or any(
         len(codex_tty_map.get(p.short_tty, [])) != 1 for p in codex_panes
     ) or any(
         p.claude_target not in claude_by_target and p.pane_id not in claude_by_pane
@@ -1141,9 +1576,23 @@ def list_live_panes(
         if needs_registry
         else {}
     )
-    pi_node_ttys = _resolve_pi_node_pids(
+    pi_node_ttys, node_lsof_data = _resolve_pi_node_pids(
         non_dsh_nodes, registry, pgrep_runner=pgrep_runner, lsof_runner=lsof_runner
     )
+    candidate_mcode_nodes = [
+        p
+        for p in non_dsh_nodes
+        if p.current_command.lower() == "node" and p.short_tty not in pi_node_ttys
+    ]
+    mcode_tty_map = _collect_mcode_tty_state(
+        mcode_explicit,
+        candidate_mcode_nodes,
+        node_lsof_data=node_lsof_data,
+        pgrep_runner=pgrep_runner,
+        lsof_runner=lsof_runner,
+        ps_runner=ps_runner,
+    )
+    mcode_sqlite_cache: dict[Path, list[dict[str, Any]]] = {}
 
     resolved = [
         _resolve_single_raw_pane(
@@ -1157,6 +1606,8 @@ def list_live_panes(
             dsh_by_pane=dsh_by_pane,
             grok_tty_map=grok_tty_map,
             pi_node_ttys=pi_node_ttys,
+            mcode_tty_map=mcode_tty_map,
+            mcode_sqlite_cache=mcode_sqlite_cache,
             environment=env,
             home=resolved_home,
             process_exists=exists_fn,

@@ -59,6 +59,17 @@ Kimi Code starts activity from `TurnStarted`, available since Kimi Code 0.32.0.
 plugin commands, goal continuations, and other non-user origins bypass it even
 though the Agent is running. Terminal lifecycle events clear the marker.
 
+MiniMax Code (`mcode`) loads user hooks from `~/.minimax/hooks.json` (template:
+[`mcode/hooks.json`](mcode/hooks.json)). The file must include top-level
+`"enabled": true` and stay a regular file inside `~/.minimax/` (do not symlink
+it to an external repo). Because `mcode` strips `TMUX`/`TMUX_PANE` from hook
+subprocesses and reaps `-child.pid` after hook exit, `bin/aipane-mcode-activity`
+and `bin/aipane-mcode-notify` resolve `(pane_id, tmux_socket)` synchronously via
+ancestor `PPID` → TTY → `tmux list-panes` (`lib/mcode_hook.py`), and desktop
+delivery runs in a `start_new_session=True` worker. Set
+`tui.notifications.when: never` in `~/.minimax/config.yaml` to avoid duplicate
+Ghostty OSC 9 notifications; see [MiniMax Code integration](../docs/mcode-integration.md).
+
 The JSON and TOML files are mergeable configuration fragments; do not replace
 an existing user configuration wholesale.
 After updating registrations, run `aipane-doctor` to verify that their local
@@ -80,5 +91,6 @@ changing the process argv, so this Adapter records the new session id on every
 | Kimi Code | `kimi/hooks.toml` | `~/.kimi-code/config.toml` |
 | Pi | `pi/aipane-bind.ts` | `~/.pi/agent/extensions/` |
 | Antigravity CLI | [`antigravity/`](../docs/antigravity-integration.md) | `~/.gemini/config/hooks.json` and CLI `statusLine` |
+| MiniMax Code (`mcode`) | [`mcode/hooks.json`](mcode/hooks.json) ([guide](../docs/mcode-integration.md)) | `~/.minimax/hooks.json` (regular file with `"enabled": true`) |
 
 Pi uses `@async23/pi-tmux-window-wrap` separately for Agent Activity.

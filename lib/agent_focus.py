@@ -59,9 +59,15 @@ def main(agent: str = "dsh") -> int:
             call("switch-client", "-t", f"={session}")
             state = "session-selected"
 
-    default_log = (Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh") / "logs/dsh-focus.log"
-                   if agent == "dsh" else Path(os.environ.get("AIPANE_STATE_DIR") or
-                   Path.home() / ".local/share/aipane") / "agy/focus.jsonl")
+    default_log = (
+        Path(os.environ.get("DSH_HOME") or Path.home() / ".dsh") / "logs/dsh-focus.log"
+        if agent == "dsh"
+        else Path(
+            os.environ.get("AIPANE_STATE_DIR") or Path.home() / ".local/share/aipane"
+        )
+        / agent
+        / "focus.jsonl"
+    )
     log = Path(os.environ.get(f"AIPANE_{agent.upper()}_FOCUS_LOG") or default_log)
     try:
         log.parent.mkdir(mode=0o700, parents=True, exist_ok=True)

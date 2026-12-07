@@ -28,6 +28,7 @@ fallback delivery paths use the same sound.
 | 4 | Kimi Code | `bin/aipane-kimi-notify` | — |
 | 5 | dsh-TUI / dsh Web | [`bin/aipane-dsh-notify`](../bin/aipane-dsh-notify) ([installation](dsh-notifications.md)) | — |
 | 6 | Antigravity CLI | [`bin/aipane-agy`](../bin/aipane-agy) ([installation](antigravity-integration.md)) | — |
+| 7 | MiniMax Code | [`bin/aipane-mcode-notify`](../bin/aipane-mcode-notify) ([installation](mcode-integration.md)) | `MCODE_NOTIFY_SOUND` |
 
 Kimi Code's selected notification icon is **04 / 雾蓝**. Its tracked
 [SVG](../native/icons/kimi-code.svg) keeps the official Kimi geometry and adds
@@ -212,6 +213,29 @@ and the reason (`internal_title` or `internal_recap`), without conversation text
 Codex subagent titles use `<tmux coordinate> · L<depth> · <main task title>`.
 Missing coordinates or depth are omitted.
 
+## MiniMax Code
+
+[`bin/aipane-mcode-notify`](../bin/aipane-mcode-notify) handles `Stop`
+(completion, using the shared random sound pool or `MCODE_NOTIFY_SOUND`),
+`PermissionRequest` (` · 需要批准`, system default sound), and `PreToolUse`
+with `matcher: "ask_user"` (` · 等待回答`, system default sound), ignoring
+subagent events (`agent_id` present). Because `mcode` strips `TMUX`/`TMUX_PANE`
+and sends `SIGKILL` to `-child.pid` after hook exit, the adapter resolves
+`(pane_id, tmux_socket)` synchronously via ancestor `PPID` → TTY →
+`tmux list-panes` (`lib/mcode_hook.py`) before spawning a detached
+`start_new_session=True` delivery worker.
+
+The dedicated sender is `~/Applications/MCode Notifier.app` (Bundle ID
+`com.alfheim.mcode-notifier`, executable `Contents/MacOS/mcode-notifier`),
+built from shared `native/agent-notifier.m` and [`native/icons/mcode.svg`](../native/icons/mcode.svg)
+via [`bin/build-mcode-notifier`](../bin/build-mcode-notifier). Click-to-focus
+routes through [`bin/aipane-mcode-focus`](../bin/aipane-mcode-focus)
+(`lib/agent_focus.py`). Set `tui.notifications.when: never` in
+`~/.minimax/config.yaml` to prevent duplicate built-in Ghostty OSC 9 alerts.
+Full hook installation (`~/.minimax/hooks.json` regular-file requirement),
+dry-run (`MCODE_NOTIFY_DRY_RUN=1` / `--preview`), and tracer verification
+(`--test-notification`) are documented in [MiniMax Code integration](mcode-integration.md).
+
 Run the Interface and compatibility contracts with:
 
 ```bash
@@ -220,4 +244,5 @@ python3 tests/test_codex_question_notify.py
 python3 tests/test_claude_notify.py
 python3 tests/test_agent_notification_sounds.py
 python3 tests/test_kimi_notify.py
+python3 tests/test_mcode_notify.py
 ```

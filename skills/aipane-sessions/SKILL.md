@@ -1,6 +1,6 @@
 ---
 name: aipane-sessions
-description: "使用 aipane-sessions 查询、定位并读取跨 7 个编程 Agent（Claude Code、Codex、dsh-TUI、Grok、Pi、Kimi Code、Antigravity）的本地会话历史。用于跨 Agent 交接、同窗口隔壁 tmux pane 检查、精确会话 ID 回溯，或按关键词与时间检索历史记录。"
+description: "使用 aipane-sessions 查询、定位并读取跨 8 个编程 Agent（Claude Code、Codex、dsh-TUI、Grok、Pi、Kimi Code、Antigravity、MiniMax Code）的本地会话历史。用于跨 Agent 交接、同窗口隔壁 tmux pane 检查、精确会话 ID 回溯，或按关键词与时间检索历史记录。"
 ---
 
 # 本地 Agent 会话检索
@@ -49,7 +49,7 @@ description: "使用 aipane-sessions 查询、定位并读取跨 7 个编程 Age
 - **读取后必须核对 `complete` 与 `warnings`**：`read` 会将发现的分段与活体 pane 活跃路径（`--pane`）及 Codex `state_*.sqlite` 元数据交叉校验。若 `complete` 为 `false` 或 `warnings` 非空，须向用户报告告警，不得假设历史完整。
 - **按需选择 `read` 深度**：`--view timeline` 默认截断长消息，并裁剪被后续分段取代的 Codex 回滚尾部（查看已回滚轮次时加 `--include-superseded`）；加 `--full` 获取完整归一化对话文本。需要原始工具输入输出或内嵌截图时，使用 `--view export`（图片会解包至 `attachments/` 并在 `manifest.json` 中建索引）。
 
-## 支持范围（验证于 2026-11-23）
+## 支持范围（验证于 2026-12-07）
 
-- 支持的 `--agent` 取值：`claude`、`codex`（多分段 rollout、`.jsonl.zst`、`history_base` 谱系与 `archived_sessions`）、`dsh`（透明解压 `.zstd`）、`grok`、`pi`、`kimi`（`~/.kimi-code` 与 `~/.kimi`）、`antigravity`（别名 `agy`；IDE 会话 ID 以 `ide/<id>` 区分）。
+- 支持的 `--agent` 取值：`claude`、`codex`（多分段 rollout、`.jsonl.zst`、`history_base` 谱系与 `archived_sessions`）、`dsh`（透明解压 `.zstd`）、`grok`、`pi`、`kimi`（`~/.kimi-code` 与 `~/.kimi`）、`antigravity`（别名 `agy`；IDE 会话 ID 以 `ide/<id>` 区分）、`mcode`（MiniMax Code，别名 `minimax`、`minimax-code`；读取 `v2/sqlite/runtime-state.sqlite` 与 `v2/sessions/.../messages.jsonl`，支持 `MINIMAX_DATA_DIR` / `MAVIS_DATA_DIR`）。
 - 零索引设计：无需后台索引器或数据库初始化；历史记录庞大时优先用 `--agent` 或 `--days` 缩小范围。

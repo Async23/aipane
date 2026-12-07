@@ -5,8 +5,8 @@ usage() {
   cat <<'EOF'
 Usage: air <tool> [session-id]
 
-  x Codex       c Claude Code   d dsh-TUI   g Grok
-  p Pi          k Kimi Code     a Antigravity
+  x Codex       c Claude Code   d dsh-TUI       g Grok
+  p Pi          k Kimi Code     a Antigravity   m MiniMax Code
 
 Omit the ID to choose a session. Supply an ID to resume it directly.
 EOF
@@ -16,7 +16,7 @@ if (( $# == 1 )) && [[ "$1" == -h || "$1" == --help ]]; then
   usage
   exit 0
 fi
-if (( $# < 1 || $# > 2 )) || [[ "$1" != [xcdgpka] ]]; then
+if (( $# < 1 || $# > 2 )) || [[ "$1" != [xcdgpkam] ]]; then
   usage >&2
   exit 2
 fi
@@ -42,7 +42,7 @@ case "$tool" in
     option=--resume
     (( $# )) && option=--session
     ;;
-  k) option=--session ;;
+  k|m) option=--session ;;
   a) option=--conversation ;;
 esac
 

@@ -14,7 +14,7 @@ from session_fixtures import write_jsonl
 
 COMMAND = Path(__file__).resolve().parents[1] / "bin/aipane-resume"
 TOOLS = {"x": "CODEX", "c": "CLAUDE", "d": "DSH", "g": "GROK",
-         "p": "PI", "k": "KIMI", "a": "AGY"}
+         "p": "PI", "k": "KIMI", "a": "AGY", "m": "MCODE"}
 SID = "aa11aa11-1111-4111-8111-111111111111"
 OTHER = "bb22bb22-2222-4222-8222-222222222222"
 
@@ -39,7 +39,7 @@ class ManualResumeTests(unittest.TestCase):
 
     def test_exact_ids_go_through_each_configured_launcher_as_one_argument(self):
         flags = {"x": "resume", "c": "--resume", "d": "--resume", "g": "--resume",
-                 "p": "--session", "k": "--session", "a": "--conversation"}
+                 "p": "--session", "k": "--session", "a": "--conversation", "m": "--session"}
         for key, flag in flags.items():
             with self.subTest(key=key):
                 sid = "opaque id ' with $ punctuation"
@@ -48,15 +48,18 @@ class ManualResumeTests(unittest.TestCase):
                 self.assertEqual(json.loads(result.stdout), [key, flag, sid])
 
     def test_native_pickers_omit_the_id(self):
-        for key, flag in {"x": "resume", "c": "--resume", "p": "--resume", "k": "--session"}.items():
+        for key, flag in {"x": "resume", "c": "--resume", "p": "--resume",
+                          "k": "--session", "m": "--session"}.items():
             with self.subTest(key=key):
                 result = self.run_air(key)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(json.loads(result.stdout), [key, flag])
 
     def test_usage_cannot_become_a_new_launch(self):
-        self.assertEqual(self.run_air("--help").returncode, 0)
-        for args in [(), ("dx",), ("d", ""), ("x", "--last"), ("x", "one", "two")]:
+        help_result = self.run_air("--help")
+        self.assertEqual(help_result.returncode, 0)
+        self.assertIn("m MiniMax Code", help_result.stdout)
+        for args in [(), ("dx",), ("d", ""), ("x", "--last"), ("m", "--last"), ("x", "one", "two")]:
             with self.subTest(args=args):
                 result = self.run_air(*args)
                 self.assertEqual(result.returncode, 2, result.stderr)

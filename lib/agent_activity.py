@@ -43,6 +43,7 @@ from agent_activity_contract import (
     ActivityError,
 )
 from dsh_activity import read_runtime as read_dsh_activity_runtime
+from mcode_hook import mcode_data_dir, parse_mcode_pane_title
 
 
 __all__ = (
@@ -61,6 +62,7 @@ __all__ = (
     "capture_process_snapshot",
     "codex_goal_state",
     "codex_thread_identity",
+    "is_mcode_command",
 )
 
 
@@ -133,6 +135,7 @@ class PaneActivity:
     marker_updated_at: str = ""
     record: str = ""
     waiting_marker: str = ""
+    pane_title: str = ""
 
 
 @dataclass(frozen=True)
@@ -156,6 +159,7 @@ class ActivityReport:
     record: str
     accepted: bool
     wake: bool
+    waiting: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -465,6 +469,19 @@ class TmuxActivityAdapter:
             self.last_clients_need_os_theme = None
         return owner, panes
 
+    def read_pane_title(self, target: str) -> str:
+        try:
+            completed = self._run(
+                "display-message",
+                "-p",
+                "-t",
+                target,
+                "#{pane_title}",
+            )
+        except ActivityReadError:
+            return ""
+        return completed.stdout.rstrip("\n")
+
     def set_option(self, target: str, option: str, value: str) -> None:
         self._run(
             "set-option",
@@ -567,6 +584,12 @@ class InMemoryActivityAdapter:
             ListedPaneActivity(self.attached.get(pane_id, False), pane)
             for pane_id, pane in self.panes.items()
         ]
+
+    def read_pane_title(self, target: str) -> str:
+        try:
+            return self.panes[self._pane_id(target)].pane_title
+        except ActivityReadError:
+            return ""
 
     def set_option(self, target: str, option: str, value: str) -> None:
         pane_id = self._pane_id(target)
@@ -1428,6 +1451,111 @@ def is_kimi_command(current_command):
     return current_command == "kimi" or current_command.startswith("kimi-")
 
 
+_MCODE_PACKAGE_RE = re.compile(r"(?:^|/)@minimax-ai/code(?:@[^/\s]+)?(?:/|$)")
+_NODE_EVAL_FLAGS = frozenset({"-e", "--eval", "-p", "--print"})
+_NODE_VALUE_FLAGS = frozenset(
+    {
+        "-r",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "-C",
+        "--conditions",
+        "--env-file",
+        "--env-file-if-exists",
+        "--inspect",
+        "--inspect-brk",
+        "--inspect-port",
+        "--max-old-space-size",
+        "--title",
+        "--redirect-warnings",
+        "--diagnostic-dir",
+        "--heapsnapshot-signal",
+        "--cpu-prof-dir",
+        "--cpu-prof-name",
+        "--heap-prof-dir",
+        "--heap-prof-name",
+    }
+)
+
+
+def _is_mcode_name(name: str) -> bool:
+    low = name.lower()
+    return low in {"mcode", "minimax-code"} or low.startswith(
+        ("mcode-", "minimax-code-")
+    )
+
+
+def _is_mcode_script_token(token: str) -> bool:
+    if not token:
+        return False
+    if _is_mcode_name(Path(token).name):
+        return True
+    return bool(_MCODE_PACKAGE_RE.search(token))
+
+
+def is_mcode_command(current_command: str) -> bool:
+    if not isinstance(current_command, str):
+        return False
+    cmd = current_command.strip()
+    if not cmd:
+        return False
+    try:
+        tokens = shlex.split(cmd)
+    except ValueError:
+        tokens = cmd.split()
+    if not tokens:
+        return False
+
+    idx = 0
+    while idx < len(tokens) and Path(tokens[idx]).name == "env":
+        idx += 1
+        while idx < len(tokens) and (
+            tokens[idx].startswith("-") or "=" in tokens[idx]
+        ):
+            idx += 1
+    if idx >= len(tokens):
+        return False
+
+    exe_token = tokens[idx]
+    exe_base = Path(exe_token).name.lower()
+    if _is_mcode_name(exe_base) or _MCODE_PACKAGE_RE.search(exe_token):
+        return True
+
+    if exe_base in {"node", "nodejs"}:
+        pos = idx + 1
+        while pos < len(tokens):
+            tok = tokens[pos]
+            if tok == "--":
+                pos += 1
+                break
+            if tok in _NODE_EVAL_FLAGS or any(
+                tok.startswith(flag + "=") for flag in ("--eval", "--print")
+            ):
+                return False
+            if tok in _NODE_VALUE_FLAGS:
+                pos += 2
+                continue
+            if tok.startswith("-"):
+                pos += 1
+                continue
+            return _is_mcode_script_token(tok)
+        if pos < len(tokens):
+            return _is_mcode_script_token(tokens[pos])
+        return False
+
+    return False
+
+
+def _is_mcode_record(raw_record: str) -> bool:
+    record = _record_object(raw_record)
+    return record is not None and (
+        record.get("agent") == "mcode"
+        or isinstance(record.get("mcode"), Mapping)
+    )
+
+
 def grok_idle_supersedes_marker(
     state,
     current_command,
@@ -1844,6 +1972,7 @@ class AgentActivity:
                 state,
                 normalized,
                 now_ms=timestamp,
+                owner=owner,
             )
             if not decision.accepted:
                 return ActivityReportResult(
@@ -1854,6 +1983,11 @@ class AgentActivity:
 
             desired_marker = (
                 pane.current_command if decision.state == "busy" else ""
+            )
+            desired_waiting = (
+                pane.current_command
+                if (decision.state == "busy" and decision.waiting is True)
+                else ""
             )
             changes: list[tuple[str, str | None]] = []
             if decision.record != pane.record:
@@ -1879,7 +2013,9 @@ class AgentActivity:
                 )
             )
             changes.append((ACTIVITY_REPORTER_OPTION, pane.current_command))
-            if decision.state == "idle" or pane.marker != desired_marker:
+            if decision.waiting is not None:
+                changes.append((ACTIVITY_WAITING_OPTION, desired_waiting or None))
+            elif decision.state == "idle" or pane.marker != desired_marker:
                 changes.append((ACTIVITY_WAITING_OPTION, None))
             changes.append(
                 (ACTIVITY_MARKER_OPTION, desired_marker or None)
@@ -1893,10 +2029,14 @@ class AgentActivity:
                 decision.state == "busy"
                 and pane.marker == desired_marker
                 and pane.reporter == pane.current_command
-                and event_name not in {"PreToolUse", "StatusLine"}
+                and event_name not in {"PreToolUse", "PostToolUse", "StatusLine"}
             )
             marker_changed = pane.marker != desired_marker
-            if marker_changed or repeated_busy:
+            waiting_changed = (
+                decision.waiting is not None
+                and pane.waiting_marker != desired_waiting
+            )
+            if marker_changed or waiting_changed or repeated_busy:
                 self._wake_best_effort()
             return ActivityReportResult(
                 state=decision.state,
@@ -2144,6 +2284,13 @@ class AgentActivity:
                     and marked_busy
                     and bool(pane.record)
                 )
+                or (
+                    (
+                        is_mcode_command(pane.current_command)
+                        or _is_mcode_record(pane.record)
+                    )
+                    and bool(pane.record)
+                )
             )
             if stable_repair and view.repairable:
                 candidate = (
@@ -2235,7 +2382,9 @@ class AgentActivity:
     def _can_wait(pane: PaneActivity) -> bool:
         return (pane.current_command == "agy" or _is_codex_command(pane.current_command)
                 or _agent_commands_compatible("claude", pane.current_command)
-                or '"dsh_runtime"' in pane.record)
+                or '"dsh_runtime"' in pane.record
+                or is_mcode_command(pane.current_command)
+                or _is_mcode_record(pane.record))
 
     def _sync_waiting(self, pane: PaneActivity, view: ActivityView) -> None:
         """Publish only transitions, rechecking live evidence under the pane lock."""
@@ -2327,6 +2476,34 @@ class AgentActivity:
             return None
         owner = record.get("owner")
         identity = record.get("pane")
+        mcode_data = record.get("mcode")
+        if (
+            record.get("agent") == "mcode"
+            and isinstance(mcode_data, dict)
+            and isinstance(owner, str)
+            and owner == pane.current_command
+            and (is_mcode_command(owner) or owner == "node")
+            and isinstance(identity, dict)
+            and identity.get("id") == pane.pane_id
+            and (not identity.get("tty") or identity.get("tty") == pane.pane_tty)
+            and (not identity.get("socket") or identity.get("socket") == pane.socket_path)
+            and (
+                not identity.get("server_pid")
+                or str(identity.get("server_pid", "")) == pane.server_pid
+            )
+        ):
+            process = record.get("process")
+            if isinstance(process, dict) and process and not self._same_process(process, pane):
+                return None
+            session_id = mcode_data.get("session_id")
+            if isinstance(session_id, str) and session_id:
+                cwd = mcode_data.get("cwd")
+                return ActivitySession(
+                    session_id=session_id,
+                    tool_key="m",
+                    cwd=cwd if isinstance(cwd, str) else "",
+                )
+            return None
         root = record.get("root")
         session_id = root.get("session_id") if isinstance(root, dict) else None
         if (
@@ -2420,6 +2597,10 @@ class AgentActivity:
                         (
                             ACTIVITY_UPDATED_AT_OPTION,
                             str(time.time_ns() // 1_000_000),
+                        ),
+                        (
+                            ACTIVITY_WAITING_OPTION,
+                            fresh.current_command if fresh_view.waiting else None,
                         ),
                         (ACTIVITY_MARKER_OPTION, fresh.current_command),
                     )
@@ -2538,6 +2719,7 @@ class AgentActivity:
         payload: Mapping[str, object] | None = None,
         *,
         now_ms: int | None = None,
+        owner: str = "",
     ) -> ActivityReport:
         if state not in {"busy", "idle"}:
             raise ValueError(f"unsupported Agent Activity state: {state}")
@@ -2547,6 +2729,11 @@ class AgentActivity:
         event_name = payload.get("hook_event_name") or payload.get("type") or ""
         session_id = payload.get("session_id") or payload.get("thread-id")
         turn_id = payload.get("turn_id") or payload.get("turn-id")
+        is_mcode = (
+            is_mcode_command(owner)
+            or is_mcode_command(pane.current_command)
+            or payload.get("_agent") == "mcode"
+        )
 
         if (existing is not None and "dsh_runtime" in existing
                 and "dsh_runtime" not in payload):
@@ -2561,6 +2748,16 @@ class AgentActivity:
                     accepted=False,
                     wake=False,
                 )
+
+        if is_mcode:
+            return self._prepare_mcode_report(
+                pane,
+                state,
+                payload,
+                existing=existing,
+                event_name=str(event_name) if isinstance(event_name, str) else "",
+                now_ms=now_ms,
+            )
 
         if (
             existing is None
@@ -2823,6 +3020,278 @@ class AgentActivity:
             wake=True,
         )
 
+    def _prepare_mcode_report(
+        self,
+        pane: PaneActivity,
+        state: str,
+        payload: Mapping[str, object],
+        *,
+        existing: Mapping[str, object] | None,
+        event_name: str,
+        now_ms: int,
+    ) -> ActivityReport:
+        if payload.get("agent_id") or event_name in {"SubagentStart", "SubagentStop"}:
+            existing_state = (
+                existing.get("reported") if isinstance(existing, Mapping) else None
+            )
+            return ActivityReport(
+                state=(
+                    str(existing_state)
+                    if existing_state in {"busy", "idle"}
+                    else "unknown"
+                ),
+                record=pane.record,
+                accepted=False,
+                wake=False,
+            )
+
+        tool_name = payload.get("tool_name")
+        tool_name_str = tool_name.strip() if isinstance(tool_name, str) else ""
+        waiting = False
+        waiting_kind = ""
+        effective_state = state
+        if event_name == "SessionStart":
+            effective_state = "idle"
+        elif event_name == "UserPromptSubmit":
+            effective_state = "busy"
+        elif event_name == "PermissionRequest":
+            effective_state = "busy"
+            waiting = True
+            waiting_kind = "approval"
+        elif event_name == "PreToolUse":
+            effective_state = "busy"
+            if tool_name_str == "ask_user":
+                waiting = True
+                waiting_kind = "question"
+        elif event_name == "PostToolUse":
+            effective_state = "busy"
+        elif event_name in {"Stop", "SessionEnd"}:
+            effective_state = "idle"
+        else:
+            waiting = effective_state == "busy" and bool(payload.get("waiting"))
+            waiting_kind = (
+                str(payload.get("waiting_kind") or "") if waiting else ""
+            )
+
+        existing_mcode = (
+            existing.get("mcode")
+            if (
+                isinstance(existing, Mapping)
+                and existing.get("agent") == "mcode"
+                and isinstance(existing.get("mcode"), Mapping)
+                and self._record_matches_pane(
+                    existing, pane, str(existing.get("reported") or "")
+                )
+            )
+            else None
+        )
+        raw_sid = payload.get("session_id")
+        mcode_sid = (
+            raw_sid.strip()
+            if isinstance(raw_sid, str) and raw_sid.strip()
+            else str((existing_mcode or {}).get("session_id") or "")
+        )
+        raw_cwd = payload.get("cwd")
+        mcode_cwd = (
+            raw_cwd.strip()
+            if isinstance(raw_cwd, str) and raw_cwd.strip()
+            else str((existing_mcode or {}).get("cwd") or "")
+        )
+        raw_turn = payload.get("turn_id")
+        mcode_turn_id = (
+            raw_turn.strip()
+            if isinstance(raw_turn, str) and raw_turn.strip()
+            else str((existing_mcode or {}).get("turn_id") or "")
+        )
+        data_dir = str(mcode_data_dir(self.environment))
+
+        if (
+            existing is not None
+            and existing_mcode is not None
+            and event_name in {"PreToolUse", "PostToolUse"}
+            and effective_state == "busy"
+            and existing.get("reported") == "busy"
+            and bool(existing_mcode.get("waiting")) == waiting
+            and str(existing_mcode.get("waiting_kind") or "") == waiting_kind
+            and str(existing_mcode.get("session_id") or "") == mcode_sid
+            and str(existing_mcode.get("cwd") or "") == mcode_cwd
+            and str(existing_mcode.get("turn_id") or "") == mcode_turn_id
+            and (pane.waiting_marker == pane.current_command) == waiting
+        ):
+            return ActivityReport(
+                state="busy",
+                record=pane.record,
+                accepted=True,
+                wake=False,
+                waiting=waiting,
+            )
+
+        record: dict[str, object] = {
+            "version": 1,
+            "revision": uuid.uuid4().hex,
+            "generation": uuid.uuid4().hex,
+            "owner": pane.current_command,
+            "agent": "mcode",
+            "reported": effective_state,
+            "updated_at": now_ms,
+            "pane": {
+                "id": pane.pane_id,
+                "tty": pane.pane_tty,
+                "socket": pane.socket_path,
+                "server_pid": pane.server_pid,
+            },
+            "process": dict(self.process_identity(pane)),
+            "mcode": {
+                "session_id": mcode_sid,
+                "cwd": mcode_cwd,
+                "data_dir": data_dir,
+                "turn_id": mcode_turn_id,
+                "waiting": waiting,
+                "waiting_kind": waiting_kind,
+                "event": event_name,
+            },
+        }
+        return ActivityReport(
+            state=effective_state,
+            record=json.dumps(record, separators=(",", ":")),
+            accepted=True,
+            wake=True,
+            waiting=waiting,
+        )
+
+    def _node_pane_has_mcode(
+        self,
+        pane: PaneActivity,
+        process_snapshot: ProcessSnapshot | None = None,
+    ) -> bool:
+        tty = pane.pane_tty.removeprefix("/dev/")
+        if not tty:
+            return False
+        if process_snapshot is not None:
+            pane_dev = process_snapshot.tty_device(pane.pane_tty)
+            for entry in process_snapshot.entries.values():
+                if not entry.command or entry.stat.startswith("Z"):
+                    continue
+                if pane_dev is not None and entry.tdev_pair is not None:
+                    if entry.tdev_pair != pane_dev:
+                        continue
+                elif entry.tdev.removeprefix("/dev/") != tty:
+                    continue
+                full_cmd = process_snapshot._full_command(entry.pid, entry.command)
+                if is_mcode_command(entry.command) or is_mcode_command(full_cmd):
+                    return True
+            return False
+        try:
+            completed = subprocess.run(
+                ["ps", "-t", tty, "-o", "command="],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return False
+        if completed.returncode != 0:
+            return False
+        for line in completed.stdout.splitlines():
+            stripped = line.strip()
+            if stripped and is_mcode_command(stripped):
+                return True
+        return False
+
+    def _mcode_pane_title(
+        self,
+        pane: PaneActivity,
+        *,
+        allow_node_probe: bool = False,
+        process_snapshot: ProcessSnapshot | None = None,
+    ) -> str:
+        if pane.pane_title:
+            return pane.pane_title
+        reader = getattr(self.adapter, "read_pane_title", None)
+        if not callable(reader):
+            return ""
+        if is_mcode_command(pane.current_command) or _is_mcode_record(pane.record):
+            return str(reader(pane.pane_id) or "")
+        if (
+            allow_node_probe
+            and pane.current_command == "node"
+            and self._node_pane_has_mcode(pane, process_snapshot=process_snapshot)
+        ):
+            return str(reader(pane.pane_id) or "")
+        return ""
+
+    def _resolve_mcode(
+        self,
+        pane: PaneActivity,
+        record: Mapping[str, object],
+        *,
+        process_snapshot: ProcessSnapshot | None = None,
+    ) -> ActivityView:
+        revision = str(record.get("revision", ""))
+        reported_state = str(record.get("reported", ""))
+        mcode_meta = record.get("mcode") if isinstance(record.get("mcode"), Mapping) else {}
+        hook_waiting = reported_state == "busy" and bool(mcode_meta.get("waiting"))
+
+        title = self._mcode_pane_title(pane, process_snapshot=process_snapshot)
+        parsed = parse_mcode_pane_title(title)
+        if parsed is None:
+            return ActivityView(
+                state=reported_state,
+                reported=True,
+                reason="mcode_hook_waiting" if hook_waiting else "reported_activity",
+                revision=revision,
+                waiting=hook_waiting,
+            )
+
+        title_state = str(parsed["state"])
+        title_reason = str(parsed["reason"])
+        title_waiting = bool(parsed["waiting"])
+        title_status = str(parsed["status"])
+        waiting_kind_map = {
+            "Needs approval": "approval",
+            "Needs input": "question",
+            "Needs login": "auth",
+        }
+        if title_state != reported_state:
+            repaired = dict(record)
+            repaired["revision"] = uuid.uuid4().hex
+            repaired["reported"] = title_state
+            repaired_mcode = dict(mcode_meta)
+            repaired_mcode["waiting"] = title_waiting
+            repaired_mcode["waiting_kind"] = waiting_kind_map.get(title_status, "")
+            repaired["mcode"] = repaired_mcode
+            repaired["observed"] = {
+                "state": title_state,
+                "reason": title_reason,
+                "evidence": title_status,
+            }
+            return ActivityView(
+                state=title_state,
+                reported=True,
+                reason=title_reason,
+                revision=revision,
+                evidence_turn_id=title_status,
+                repair_record=json.dumps(repaired, separators=(",", ":")),
+                waiting=title_waiting,
+            )
+        if title_state == "busy":
+            return ActivityView(
+                state="busy",
+                reported=True,
+                reason=title_reason if title_waiting else "reported_activity",
+                revision=revision,
+                evidence_turn_id=title_status,
+                waiting=title_waiting,
+            )
+        return ActivityView(
+            state="idle",
+            reported=True,
+            reason="reported_activity",
+            revision=revision,
+            waiting=False,
+        )
+
     def _resolve(
         self,
         pane: PaneActivity,
@@ -2858,6 +3327,21 @@ class AgentActivity:
                     pane,
                     process_snapshot=process_snapshot,
                 )
+            if is_mcode_command(pane.current_command) or pane.current_command == "node":
+                mcode_title = self._mcode_pane_title(
+                    pane,
+                    allow_node_probe=True,
+                    process_snapshot=process_snapshot,
+                )
+                parsed = parse_mcode_pane_title(mcode_title)
+                if parsed is not None:
+                    return ActivityView(
+                        state=str(parsed["state"]),
+                        reported=True,
+                        reason=str(parsed["reason"]),
+                        evidence_turn_id=str(parsed["status"]),
+                        waiting=bool(parsed["waiting"]),
+                    )
             if busy:
                 external = self._external_idle_view(
                     pane,
@@ -2911,6 +3395,9 @@ class AgentActivity:
 
         if "dsh_runtime" in record:
             return self._resolve_dsh(pane, record)
+
+        if record.get("agent") == "mcode" or isinstance(record.get("mcode"), Mapping):
+            return self._resolve_mcode(pane, record, process_snapshot=process_snapshot)
 
         if not _is_codex_command(pane.current_command):
             if reported_state == "busy":
@@ -3025,7 +3512,16 @@ class AgentActivity:
             and self.process_tty is globals()["process_tty"]
             else self.process_tty
         )
-        if is_kimi_command(pane.current_command) and record is not None:
+        if (
+            is_mcode_command(pane.current_command)
+            or (isinstance(record, Mapping) and record.get("agent") == "mcode")
+        ):
+            mcode_title = self._mcode_pane_title(pane, process_snapshot=process_snapshot)
+            parsed = parse_mcode_pane_title(mcode_title)
+            if parsed is not None and parsed["state"] == "idle":
+                reason = str(parsed["reason"])
+                evidence = str(parsed["status"])
+        elif is_kimi_command(pane.current_command) and record is not None:
             session = record.get("session")
             reported_at = _milliseconds(record.get("updated_at"))
             try:
@@ -3604,6 +4100,11 @@ def _agent_commands_compatible(left: str, right: str) -> bool:
             other == "claude"
             or re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", other) is not None
         )
+    # mcode sets process.title="minimax-code" while tmux reports "node".
+    # Require an explicit mcode command on one side so plain node is never misclassified.
+    if is_mcode_command(left) or is_mcode_command(right):
+        other = right if is_mcode_command(left) else left
+        return is_mcode_command(other) or other == "node"
     return (
         left == right
         or (_is_codex_command(left) and _is_codex_command(right))

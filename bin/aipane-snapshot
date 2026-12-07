@@ -223,7 +223,7 @@ def main() -> int:
                 continue
         if not rec or not rec.get("sid") or str(rec.get("tool", "")) not in BINDING_TOOLS:
             continue  # only useful when we actually have an id (mainly codex)
-        if session is not None and session.tool_key in {"d", "a"} and session.cwd:
+        if session is not None and session.tool_key in {"d", "a", "m"} and session.cwd:
             cwd = session.cwd
         coords[coord] = {"sid": rec["sid"], "tool": rec.get("tool", ""), "cwd": cwd,
                          **({"codex_home": rec["codex_home"]} if rec.get("codex_home") else {}),

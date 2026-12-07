@@ -115,6 +115,7 @@ typeset CODEX_BASE="${AIPANE_CODEX_LAUNCH_CMD:-codex --yolo}"
 typeset KIMI_BASE="${AIPANE_KIMI_LAUNCH_CMD:-kimi --auto}"
 typeset DSH_BASE="${AIPANE_DSH_LAUNCH_CMD:-dsh-tui}"
 typeset AGY_BASE="${AIPANE_AGY_LAUNCH_CMD:-agy}"
+typeset MCODE_BASE="${AIPANE_MCODE_LAUNCH_CMD:-mcode}"
 
 # Migrate exact retired local overrides that can survive in an already-running
 # Ghostty shell or a restored tmux global environment.
@@ -135,15 +136,22 @@ detect_tool() {
   esac
   prog="${full%% *}"; prog="${prog:t}"      # basename of argv[0]
   if [[ "$prog" == node ]]; then
-    # tmux-resurrect saves the outer Node launcher, often ~/.local/bin/dsh-tui.
+    # tmux-resurrect saves the outer Node launcher, often ~/.local/bin/dsh-tui
+    # or ~/.local/lib/node_modules/@minimax-ai/code/cli.js.
     # Inspect the script token, not arbitrary later prompt/argument substrings.
     local -a argv=("${(@Q)${(z)full}}")
     # Unknown Node options may consume the following word as a value (-e/-r).
     # Only the plain script position is unambiguous without parsing Node's CLI.
     local script="${argv[2]:-}"
-    if [[ "$script" != -* && ( "${script:t}" == (dsh|dsh-tui|dsh-tui.js|dst) ||
-          "$script" == */@deepseek-ai/dsh/* || "$script" == */@deepseek-harness-tui/dsh-tui/* ) ]]; then
-      REPLY=dsh; return
+    if [[ "$script" != -* ]]; then
+      if [[ "${script:t}" == (dsh|dsh-tui|dsh-tui.js|dst) ||
+            "$script" == */@deepseek-ai/dsh/* || "$script" == */@deepseek-harness-tui/dsh-tui/* ]]; then
+        REPLY=dsh; return
+      fi
+      if [[ "${script:t}" == (mcode|minimax-code) ||
+            "$script" == */@minimax-ai/code/* || "$script" == */@minimax-ai/code ]]; then
+        REPLY=mcode; return
+      fi
     fi
   fi
   case "$prog" in
@@ -155,6 +163,7 @@ detect_tool() {
     codex|codexx|codex-*) REPLY=codex ;;
     kimi|kimi-*)         REPLY=kimi ;;        # Mach-O SEA, argv0 = kimi
     dsh|dsh-tui|dst)     REPLY=dsh ;;
+    mcode|minimax-code)  REPLY=mcode ;;
     node|"")
       # Node wrapper: fall back to the (truncated) current command
       case "$cur" in
@@ -162,6 +171,7 @@ detect_tool() {
         codex-*) REPLY=codex ;;
         pi|pi-*) REPLY=pi ;;
         dsh|dsh-tui|dst) REPLY=dsh ;;
+        mcode|minimax-code) REPLY=mcode ;;
       esac ;;
     *)
       case "$cur" in
@@ -169,6 +179,7 @@ detect_tool() {
         codex-*)    REPLY=codex ;;
         kimi)       REPLY=kimi ;;
         dsh|dsh-tui|dst) REPLY=dsh ;;
+        mcode|minimax-code) REPLY=mcode ;;
       esac ;;
   esac
 }
@@ -190,6 +201,7 @@ coord_tool_matches() {
     codex) tag=x ;;
     kimi) tag=k ;;
     dsh) tag=d ;;
+    mcode) tag=m ;;
     *) return 1 ;;
   esac
   [[ "$recorded" == "$tag" || "$recorded" == "$detected" ]]
@@ -591,6 +603,90 @@ raise SystemExit(1)
 PY
 }
 
+# mcode_session_exists <session_id> — verify a durable non-archived MiniMax Code
+# session in runtime-state.sqlite, falling back to v2/sessions/ manifest/messages
+# when SQLite is absent, unreadable, or has not yet indexed the directory.
+mcode_session_exists() {
+  local sid="$1" root="${MINIMAX_DATA_DIR:-${MAVIS_DATA_DIR:-$HOME/.minimax}}"
+  command -v python3 &>/dev/null || return 1
+  python3 - "$sid" "$root" <<'PY'
+import base64
+import json
+import re
+import sqlite3
+import sys
+import urllib.parse
+from pathlib import Path
+
+sid, root_raw = sys.argv[1:3]
+if not re.fullmatch(r"mvs_[0-9a-f]{32}", sid):
+    raise SystemExit(1)
+
+root = Path(root_raw).expanduser()
+db_path = root / "v2" / "sqlite" / "runtime-state.sqlite"
+if db_path.is_file():
+    conn = None
+    try:
+        uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+        row = conn.execute(
+            "SELECT archived FROM local_runtime_sessions WHERE session_id = ? LIMIT 1",
+            (sid,),
+        ).fetchone()
+        if row is not None:
+            raise SystemExit(0 if row[0] == 0 else 1)
+    except sqlite3.Error:
+        pass
+    finally:
+        if conn is not None:
+            conn.close()
+
+sessions_root = root / "v2" / "sessions"
+if not sessions_root.is_dir():
+    raise SystemExit(1)
+
+b64_sid = base64.urlsafe_b64encode(sid.encode("ascii")).decode("ascii").rstrip("=")
+fast: list[Path] = []
+other: list[Path] = []
+try:
+    for manifest in sessions_root.rglob("manifest.json"):
+        if not manifest.is_file():
+            continue
+        parent_name = manifest.parent.name
+        if b64_sid in parent_name or sid in parent_name:
+            fast.append(manifest)
+        else:
+            other.append(manifest)
+except OSError:
+    raise SystemExit(1)
+
+for bucket in (fast, other):
+    for manifest in bucket:
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and data.get("sessionId") == sid:
+            raise SystemExit(0)
+
+try:
+    for messages in sessions_root.rglob("messages.jsonl"):
+        if not messages.is_file():
+            continue
+        parent = messages.parent
+        if b64_sid not in parent.name and sid not in parent.name:
+            continue
+        if parent.joinpath("manifest.json").exists():
+            continue
+        if messages.stat().st_size > 0:
+            raise SystemExit(0)
+except OSError:
+    raise SystemExit(1)
+
+raise SystemExit(1)
+PY
+}
+
 # build_resume <tool> <full_cmd> <title> <coord_sid> <cwd>
 # -> REPLY = command to send, or ""
 # Gold-case tools begin with their session id in argv. Tools can change sessions:
@@ -604,7 +700,7 @@ build_resume() {
   extract_uuid "$full"; id="$REPLY"
   if [[ "$tool" == codex && -n "$coord_sid" ]] && { codex_session_exists "$coord_sid" || codex_session_known "$coord_sid" "$id"; }; then
     id="$coord_sid"
-  elif [[ ( "$tool" == pi || "$tool" == grok || "$tool" == dsh ) && -n "$coord_sid" ]]; then
+  elif [[ ( "$tool" == pi || "$tool" == grok || "$tool" == dsh || "$tool" == mcode ) && -n "$coord_sid" ]]; then
     # The current coordinate binding is authoritative even when that new session
     # is still empty. Check durability below without falling back to stale argv.
     id="$coord_sid"
@@ -703,6 +799,30 @@ build_resume() {
       # cwd is already restored), so that is still a genuine resume rather than fresh.
       if [[ -n "$id" ]]; then REPLY="$KIMI_BASE --session $id"; REPLY_KIND=resume
       else REPLY="$KIMI_BASE --continue"; REPLY_KIND=resume; fi ;;
+    mcode)
+      # mcode session IDs are mvs_<32-hex>, not UUIDs. Prefer the pane's current
+      # coordinate binding (mcode can switch sessions in-process); only inspect
+      # --session/--resume argv when unbound.
+      id="$coord_sid"
+      if [[ -z "$id" ]]; then
+        local -a argv=("${(@Q)${(z)full}}")
+        local -i argi
+        for (( argi=1; argi <= ${#argv}; argi++ )); do
+          if [[ "${argv[$argi]}" == --session=* ]]; then
+            id="${argv[$argi]#--session=}"; break
+          elif [[ "${argv[$argi]}" == --resume=* ]]; then
+            id="${argv[$argi]#--resume=}"; break
+          elif [[ ( "${argv[$argi]}" == --session || "${argv[$argi]}" == --resume ) &&
+                  $argi -lt ${#argv} && "${argv[$((argi+1))]}" != -* ]]; then
+            id="${argv[$((argi+1))]}"; break
+          fi
+        done
+      fi
+      if [[ -n "$id" ]]; then
+        REPLY="$MCODE_BASE --session ${(q)id}"
+        if mcode_session_exists "$id"; then REPLY_KIND=resume
+        else REPLY_KIND=invalid; fi
+      else REPLY="$MCODE_BASE"; REPLY_KIND=fresh; fi ;;
   esac
   [[ -n "$id" ]] && REPLY_SID="$id"
   if [[ "$tool" == dsh ]]; then
@@ -779,7 +899,7 @@ while IFS= read -r line; do
     coord_sid=""
     coord_dsh_home=""; coord_session_root=""
   fi
-  if [[ ( "$tool" == dsh || "$tool" == agy ) && -n "$coord_sid" && -n "${COORDS_CWD[$target]:-}" ]]; then
+  if [[ ( "$tool" == dsh || "$tool" == agy || "$tool" == mcode ) && -n "$coord_sid" && -n "${COORDS_CWD[$target]:-}" ]]; then
     cwd="${COORDS_CWD[$target]}"
   fi
 

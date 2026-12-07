@@ -55,6 +55,9 @@ class AgentSessionsTest(unittest.TestCase):
             "GROK_HOME",
             "PI_CODING_AGENT_DIR",
             "KIMI_HOME",
+            "KIMI_CODE_HOME",
+            "MINIMAX_DATA_DIR",
+            "MAVIS_DATA_DIR",
         ):
             self._env_patch[k] = os.environ.pop(k, None)
 
@@ -2877,6 +2880,419 @@ class AgentSessionsTest(unittest.TestCase):
         fake_zstd.chmod(0o755)
         with mock.patch.dict(os.environ, {"PATH": str(fake_bin_dir)}):
             self.assertEqual(Path(codex_sessions.zstd_binary()).resolve(), fake_zstd.resolve())
+
+    def _seed_mcode_session(
+        self,
+        data_root: Path,
+        sid: str,
+        rel_dir: str,
+        records: list[dict],
+        *,
+        workspace_dir: str = "/tmp/mcode-proj",
+        project_workspace_dir: str | None = None,
+        title: str = "",
+        session_kind: str = "conversation",
+        parent_session_id: str | None = None,
+        archived: int = 0,
+        updated_at_ms: int | None = None,
+        write_sqlite: bool = True,
+        write_manifest: bool = True,
+        message_rows: list[tuple[str, str, str]] | None = None,
+        age_days: float = 0.0,
+    ) -> Path:
+        from contextlib import closing
+        import sqlite3
+
+        sdir = data_root / "v2" / "sessions" / rel_dir
+        jl = sdir / "messages.jsonl"
+        write_jsonl(jl, records)
+        ts = self.now - age_days * 86400
+        os.utime(jl, (ts, ts))
+        ms = updated_at_ms if updated_at_ms is not None else int(ts * 1000)
+
+        if write_manifest:
+            (sdir / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schemaVersion": 1,
+                        "sessionId": sid,
+                        "createdAtMs": ms,
+                        "updatedAtMs": ms,
+                        "source": "local-runtime",
+                        "layout": "v2-final-dated-session",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        if write_sqlite:
+            db = data_root / "v2" / "sqlite" / "runtime-state.sqlite"
+            db.parent.mkdir(parents=True, exist_ok=True)
+            with closing(sqlite3.connect(db)) as conn, conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS local_runtime_sessions (
+                        session_id TEXT PRIMARY KEY,
+                        workspace_dir TEXT,
+                        project_workspace_dir TEXT,
+                        title TEXT,
+                        created_at_ms INTEGER,
+                        updated_at_ms INTEGER,
+                        status TEXT,
+                        archived INTEGER DEFAULT 0,
+                        visibility TEXT DEFAULT 'visible',
+                        session_kind TEXT DEFAULT 'conversation',
+                        parent_session_id TEXT,
+                        history_relative_dir TEXT
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS local_runtime_message_rows (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        session_id TEXT,
+                        msg_id TEXT,
+                        role TEXT,
+                        turn_id TEXT,
+                        created_at_ms INTEGER,
+                        data_json TEXT
+                    )
+                    """
+                )
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO local_runtime_sessions (
+                        session_id, workspace_dir, project_workspace_dir, title,
+                        created_at_ms, updated_at_ms, status, archived,
+                        visibility, session_kind, parent_session_id, history_relative_dir
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sid,
+                        workspace_dir,
+                        project_workspace_dir or workspace_dir,
+                        title,
+                        ms,
+                        ms,
+                        archived,
+                        "hidden" if session_kind in ("task", "peek") else "visible",
+                        session_kind,
+                        parent_session_id,
+                        rel_dir,
+                    ),
+                )
+                if message_rows:
+                    for mid, role, msg_content in message_rows:
+                        conn.execute(
+                            """
+                            INSERT INTO local_runtime_message_rows (
+                                session_id, msg_id, role, turn_id, created_at_ms, data_json
+                            ) VALUES (?, ?, ?, 'turn_1', ?, ?)
+                            """,
+                            (sid, mid, role, ms, json.dumps({"msg_content": msg_content})),
+                        )
+        return jl
+
+    def test_mcode_discovery_utf16_slicing_subagents_fallbacks_and_env_overrides(self) -> None:
+        from unittest import mock
+
+        # 1. Alias normalization & session ref parsing
+        self.assertIn("mcode", mod.ALL_AGENTS)
+        self.assertEqual(mod.normalize_agents(["mcode", "minimax", "minimax-code", "m"]), ["mcode"])
+        sid_main = "mvs_0c1471665c374c6a8bf9966c37b67e4f"
+        sid_sub = "mvs_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        sid_peek = "mvs_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        for prefix in ("mcode", "minimax", "minimax-code", "m"):
+            self.assertEqual(mod.parse_session_ref(f"{prefix}:{sid_main}"), (sid_main, "mcode"))
+
+        # 2. UTF-16 canonicalTextRange slicing with surrogate pairs (emoji = 2 UTF-16 code units!)
+        preamble = (
+            "PTC is enabled for this turn. 🚀\n\n"
+            "<system-reminder>\nInjected 🧭 context preamble\n</system-reminder>\n\n"
+        )
+        prompt = "Fix UTF-16 slicing 🎉 in mcode"
+        full_user_text = preamble + prompt
+        start_u16 = len(preamble.encode("utf-16-le")) // 2
+        end_u16 = len(full_user_text.encode("utf-16-le")) // 2
+        # Confirm Python char offset differs from UTF-16 code-unit offset
+        self.assertNotEqual(start_u16, len(preamble))
+
+        data_root = self.home / ".minimax"
+        main_rel = "2026/12/07/03-04-09-233-session_main"
+        self._seed_mcode_session(
+            data_root,
+            sid_main,
+            main_rel,
+            [
+                {
+                    "message_id": "msg-1",
+                    "turn_id": "turn_1",
+                    "message": {
+                        "role": "user",
+                        "timestamp": 1796612527553,
+                        "canonicalTextRange": {"startOffset": start_u16, "endOffset": end_u16},
+                        "content": [{"type": "text", "text": full_user_text}],
+                    },
+                },
+                {
+                    "message_id": "msg-2",
+                    "turn_id": "turn_1",
+                    "message": {
+                        "role": "custom",
+                        "customType": "execution_budget_reminder",
+                        "display": False,
+                        "timestamp": 1796612528000,
+                        "content": "<system-reminder>budget</system-reminder>",
+                    },
+                },
+                {
+                    "message_id": "msg-3",
+                    "turn_id": "turn_1",
+                    "message": {
+                        "role": "assistant",
+                        "timestamp": 1796612649455,
+                        "content": [
+                            {"type": "thinking", "thinking": "SECRET_INTERNAL_THINKING"},
+                            {"type": "text", "text": "Checking MCODE_NEEDLE_ALPHA now."},
+                            {"type": "toolCall", "id": "call_1", "name": "run_code", "arguments": {}},
+                        ],
+                    },
+                },
+                {
+                    "message_id": "msg-4",
+                    "turn_id": "turn_1",
+                    "message": {
+                        "role": "toolResult",
+                        "toolCallId": "call_1",
+                        "toolName": "run_code",
+                        "isError": False,
+                        "timestamp": 1796612664186,
+                        "content": [{"type": "text", "text": "tool stdout"}],
+                    },
+                },
+            ],
+            title="Auto SQLite Title",
+        )
+
+        # Subagent (session_kind="task") + nested peek subagent
+        self._seed_mcode_session(
+            data_root,
+            sid_sub,
+            "2026/12/07/03-05-00-000-session_sub",
+            [
+                {
+                    "message_id": "sub-1",
+                    "turn_id": "turn_sub",
+                    "message": {
+                        "role": "user",
+                        "timestamp": 1796612700000,
+                        "content": [{"type": "text", "text": "<system-reminder>noise</system-reminder>\nInspect subagent work"}],
+                    },
+                },
+                {
+                    "message_id": "sub-2",
+                    "turn_id": "turn_sub",
+                    "message": {
+                        "role": "assistant",
+                        "timestamp": 1796612701000,
+                        "content": [{"type": "text", "text": "Subagent complete."}],
+                    },
+                },
+            ],
+            session_kind="task",
+            parent_session_id=sid_main,
+        )
+        self._seed_mcode_session(
+            data_root,
+            sid_peek,
+            "2026/12/07/03-06-00-000-session_peek",
+            [
+                {
+                    "message_id": "pk-1",
+                    "turn_id": "turn_pk",
+                    "message": {
+                        "role": "user",
+                        "timestamp": 1796612710000,
+                        "content": [{"type": "text", "text": "Peek grandchild"}],
+                    },
+                }
+            ],
+            session_kind="peek",
+            parent_session_id=sid_sub,
+        )
+
+        # 3. list_sessions excludes subagents & returns UTF-16 sliced user preview
+        listed = mod.list_sessions(agents=["mcode"], home=self.home, now=self.now)
+        self.assertEqual(listed["count"], 1)
+        self.assertEqual(listed["sessions"][0]["session_id"], sid_main)
+        self.assertEqual(listed["sessions"][0]["preview"], prompt)
+
+        # 4. read_session timeline with children vs --no-children
+        tl = mod.read_session(sid_main, agent="mcode", view="timeline", include_children=True, home=self.home)
+        self.assertTrue(tl["complete"])
+        self.assertEqual([s["session_id"] for s in tl["sources"]], [sid_main, sid_sub, sid_peek])
+        self.assertEqual(tl["sources"][1]["parent"], sid_main)
+        self.assertEqual(tl["sources"][2]["parent"], sid_sub)
+        main_evs = tl["sources"][0]["events"]
+        self.assertEqual([(e["kind"], e.get("text") or e.get("tool")) for e in main_evs], [
+            ("user", prompt),
+            ("assistant", "Checking MCODE_NEEDLE_ALPHA now."),
+            ("tool_call", "run_code"),
+        ])
+        self.assertTrue(main_evs[0]["ts"])
+        # Ensure thinking / custom / toolResult did not leak
+        self.assertNotIn("SECRET_INTERNAL_THINKING", json.dumps(main_evs))
+        self.assertNotIn("budget", json.dumps(main_evs))
+        self.assertNotIn("tool stdout", json.dumps(main_evs))
+
+        tl_no_child = mod.read_session(sid_main, agent="mcode", view="timeline", include_children=False, home=self.home)
+        self.assertEqual([s["session_id"] for s in tl_no_child["sources"]], [sid_main])
+
+        # 5. Export + render_preview
+        export_dir = self.home / "mcode-export"
+        exp = mod.read_session(f"mcode:{sid_main}", view="export", output_dir=str(export_dir), home=self.home)
+        self.assertTrue(exp["complete"])
+        self.assertEqual(len(exp["manifest"]["sources"]), 3)
+        self.assertTrue((export_dir / "001-mcode.jsonl").is_file())
+
+        prev = mod.render_preview(kind="disk", agent="mcode", session_id=sid_main, home=self.home)
+        self.assertIn(prompt, prev)
+        self.assertIn("Checking MCODE_NEEDLE_ALPHA now.", prev)
+        self.assertNotIn("SECRET_INTERNAL_THINKING", prev)
+        self.assertNotIn("<system-reminder>", prev)
+
+        # 6. find_sessions via rg
+        if shutil.which("rg"):
+            found = mod.find_sessions("MCODE_NEEDLE_ALPHA", agents=["mcode"], home=self.home, now=self.now)
+            self.assertEqual(found["count"], 1)
+            self.assertEqual(found["hits"][0]["agent"], "mcode")
+            self.assertEqual(found["hits"][0]["session_id"], sid_main)
+
+        # 7. Fallbacks: out-of-bounds canonicalTextRange -> strip tags; empty user -> SQLite msg_content -> SQLite title
+        sid_oob = "mvs_cccccccccccccccccccccccccccccccc"
+        self._seed_mcode_session(
+            data_root,
+            sid_oob,
+            "2026/12/07/03-07-00-000-session_oob",
+            [
+                {
+                    "message_id": "oob-1",
+                    "turn_id": "turn_oob",
+                    "message": {
+                        "role": "user",
+                        "timestamp": 1796612720000,
+                        "canonicalTextRange": {"startOffset": 9999, "endOffset": 10050},
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "PTC is enabled for this turn.\n\n<system-reminder>skip</system-reminder>\nRecovered after OOB range",
+                            }
+                        ],
+                    },
+                }
+            ],
+        )
+        sid_sql_msg = "mvs_dddddddddddddddddddddddddddddddd"
+        self._seed_mcode_session(
+            data_root,
+            sid_sql_msg,
+            "2026/12/07/03-08-00-000-session_sqlmsg",
+            [
+                {
+                    "message_id": "sm-1",
+                    "turn_id": "turn_sm",
+                    "message": {
+                        "role": "user",
+                        "timestamp": 1796612730000,
+                        "content": [{"type": "text", "text": "<system-reminder>only noise</system-reminder>"}],
+                    },
+                }
+            ],
+            title="Fallback SQLite Title",
+            message_rows=[("sm-1", "user", "Clean SQLite msg_content fallback")],
+        )
+        sid_sql_title = "mvs_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+        self._seed_mcode_session(
+            data_root,
+            sid_sql_title,
+            "2026/12/07/03-09-00-000-session_sqltitle",
+            [
+                {
+                    "message_id": "st-1",
+                    "turn_id": "turn_st",
+                    "message": {
+                        "role": "assistant",
+                        "timestamp": 1796612740000,
+                        "content": [{"type": "text", "text": "Assistant only"}],
+                    },
+                }
+            ],
+            title="Title Only Session",
+        )
+        listed_all = mod.list_sessions(agents=["mcode"], home=self.home, now=self.now)
+        previews = {s["session_id"]: s["preview"] for s in listed_all["sessions"]}
+        self.assertEqual(previews[sid_oob], "Recovered after OOB range")
+        self.assertEqual(previews[sid_sql_msg], "Clean SQLite msg_content fallback")
+        self.assertEqual(previews[sid_sql_title], "Title Only Session")
+
+        # 8. Missing / corrupt SQLite fallback + base64url dir decode + env overrides (MINIMAX_DATA_DIR / MAVIS_DATA_DIR)
+        custom_minimax = self.home / "custom-minimax"
+        sid_fs = "mvs_1136da870cbc4049bb2474941d2e0fc6"
+        b64_sid = base64.urlsafe_b64encode(sid_fs.encode("utf-8")).decode("ascii").rstrip("=")
+        # Corrupt SQLite file and omit manifest.json to test both corrupt-DB resilience and base64url fallback!
+        bad_db = custom_minimax / "v2" / "sqlite" / "runtime-state.sqlite"
+        bad_db.parent.mkdir(parents=True, exist_ok=True)
+        bad_db.write_bytes(b"not-a-valid-sqlite-database")
+        self._seed_mcode_session(
+            custom_minimax,
+            sid_fs,
+            f"2026/12/07/03-02-07-351-session_{b64_sid}",
+            [
+                {
+                    "message_id": "fs-1",
+                    "turn_id": "turn_fs",
+                    "message": {
+                        "role": "user",
+                        "timestamp": 1796612750000,
+                        "content": [{"type": "text", "text": "Discovered without SQLite"}],
+                    },
+                }
+            ],
+            write_sqlite=False,
+            write_manifest=False,
+        )
+        with mock.patch.dict(os.environ, {"MINIMAX_DATA_DIR": str(custom_minimax)}):
+            res_env = mod.list_sessions(agents=["mcode"], home=self.home, now=self.now)
+            self.assertEqual(res_env["count"], 1)
+            self.assertEqual(res_env["sessions"][0]["session_id"], sid_fs)
+            self.assertEqual(res_env["sessions"][0]["preview"], "Discovered without SQLite")
+
+        custom_mavis = self.home / "custom-mavis"
+        sid_mavis = "mvs_22222222222222222222222222222222"
+        self._seed_mcode_session(
+            custom_mavis,
+            sid_mavis,
+            "2026/12/07/04-00-00-000-session_mavis",
+            [
+                {
+                    "message_id": "mv-1",
+                    "turn_id": "turn_mv",
+                    "message": {
+                        "role": "user",
+                        "timestamp": 1796612760000,
+                        "content": [{"type": "text", "text": "Discovered via MAVIS_DATA_DIR"}],
+                    },
+                }
+            ],
+            write_sqlite=False,
+            write_manifest=True,
+        )
+        with mock.patch.dict(os.environ, {"MAVIS_DATA_DIR": str(custom_mavis)}):
+            res_mavis = mod.list_sessions(agents=["mcode"], home=self.home, now=self.now)
+            self.assertEqual(res_mavis["count"], 1)
+            self.assertEqual(res_mavis["sessions"][0]["session_id"], sid_mavis)
+            self.assertEqual(res_mavis["sessions"][0]["preview"], "Discovered via MAVIS_DATA_DIR")
 
 
 if __name__ == "__main__":

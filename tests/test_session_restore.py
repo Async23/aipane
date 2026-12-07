@@ -23,6 +23,8 @@ VALID_CODEX_SID = "019fdad7-16c3-7a13-89cf-ec8c2184e5f7"
 FOREIGN_SID = "1fa8ab6a-cba1-4189-abcd-64a29ffb2fc3"
 VALID_PI_SID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 VALID_GROK_SID = "11111111-2222-4333-8444-555555555555"
+VALID_MCODE_SID = "mvs_0123456789abcdef0123456789abcdef"
+OTHER_MCODE_SID = "mvs_fedcba9876543210fedcba9876543210"
 
 
 class SessionRestoreTests(unittest.TestCase):
@@ -1685,6 +1687,231 @@ class SessionRestoreTests(unittest.TestCase):
             self.assertEqual(p_exp.returncode, 0, p_exp.stderr)
             plan_exp = json.loads(p_exp.stdout.strip().splitlines()[-1])
             self.assertIn(str(external_file.resolve()), plan_exp["command"])
+
+    @staticmethod
+    def write_mcode_sqlite(data_dir: Path, rows: list[tuple[str, int]]) -> Path:
+        from contextlib import closing
+        import sqlite3
+
+        db_path = data_dir / "v2" / "sqlite" / "runtime-state.sqlite"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS local_runtime_sessions "
+                "(session_id TEXT PRIMARY KEY, archived INTEGER NOT NULL)"
+            )
+            for sid, archived in rows:
+                conn.execute(
+                    "INSERT OR REPLACE INTO local_runtime_sessions VALUES (?, ?)",
+                    (sid, archived),
+                )
+        return db_path
+
+    @staticmethod
+    def write_mcode_session_dir(
+        data_dir: Path,
+        sid: str,
+        *,
+        manifest_sid: str | None = None,
+        write_manifest: bool = True,
+        write_messages: bool = True,
+    ) -> Path:
+        import base64
+
+        b64 = base64.urlsafe_b64encode(sid.encode("ascii")).decode("ascii").rstrip("=")
+        session_dir = data_dir / "v2" / "sessions" / "2026" / "12" / "07" / f"03-04-09-233-session_{b64}"
+        session_dir.mkdir(parents=True, exist_ok=True)
+        if write_manifest:
+            (session_dir / "manifest.json").write_text(
+                json.dumps({"schemaVersion": 1, "sessionId": manifest_sid or sid}),
+                encoding="utf-8",
+            )
+        if write_messages:
+            (session_dir / "messages.jsonl").write_text(
+                json.dumps({"message_id": "msg-1", "message": {"role": "user", "content": []}}) + "\n",
+                encoding="utf-8",
+            )
+        return session_dir
+
+    def test_restore_detects_mcode_processes_and_rejects_plain_node(self):
+        for current, full in (
+            ("node", "minimax-code"),
+            ("minimax-code", "minimax-code"),
+            ("mcode", "mcode"),
+            ("node", "node /Users/test/.local/bin/mcode"),
+            ("node", "node /Users/test/.local/lib/node_modules/@minimax-ai/code/cli.js"),
+        ):
+            with self.subTest(kind="match", current=current, full=full), tempfile.TemporaryDirectory() as raw_tmp:
+                tmp = Path(raw_tmp)
+                mcode_dir = tmp / "minimax"
+                self.write_mcode_sqlite(mcode_dir, [(VALID_MCODE_SID, 0)])
+                result = self.run_restore(
+                    tmp,
+                    coord={"sid": VALID_MCODE_SID, "tool": "m"},
+                    title="Done | Fix bug | MCode",
+                    saved_codex_ids=set(),
+                    current_command=current,
+                    full_command=full,
+                    plan_json=True,
+                    extra_env={"MINIMAX_DATA_DIR": str(mcode_dir)},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                plan = json.loads(result.stdout)
+                self.assertEqual(plan["tool"], "mcode")
+                self.assertEqual(plan["kind"], "resume")
+                self.assertTrue(plan["restorable"])
+                self.assertEqual(plan["sid"], VALID_MCODE_SID)
+                self.assertEqual(plan["command"], f"mcode --session {VALID_MCODE_SID}")
+
+        for current, full in (
+            ("node", "node"),
+            ("node", "node /tmp/server.js"),
+            ("node", "node /tmp/other.js /Users/test/.local/bin/mcode"),
+            ("node", "node /tmp/node_modules/@minimax-ai/code-tools/cli.js"),
+            ("node", "node -e minimax-code"),
+            ("zsh", f"mcode --session {VALID_MCODE_SID}"),
+        ):
+            with self.subTest(kind="reject", current=current, full=full), tempfile.TemporaryDirectory() as raw_tmp:
+                tmp = Path(raw_tmp)
+                mcode_dir = tmp / "minimax"
+                self.write_mcode_sqlite(mcode_dir, [(VALID_MCODE_SID, 0)])
+                result = self.run_restore(
+                    tmp,
+                    coord={"sid": VALID_MCODE_SID, "tool": "m"},
+                    title="node",
+                    saved_codex_ids=set(),
+                    current_command=current,
+                    full_command=full,
+                    plan_json=True,
+                    extra_env={"MINIMAX_DATA_DIR": str(mcode_dir)},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), "")
+
+    def test_restore_mcode_sqlite_archived_fallback_and_precedence(self):
+        # 1. Archived in SQLite must stay invalid even if v2/sessions files remain on disk
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            mcode_dir = tmp / "minimax"
+            self.write_mcode_sqlite(mcode_dir, [(VALID_MCODE_SID, 1), (OTHER_MCODE_SID, 0)])
+            self.write_mcode_session_dir(mcode_dir, VALID_MCODE_SID)
+            result = self.run_restore(
+                tmp,
+                coord={"sid": VALID_MCODE_SID, "tool": "m"},
+                title="MCode",
+                saved_codex_ids=set(),
+                current_command="node",
+                full_command=f"mcode --session {OTHER_MCODE_SID}",
+                plan_json=True,
+                extra_env={"MINIMAX_DATA_DIR": str(mcode_dir)},
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            plan = json.loads(result.stdout)
+            self.assertEqual((plan["tool"], plan["kind"], plan["restorable"], plan["sid"]),
+                             ("mcode", "invalid", False, VALID_MCODE_SID))
+
+        # 2. MAVIS_DATA_DIR fallback + v2/sessions manifest.json fallback when SQLite is absent
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            mavis_dir = tmp / "mavis"
+            self.write_mcode_session_dir(mavis_dir, VALID_MCODE_SID)
+            result = self.run_restore(
+                tmp,
+                coord={"sid": VALID_MCODE_SID, "tool": "mcode"},
+                title="MCode",
+                saved_codex_ids=set(),
+                current_command="node",
+                full_command="minimax-code",
+                plan_json=True,
+                extra_env={
+                    "MINIMAX_DATA_DIR": "",
+                    "MAVIS_DATA_DIR": str(mavis_dir),
+                    "AIPANE_MCODE_LAUNCH_CMD": "/opt/bin/mcode --mode lightweight",
+                },
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            plan = json.loads(result.stdout)
+            self.assertEqual(plan["kind"], "resume")
+            self.assertTrue(plan["restorable"])
+            self.assertEqual(plan["command"], f"/opt/bin/mcode --mode lightweight --session {VALID_MCODE_SID}")
+
+        # 3. Messages-only fallback without manifest, vs mismatched manifest rejection, vs invalid ID format
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            mcode_dir = tmp / "minimax"
+            self.write_mcode_session_dir(mcode_dir, VALID_MCODE_SID, write_manifest=False, write_messages=True)
+            self.write_mcode_session_dir(mcode_dir, OTHER_MCODE_SID, manifest_sid=VALID_MCODE_SID)
+            case_ok = tmp / "ok"
+            case_bad_manifest = tmp / "bad-manifest"
+            case_bad_id = tmp / "bad-id"
+            for d in (case_ok, case_bad_manifest, case_bad_id):
+                d.mkdir()
+            ok = self.run_restore(
+                case_ok,
+                coord={},
+                title="MCode",
+                saved_codex_ids=set(),
+                current_command="mcode",
+                full_command=f"mcode --session {VALID_MCODE_SID}",
+                plan_json=True,
+                extra_env={"MINIMAX_DATA_DIR": str(mcode_dir)},
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(json.loads(ok.stdout)["kind"], "resume")
+
+            bad_manifest = self.run_restore(
+                case_bad_manifest,
+                coord={"sid": OTHER_MCODE_SID, "tool": "m"},
+                title="MCode",
+                saved_codex_ids=set(),
+                current_command="node",
+                full_command="minimax-code",
+                plan_json=True,
+                extra_env={"MINIMAX_DATA_DIR": str(mcode_dir)},
+            )
+            self.assertEqual(bad_manifest.returncode, 0, bad_manifest.stderr)
+            self.assertEqual(json.loads(bad_manifest.stdout)["kind"], "invalid")
+
+            bad_id = self.run_restore(
+                case_bad_id,
+                coord={"sid": "not-an-mvs-id", "tool": "m"},
+                title="MCode",
+                saved_codex_ids=set(),
+                current_command="node",
+                full_command="minimax-code",
+                plan_json=True,
+                extra_env={"MINIMAX_DATA_DIR": str(mcode_dir)},
+            )
+            self.assertEqual(bad_id.returncode, 0, bad_id.stderr)
+            self.assertEqual(json.loads(bad_id.stdout)["kind"], "invalid")
+
+        # 4. Unbound bare / interactive-picker launch is fresh (not restorable), and wrong tool tag is ignored
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            mcode_dir = tmp / "minimax"
+            self.write_mcode_sqlite(mcode_dir, [(VALID_MCODE_SID, 0)])
+            for idx, (full_cmd, coord) in enumerate((
+                ("minimax-code", {}),
+                ("mcode --session", {}),
+                ("minimax-code", {"sid": VALID_MCODE_SID, "tool": "g"}),
+            )):
+                with self.subTest(full_cmd=full_cmd, coord=coord):
+                    case_dir = tmp / f"case-{idx}"
+                    case_dir.mkdir()
+                    res = self.run_restore(
+                        case_dir,
+                        coord=coord,
+                        title="MCode",
+                        saved_codex_ids=set(),
+                        current_command="node",
+                        full_command=full_cmd,
+                        plan_json=True,
+                        extra_env={"MINIMAX_DATA_DIR": str(mcode_dir)},
+                    )
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    plan = json.loads(res.stdout)
+                    self.assertEqual((plan["tool"], plan["kind"], plan["restorable"], plan["sid"]),
+                                     ("mcode", "fresh", False, ""))
 
 
 if __name__ == "__main__":

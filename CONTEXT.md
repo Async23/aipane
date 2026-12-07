@@ -24,6 +24,10 @@ _Avoid_: partial support, incomplete integration (without saying what is in vs o
 The Moonshot Kimi Code CLI product, started by the binary `kimi`, exposed in aipane as tool key `k`.
 _Avoid_: Kimi CLI (legacy product line naming), Moonshot, kimi-code home directory
 
+**MiniMax Code**:
+The MiniMax Code CLI product (`@minimax-ai/code`), started by the binary `mcode` (setting `process.title = "minimax-code"`), exposed in aipane as tool key `m` and canonical agent `mcode`.
+_Avoid_: MiniMax Desktop, plain `node` process match
+
 **Permission Mode**:
 Kimi Code's session approval policy: `manual` (prompt), `yolo` (auto-approve regular tools, may still ask), or `auto` (fully unattended).
 _Avoid_: AFK (legacy/alternate naming), approval flag as a synonym for the whole mode set

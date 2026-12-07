@@ -19,13 +19,17 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from agent_activity import (  # noqa: E402
     ACTIVITY_REPORTER_OPTION,
+    ACTIVITY_WAITING_OPTION,
     ActivityReadError,
+    ActivitySession,
     ActivityWriteError,
     AgentActivity,
     InMemoryActivityAdapter,
     ListedPaneActivity,
     PaneActivity,
+    _agent_commands_compatible,
     codex_goal_state,
+    is_mcode_command,
 )
 
 
@@ -2616,6 +2620,286 @@ class AgentActivityTests(unittest.TestCase):
                 r3 = activity.reconcile()
                 self.assertTrue(r3.busy)
                 self.assertEqual(resolve_spy.call_count, 3)
+
+    def test_mcode_command_classification_and_compatibility(self) -> None:
+        for cmd in (
+            "mcode",
+            "minimax-code",
+            "minimax-code-beta",
+            "/Users/alfheim/.local/bin/mcode --session mvs_123",
+            "/usr/local/lib/node_modules/@minimax-ai/code/cli.js",
+            "node /usr/local/lib/node_modules/@minimax-ai/code/cli.js",
+            "node --no-warnings /opt/node_modules/@minimax-ai/code@0.8.4/cli.js",
+            "env NODE_ENV=production node /opt/node_modules/@minimax-ai/code/cli.js",
+        ):
+            self.assertTrue(is_mcode_command(cmd), cmd)
+        for cmd in (
+            "",
+            "node",
+            "zsh",
+            "claude",
+            "codex",
+            "kimi",
+            "pi",
+            "dsh",
+            "node /usr/local/lib/node_modules/@minimax-ai/code-tools/cli.js",
+            'node -e \'console.log("@minimax-ai/code")\'',
+            'node --eval=\'console.log("@minimax-ai/code")\'',
+            'node -p "\'@minimax-ai/code\'"',
+            "node server.js --ref @minimax-ai/code",
+            "grep @minimax-ai/code README.md",
+        ):
+            self.assertFalse(is_mcode_command(cmd), cmd)
+
+        # Bare '"mcode"' text inside a non-mcode record (e.g. a path containing "mcode") must not trigger _can_wait.
+        foreign_record = json.dumps({"version": 1, "owner": "node", "reported": "busy", "cwd": "/tmp/mcode"})
+        self.assertFalse(
+            AgentActivity._can_wait(
+                PaneActivity(pane_id="%9", current_command="node", record=foreign_record)
+            )
+        )
+
+        self.assertTrue(_agent_commands_compatible("mcode", "node"))
+        self.assertTrue(_agent_commands_compatible("minimax-code", "node"))
+        self.assertTrue(_agent_commands_compatible("node", "mcode"))
+        self.assertTrue(_agent_commands_compatible("mcode", "minimax-code"))
+        self.assertFalse(_agent_commands_compatible("mcode", "zsh"))
+        self.assertFalse(_agent_commands_compatible("mcode", "codex"))
+        self.assertFalse(_agent_commands_compatible("mcode", "claude"))
+        self.assertFalse(_agent_commands_compatible("claude", "node"))
+
+    def test_mcode_hook_lifecycle_waiting_subagent_and_validated_session(self) -> None:
+        sid = "mvs_0123456789abcdef0123456789abcdef"
+        pane = PaneActivity(
+            pane_id="%528",
+            current_command="node",
+            target="work:@2.%528",
+            pane_tty="/dev/ttys043",
+            socket_path="/private/tmp/tmux-501/default",
+            server_pid="999",
+            pane_pid="80000",
+        )
+        process_alive = {"value": True}
+        adapter = InMemoryActivityAdapter([pane])
+        activity = AgentActivity(
+            adapter=adapter,
+            environment={"HOME": "/tmp/mcode-test-home"},
+            process_identity=lambda _p: {"pid": 80377, "started_at": "Mon Dec  7 11:00:00 2026"},
+            process_matches=lambda proc, _p: process_alive["value"] and proc.get("pid") == 80377,
+        )
+
+        # SessionStart -> idle + validated session binding.
+        res = activity.report(
+            "%528",
+            "idle",
+            {"hook_event_name": "SessionStart", "session_id": sid, "cwd": "/tmp/repo"},
+            owner="mcode",
+            now_ms=1000,
+        )
+        self.assertTrue(res.accepted)
+        self.assertEqual(res.state, "idle")
+        view = activity.inspect("%528")
+        self.assertEqual(view.state, "idle")
+        self.assertFalse(view.waiting)
+        self.assertEqual(
+            view.session,
+            ActivitySession(session_id=sid, tool_key="m", cwd="/tmp/repo"),
+        )
+
+        # UserPromptSubmit -> busy, not waiting.
+        res = activity.report(
+            "%528",
+            "busy",
+            {"hook_event_name": "UserPromptSubmit", "session_id": sid, "turn_id": "t1", "cwd": "/tmp/repo"},
+            owner="mcode",
+            now_ms=2000,
+        )
+        self.assertTrue(res.accepted)
+        self.assertEqual(res.state, "busy")
+        self.assertEqual(adapter.read("%528").marker, "node")
+        self.assertEqual(adapter.read("%528").waiting_marker, "")
+
+        # Repeated non-waiting PreToolUse avoids redundant writes/wakes.
+        activity.report(
+            "%528",
+            "busy",
+            {"hook_event_name": "PreToolUse", "tool_name": "bash", "session_id": sid, "turn_id": "t1", "cwd": "/tmp/repo"},
+            owner="mcode",
+            now_ms=2100,
+        )
+        writes_before = len(adapter.writes)
+        wakes_before = adapter.wake_count
+        repeat = activity.report(
+            "%528",
+            "busy",
+            {"hook_event_name": "PostToolUse", "tool_name": "bash", "session_id": sid, "turn_id": "t1", "cwd": "/tmp/repo"},
+            owner="mcode",
+            now_ms=2200,
+        )
+        self.assertTrue(repeat.accepted)
+        self.assertEqual(len(adapter.writes), writes_before)
+        self.assertEqual(adapter.wake_count, wakes_before)
+
+        # PreToolUse(ask_user) -> busy + waiting immediately + wakes tmux.
+        wakes_before = adapter.wake_count
+        res = activity.report(
+            "%528",
+            "busy",
+            {"hook_event_name": "PreToolUse", "tool_name": "ask_user", "session_id": sid, "turn_id": "t1"},
+            owner="mcode",
+            now_ms=3000,
+        )
+        self.assertTrue(res.accepted)
+        self.assertEqual(adapter.read("%528").waiting_marker, "node")
+        self.assertGreater(adapter.wake_count, wakes_before)
+        view = activity.inspect("%528")
+        self.assertEqual(view.state, "busy")
+        self.assertTrue(view.waiting)
+        self.assertEqual(view.reason, "mcode_hook_waiting")
+        self.assertTrue(AgentActivity._can_wait(adapter.read("%528")))
+
+        # Subagent events must never corrupt main state, waiting flag, or session.
+        sub = activity.report(
+            "%528",
+            "idle",
+            {"hook_event_name": "Stop", "session_id": "mvs_sub", "agent_id": "sub-1"},
+            owner="mcode",
+            now_ms=3100,
+        )
+        self.assertFalse(sub.accepted)
+        view = activity.inspect("%528")
+        self.assertEqual(view.state, "busy")
+        self.assertTrue(view.waiting)
+        self.assertEqual(view.session.session_id, sid)
+
+        # PostToolUse clears waiting immediately while keeping busy.
+        wakes_before = adapter.wake_count
+        activity.report(
+            "%528",
+            "busy",
+            {"hook_event_name": "PostToolUse", "tool_name": "ask_user", "session_id": sid, "turn_id": "t1"},
+            owner="mcode",
+            now_ms=3500,
+        )
+        self.assertEqual(adapter.read("%528").waiting_marker, "")
+        self.assertGreater(adapter.wake_count, wakes_before)
+        view = activity.inspect("%528")
+        self.assertEqual(view.state, "busy")
+        self.assertFalse(view.waiting)
+
+        # PermissionRequest -> busy + waiting.
+        activity.report(
+            "%528",
+            "busy",
+            {"hook_event_name": "PermissionRequest", "tool_name": "bash", "session_id": sid, "turn_id": "t1"},
+            owner="mcode",
+            now_ms=3800,
+        )
+        self.assertEqual(adapter.read("%528").waiting_marker, "node")
+        self.assertTrue(activity.inspect("%528").waiting)
+
+        # Stop -> idle, clears marker and waiting.
+        activity.report(
+            "%528",
+            "idle",
+            {"hook_event_name": "Stop", "session_id": sid, "turn_id": "t1"},
+            owner="mcode",
+            now_ms=4000,
+        )
+        self.assertEqual(adapter.read("%528").marker, "")
+        self.assertEqual(adapter.read("%528").waiting_marker, "")
+        view = activity.inspect("%528")
+        self.assertEqual(view.state, "idle")
+        self.assertFalse(view.waiting)
+
+        # If mcode exits and another plain node takes over, session & state do not validate.
+        process_alive["value"] = False
+        stale_view = activity.inspect("%528")
+        self.assertEqual(stale_view.state, "unknown")
+        self.assertIsNone(stale_view.session)
+
+    def test_mcode_pane_title_fallback_and_reconcile_repair(self) -> None:
+        # 1. Pre-hook fallback via native MCode pane_title statuses.
+        cases = [
+            ("Working | Refactor hooks | MCode", "busy", False, "mcode_title_working"),
+            ("Needs approval | Refactor hooks | MCode", "busy", True, "mcode_title_needs_approval"),
+            ("Needs input | Refactor hooks | MCode", "busy", True, "mcode_title_needs_input"),
+            ("Needs login | Refactor hooks | MCode", "busy", True, "mcode_title_needs_login"),
+            ("Ready | Refactor hooks | MCode", "idle", False, "mcode_title_ready"),
+            ("Done | Refactor hooks | MCode", "idle", False, "mcode_title_done"),
+            ("Failed | Refactor hooks | MCode", "idle", False, "mcode_title_failed"),
+            ("Stopped | Refactor hooks | MCode", "idle", False, "mcode_title_stopped"),
+            ("Error | Refactor hooks | MCode", "idle", False, "mcode_title_error"),
+        ]
+        for title, exp_state, exp_waiting, exp_reason in cases:
+            with self.subTest(title=title):
+                pane = PaneActivity(pane_id="%10", current_command="node", pane_title=title)
+                activity = AgentActivity(adapter=InMemoryActivityAdapter([pane]))
+                view = activity.inspect("%10")
+                self.assertEqual(view.state, exp_state)
+                self.assertEqual(view.waiting, exp_waiting)
+                self.assertTrue(view.reported)
+                self.assertEqual(view.reason, exp_reason)
+
+        # Plain node and non-node shell titles must never be misclassified as mcode.
+        plain_node = PaneActivity(pane_id="%11", current_command="node", pane_title="node server.js")
+        self.assertEqual(
+            AgentActivity(adapter=InMemoryActivityAdapter([plain_node])).inspect("%11").state,
+            "unknown",
+        )
+        shell_pane = PaneActivity(pane_id="%12", current_command="zsh", pane_title="Done | Old | MCode")
+        self.assertEqual(
+            AgentActivity(adapter=InMemoryActivityAdapter([shell_pane])).inspect("%12").state,
+            "unknown",
+        )
+
+        # 2. Stale busy mcode record repaired to idle across two reconcile probes when title says Stopped.
+        sid = "mvs_abcdef0123456789abcdef0123456789"
+        pane = PaneActivity(
+            pane_id="%20",
+            current_command="node",
+            pane_tty="/dev/ttys020",
+            socket_path="/tmp/sock",
+            server_pid="42",
+            pane_title="Working | Build feature | MCode",
+        )
+        adapter = InMemoryActivityAdapter([pane])
+        activity = AgentActivity(
+            adapter=adapter,
+            process_identity=lambda _p: {"pid": 555, "started_at": "Mon Dec  7 11:00:00 2026"},
+            process_matches=lambda proc, _p: proc.get("pid") == 555,
+        )
+        activity.report(
+            "%20",
+            "busy",
+            {"hook_event_name": "UserPromptSubmit", "session_id": sid, "cwd": "/tmp/app"},
+            owner="mcode",
+            now_ms=1000,
+        )
+        self.assertEqual(adapter.read("%20").marker, "node")
+
+        # User hits Ctrl-C -> Stop hook missed, title becomes Stopped.
+        adapter.panes["%20"] = PaneActivity(
+            **{**adapter.read("%20").__dict__, "pane_title": "Stopped | Build feature | MCode"}
+        )
+        first = activity.reconcile()
+        self.assertFalse(first.changed)
+        second = activity.reconcile()
+        self.assertTrue(second.changed)
+        self.assertFalse(second.busy)
+        self.assertEqual(adapter.read("%20").marker, "")
+        self.assertEqual(adapter.read("%20").waiting_marker, "")
+
+        # Now mcode resumes working & asks for input without hooks firing -> repaired to busy+waiting.
+        adapter.panes["%20"] = PaneActivity(
+            **{**adapter.read("%20").__dict__, "pane_title": "Needs input | Build feature | MCode"}
+        )
+        activity.reconcile()
+        repaired_busy = activity.reconcile()
+        self.assertTrue(repaired_busy.changed)
+        self.assertTrue(repaired_busy.busy)
+        self.assertEqual(adapter.read("%20").marker, "node")
+        self.assertEqual(adapter.read("%20").waiting_marker, "node")
 
 
 if __name__ == "__main__":

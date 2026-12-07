@@ -16,7 +16,7 @@ argument-hint: "[可选：新问题、文件路径、指定通道（支持 + 与
 2. **剥壳留前提与事实显式化**：
    - **手动剥壳**：去掉寒暄、上下文指代（如“正如刚才所说”）与个人/企业敏感实体；**必须把已核实的本机配置、真实数据统计、界面/截图布局事实与 OS/版本号显式写进初稿**（`critique` 通道无工具且脚本会剥离外链图床，未写明的现状会逼着评审通道按旧记忆瞎猜）。
    - **脚本自动剥壳**：`--mode critique` 默认剥离 YAML frontmatter、文末参考/检查章节与外链 URL（保留锚文本）；`--mode scout` 自动保留外链 URL 供检索；加 `--redact-paths` 脱敏本机主目录路径。
-3. **真实隔离与会话清理**：所有通道统一经 `scripts/run_cold_critique.py` 并发执行（`critique` 在新建空临时目录禁工具运行，`scout` 在 `--cwd` 只读运行）；各后端可用状态、隔离级别与 `effort` 支持以 `--list-backends --json` 为唯一事实来源。脚本默认自动清理 `agy` 临时孤儿会话（排查时可加 `--keep-sessions` 保留）。
+3. **真实隔离与会话清理**：所有通道统一经 `scripts/run_cold_critique.py` 并发执行（对齐 `aipane` 的 8 个本地 CLI：`claude`/`codex`/`dsh`/`grok`/`pi`/`kimi`/`agy`/`mcode`，外加 OpenAI 兼容 API；`critique` 在新建空临时目录禁工具/沙箱运行，`scout` 在 `--cwd` 只读运行）；各后端可用状态、隔离级别与 `effort` 支持以 `--list-backends --json` 为唯一事实来源。脚本默认自动清理 `agy` 临时孤儿会话（排查时可加 `--keep-sessions` 保留）；`mcode exec` 无独立会话删除子命令，冷审运行目录隔离在新建空临时目录中，不干扰工作区 `--continue`。
 
 ## 2. 三类输入路由与单轮确认
 
@@ -29,7 +29,7 @@ argument-hint: "[可选：新问题、文件路径、指定通道（支持 + 与
 
 ## 3. 脚本调用
 
-仅依赖 Python 3.9+ 标准库。通道语法：`<backend>[:<model>][@<effort>][+fast][#<ENV_PREFIX>]`（`-c` 支持用 `,`/`;`/` + `一次串接多路；`--fast` 可对本次全部 `codex` 通道开加速档；超时默认按 effort 设值：`300s`/`900s`/`1200s`，`--timeout 0` 不设超时）。
+仅依赖 Python 3.9+ 标准库。通道语法：`<backend>[:<model>][@<effort>][+fast][#<ENV_PREFIX>]`（支持 `codex`/`agy`/`claude`/`grok`/`dsh`/`pi`/`kimi`/`mcode`/`openai` 及别名 `antigravity`、`dsh-tui`、`minimax`、`minimax-code`；`-c` 支持用 `,`/`;`/` + `一次串接多路；`--fast` 可对本次全部 `codex` 通道开加速档；超时默认按 effort 设值：`300s`/`900s`/`1200s`，`--timeout 0` 不设超时）。
 
 ```bash
 # 探测可用后端、隔离级别、模型摘要与真异构推荐预设
@@ -39,10 +39,10 @@ python3 <skill目录>/scripts/run_cold_critique.py --list-backends --json
 python3 <skill目录>/scripts/run_cold_critique.py \
   --mode scout --out-dir /path/to/scout_run --json -c codex:6.2-astra@max+fast --file /path/to/question.md
 
-# 零前情冷审（方案拍板用 decision；审文章/代码改 article/code）
+# 零前情冷审（方案拍板用 decision；审文章/代码改 article/code；也可纳入 mcode 等异构通道）
 python3 <skill目录>/scripts/run_cold_critique.py \
   --mode critique --profile decision --out-dir /path/to/cold_run --redact-paths --json \
-  -c "codex:6.2-astra@max+fast + claude:k3@max + agy:neon@xhigh" --file /path/to/target.md
+  -c "codex:6.2-astra@max+fast + claude:k3@max + mcode:M4@high" --file /path/to/target.md
 
 # 若个别通道超时或失败，用相同 --out-dir 加 --resume 仅补跑未成功通道
 python3 <skill目录>/scripts/run_cold_critique.py \

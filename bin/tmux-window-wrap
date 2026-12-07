@@ -100,12 +100,15 @@ AI_TOOL_EXECUTABLES = frozenset(
         "grok",
         "kimi",
         "kimi-code",
+        "mcode",
+        "minimax-code",
         "pi",
     }
 )
 AI_TOOL_EXECUTABLE_PREFIXES = ("codex-", "grok-", "kimi-", "pi-")
 AI_TOOL_PATH_MARKERS = (
     "/@anthropic-ai/claude-code",
+    "/@minimax-ai/code/",
     "/@openai/codex",
     "/pi-coding-agent/",
 )
@@ -794,8 +797,15 @@ def _is_ai_tool_script(token):
         r"(?:@[^/\s]+)?(?:/|$)",
         normalized,
     )
-    return bool(dsh_package) or _is_ai_tool_executable(token) or any(
-        marker in normalized for marker in AI_TOOL_PATH_MARKERS
+    mcode_package = re.search(
+        r"(?:^|/)@minimax-ai/code(?:@[^/\s]+)?(?:/|$)",
+        normalized,
+    )
+    return (
+        bool(dsh_package)
+        or bool(mcode_package)
+        or _is_ai_tool_executable(token)
+        or any(marker in normalized for marker in AI_TOOL_PATH_MARKERS)
     )
 
 

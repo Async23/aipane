@@ -38,6 +38,7 @@ tmux pane 里的进程都是 tmux server 的子进程；server 一退出（`kill
 | 4 | claude (`c`) | **首条消息才生成（懒惰）** | `~/.claude/projects/<dash编码cwd>/<uuidv4>.jsonl` |
 | 5 | kimi (`k`) | **首条消息才生成（懒惰）** | 按项目保存于 `~/.kimi-code/sessions/wd_<name>_<hash>/`（§14） |
 | 6 | dsh-TUI (`d`) | 启动即有 ID，首次写入或 flush 后持久化 | `$DSH_HOME/sessions/<project>/<id>/session.vN.jsonl.zstd`；ID 为不透明字符串 |
+| 7 | mcode (`m`) | 内部生成，无启动期 `--session-id` 预指定 | `~/.minimax/v2/sqlite/runtime-state.sqlite` + `v2/sessions/YYYY/MM/DD/.../messages.jsonl`；ID 为 `^mvs_[0-9a-f]{32}$`（§24） |
 
 要点：懒惰派“没发消息就崩溃”时**根本没有会话被创建**，也就没有东西可丢/可恢复。
 
@@ -51,6 +52,7 @@ tmux pane 里的进程都是 tmux server 的子进程；server 一退出（`kill
 | 4 | pi (`p`) | **Extensions（会话事件）** | `session_start` 覆盖 startup/reload/new/resume/fork；已用于动态绑定，见 §15 |
 | 5 | kimi (`k`) | ~~无（仅 MCP）~~ → **有原生 `[[hooks]]`（13 事件，stdin JSON 带 `session_id`）** | **订正**：非无钩子；已用 `SessionStart` 钩子落地，见 §14 |
 | 6 | dsh-TUI (`d`) | Cordis 原生插件 + TUI Channel 注册表 | `integrations/dsh/aipane-session.mjs` 读取当前 Channel，见 §20 |
+| 7 | mcode (`m`) | **原生 `~/.minimax/hooks.json`（11 事件，热重载）** | 须常规文件且含 `"enabled": true`；子进程剥离 `TMUX*`，须经 `PPID → TTY` 反查窗格，见 §24 |
 
 ## 3. 核心决策
 
@@ -632,3 +634,23 @@ macOS 上 Claude 2.1.300 的 tmux `pane_current_command` 可能为 `2.1.300`，
 旧 server PID、无服务身份记录、只读预览、过期策略和共享文件锁。测试服务使用
 `-f /dev/null`，不调用模型。自动恢复的快照目录仍由 tmux-resurrect 配置决定；
 测试环境也应隔离配置、快照和 `AIPANE_STATE_DIR`，避免加载日常工作区的快照。
+
+## 24. MiniMax Code（mcode）会话绑定与恢复（2026-12-07）
+
+MiniMax Code（`@minimax-ai/code`，工具键 `m`，规范 Agent 名 `mcode`）不支持
+启动期预分配会话 ID：`mcode --session <id>` 要求目标会话已存在，因此
+`lib/session.zsh` 不为 `m` 注入 `--session-id`。
+
+- **进程识别与动态绑定**：`mcode` 启动后立即覆写 `process.title = "minimax-code"`
+  （擦除 `ps` 原始命令行参数），同时 tmux `#{pane_current_command}` 常显示
+  `node`。进程识别仅匹配 `mcode`、`minimax-code` 或 `/@minimax-ai/code`，绝不误判
+  普通 `node`。由于 `mcode` 钩子剥离 `TMUX`/`TMUX_PANE`，`bin/aipane-mcode-activity`
+  经 `lib/mcode_hook.py` 沿祖先 `PPID → TTY → tmux list-panes` 同步反查窗格，
+  在 `SessionStart` 或首次观测到 `session_id` 时写入 `(pane_id, "m", session_id, cwd)`
+  绑定（忽略带 `agent_id` 的子 Agent 钩子）。
+- **落盘校验与精确恢复**：`ai-restore` 按 `MINIMAX_DATA_DIR || MAVIS_DATA_DIR || ~/.minimax`
+  只读核验 `v2/sqlite/runtime-state.sqlite` 的 `local_runtime_sessions`（`session_id`
+  匹配 `^mvs_[0-9a-f]{32}$` 且 `archived = 0`，缺失时回退检查 `v2/sessions/` 中的
+  `manifest.json` / `messages.jsonl`），验证通过后生成 `mcode --session <session_id>`。
+  手动恢复 `air m` 直接调用 `mcode --session` 打开其原生交互式会话浏览器。
+- 完整钩子、活动态、通知与验证细节见 [MiniMax Code 集成文档](mcode-integration.md)。

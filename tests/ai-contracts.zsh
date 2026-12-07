@@ -30,6 +30,7 @@ export AIPANE_GROK_LAUNCH_CMD="sleep 120"
 export AIPANE_PI_LAUNCH_CMD="sleep 120"
 export AIPANE_KIMI_LAUNCH_CMD="sleep 120"
 export AIPANE_AGY_LAUNCH_CMD="sleep 120"
+export AIPANE_MCODE_LAUNCH_CMD="sleep 120"
 export AIPANE_NO_SESSION_ID=1
 
 source "$ROOT_DIR/init.zsh"
@@ -65,17 +66,26 @@ assert_balanced_columns() {
 }
 
 keys="$(ai --help | awk '/^Tools:/{tools=1;next} /^$/{tools=0} tools{printf "%s", $1}')"
-[[ "$keys" == cxdgpka ]] || { print -u2 "unexpected launcher keys: $keys"; exit 1; }
+[[ "$keys" == cxdgpkam ]] || { print -u2 "unexpected launcher keys: $keys"; exit 1; }
 for key in o r q; do
-  if ai "$key" -- --version >"$TEST_DIR/error" 2>&1 || ! grep -q "unknown tool '$key'" "$TEST_DIR/error"; then
+  if ai "$key" -- --version >"$TEST_DIR/error" 2>&1 ||
+     ! grep -q "unknown tool '$key' (valid: c/x/d/g/p/k/a/m)" "$TEST_DIR/error"; then
     print -u2 "unexpected launcher for '$key'"
     exit 1
   fi
 done
 
+"$ROOT_DIR/bin/aipane-bind" --tool m --sid mvs_0123456789abcdef0123456789abcdef --pane %77 --cmd "mcode"
+"$ROOT_DIR/bin/aipane-bind" --tool mcode --sid mvs_fedcba9876543210fedcba9876543210 --pane %78 --cmd "mcode"
+if ! grep -q '"pane":"%77","tool":"m","sid":"mvs_0123456789abcdef0123456789abcdef"' "$AIPANE_REGISTRY" ||
+   ! grep -q '"pane":"%78","tool":"mcode","sid":"mvs_fedcba9876543210fedcba9876543210"' "$AIPANE_REGISTRY"; then
+  print -u2 "aipane-bind did not record m/mcode bindings"
+  exit 1
+fi
+
 assert_balanced_columns "rows layout" rows xdg
 assert_balanced_columns "custom 1,3 layout" 1,3 xdgp
-assert_balanced_columns "automatic seven-pane layout" auto cxdgpka
+assert_balanced_columns "automatic eight-pane layout" auto cxdgpkam
 
 # Subtree in-place split in a 3-column window (portrait pane -> vertical split,
 # preserving sibling panes, inheriting $PWD, and recording registry bindings).

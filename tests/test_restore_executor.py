@@ -23,11 +23,18 @@ if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
 
 from recovery_plan import seal_plan
-from recovery import Attempt, RestoreExecutionError, RestoreExecutor
+from recovery import (
+    Attempt,
+    RestoreExecutionError,
+    RestoreExecutor,
+    command_matches,
+    is_mcode_command_line,
+)
 from dsh_sessions import is_dsh_command_line
 
 
 GROK_SID = "94ea9701-d5e6-4c1f-a4ce-f876266e4629"
+MCODE_SID = "mvs_0123456789abcdef0123456789abcdef"
 
 
 class RestoreExecutorTests(unittest.TestCase):
@@ -921,6 +928,113 @@ class RestoreExecutorTests(unittest.TestCase):
         self.assertIn("already running", result.stderr)
         self.assertFalse(self.tmux_log.exists())
         self.assertFalse((self.state_dir / "restore-pending.json").exists())
+
+    def test_mcode_command_matching_distinguishes_minimax_code_from_plain_node(self):
+        self.assertTrue(command_matches("mcode", "mcode", allow_ambiguous_node=False))
+        self.assertTrue(command_matches("mcode", "minimax-code", allow_ambiguous_node=False))
+        self.assertTrue(command_matches("mcode", "node", allow_ambiguous_node=True))
+        self.assertFalse(command_matches("mcode", "node", allow_ambiguous_node=False))
+        self.assertFalse(command_matches("mcode", "vim"))
+
+        for cmd in (
+            "minimax-code",
+            "/Users/test/.local/bin/mcode --session " + MCODE_SID,
+            "node /Users/test/.local/bin/mcode",
+            "node /Users/test/.local/lib/node_modules/@minimax-ai/code/cli.js",
+        ):
+            with self.subTest(match=cmd):
+                self.assertTrue(is_mcode_command_line(cmd))
+        for cmd in (
+            "node",
+            "node /tmp/server.js",
+            "node /tmp/other.js /Users/test/.local/bin/mcode",
+            "node /tmp/node_modules/@minimax-ai/code-tools/cli.js",
+            "node -e minimax-code",
+            "python3 worker.py --label mcode",
+        ):
+            with self.subTest(reject=cmd):
+                self.assertFalse(is_mcode_command_line(cmd))
+
+    def test_mcode_restore_verifies_minimax_code_and_binds_tool_m(self):
+        plan = {
+            "target": "0:4.1",
+            "tool": "mcode",
+            "kind": "resume",
+            "restorable": True,
+            "cwd": str(self.tmp),
+            "command": f"mcode --session {MCODE_SID}",
+            "sid": MCODE_SID,
+        }
+        result = self.run_executor(
+            [plan],
+            launch_mode="ready",
+            running_command="minimax-code",
+            max_attempts=1,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("verified=1 pending=0", result.stdout)
+        self.assertEqual(self.pending_items(), [])
+        self.assertIn(f"--tool m --sid {MCODE_SID}", self.bind_log.read_text(encoding="utf-8"))
+
+    def test_mcode_restore_never_verifies_or_interrupts_unrelated_node(self):
+        plan = {
+            "target": "0:4.1",
+            "tool": "mcode",
+            "kind": "resume",
+            "restorable": True,
+            "cwd": str(self.tmp),
+            "command": f"mcode --session {MCODE_SID}",
+            "sid": MCODE_SID,
+        }
+        # Existing plain node in pane: never interrupted across retries, never verified.
+        self.runtime_state.write_text("node\n", encoding="utf-8")
+        existing = self.run_executor([plan], launch_mode="ready", running_command="node", max_attempts=2)
+        self.assertNotEqual(existing.returncode, 0)
+        self.assertFalse(self.bind_log.exists())
+        self.assertEqual(self.launch_count.read_text().strip(), "0")
+        self.assertFalse(any(row[0] == "send-keys" for row in map(json.loads, self.tmux_log.read_text().splitlines())))
+
+        # Newly launched process showing only plain node without mcode ps identity: never verified.
+        self.runtime_state.write_text("zsh\n", encoding="utf-8")
+        (self.state_dir / "restore-pending.json").unlink(missing_ok=True)
+        launched = self.run_executor([plan], launch_mode="ready", running_command="node", max_attempts=1)
+        self.assertNotEqual(launched.returncode, 0)
+        self.assertIn("pending=1", launched.stdout)
+        self.assertFalse(self.bind_log.exists())
+
+    def test_mcode_existing_node_matches_only_when_foreground_is_minimax_code(self):
+        registry = self.state_dir / "registry.jsonl"
+        registry.write_text(
+            json.dumps({
+                "pane": "%42",
+                "sock": "/private/tmp/tmux-test",
+                "srv": "4242",
+                "tool": "m",
+                "sid": MCODE_SID,
+            }) + "\n",
+            encoding="utf-8",
+        )
+        executor = RestoreExecutor({
+            "AIPANE_STATE_DIR": str(self.state_dir),
+            "AIPANE_TMUX": str(self.fake_tmux),
+            "AIPANE_REGISTRY": str(registry),
+        })
+        item = {"tool": "mcode", "target": "0:4.1", "sid": MCODE_SID}
+        with patch.object(executor.tmux, "pane_identity", return_value=("%42", "/private/tmp/tmux-test", "4242")):
+            with patch.object(
+                executor.tmux,
+                "foreground_processes",
+                return_value=[(10, "chrome-devtools-mcp"), (20, "minimax-code")],
+            ):
+                self.assertTrue(executor.tool_running(item, "node"))
+                self.assertTrue(executor.existing_tool_matches(item, "node"))
+            with patch.object(
+                executor.tmux,
+                "foreground_processes",
+                return_value=[(20, "node /tmp/server.js")],
+            ):
+                self.assertFalse(executor.tool_running(item, "node"))
+                self.assertFalse(executor.existing_tool_matches(item, "node"))
 
 
 if __name__ == "__main__":

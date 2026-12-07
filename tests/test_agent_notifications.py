@@ -1478,6 +1478,201 @@ class AgentNotificationsTests(unittest.TestCase):
         )
         self.assertFalse(_codex_turn_has_goal_context(sid_a, turn, env))
 
+    def test_mcode_notification_events_dedup_retry_and_dedicated_notifier(self) -> None:
+        state_dir = self.home / "state"
+        minimax_dir = self.home / ".minimax"
+        db_path = minimax_dir / "v2" / "sqlite" / "runtime-state.sqlite"
+        db_path.parent.mkdir(parents=True)
+        sid = "mvs_0123456789abcdef0123456789abcdef"
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.execute(
+                """
+                CREATE TABLE local_runtime_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    history_relative_dir TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE local_runtime_message_rows (
+                    session_id TEXT,
+                    role TEXT,
+                    created_at_ms INTEGER,
+                    data_json TEXT
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO local_runtime_sessions VALUES (?, ?, ?)",
+                (sid, "Refactor MCode Hooks", ""),
+            )
+            conn.execute(
+                "INSERT INTO local_runtime_message_rows VALUES (?, ?, ?, ?)",
+                (sid, "user", 1000, json.dumps({"msg_content": "Add MCode notifications"})),
+            )
+
+        fake_tmux = self.home / "fake-tmux"
+        fake_tmux.write_text(
+            "#!/bin/sh\nprintf '$3\\twork\\t@9\\t%%528\\t4\\t2\\tDone | Refactor MCode Hooks | MCode\\n'\n",
+            encoding="utf-8",
+        )
+        fake_tmux.chmod(0o755)
+        env = {
+            **os.environ,
+            "HOME": str(self.home),
+            "AIPANE_STATE_DIR": str(state_dir),
+            "MINIMAX_DATA_DIR": str(minimax_dir),
+            "AIPANE_TMUX": str(fake_tmux),
+            "TMUX_PANE": "%528",
+            "TMUX": "/private/tmp/tmux-501/default,999,0",
+        }
+        env.pop("MCODE_NOTIFY_SOUND", None)
+
+        # 1. Preview is strictly read-only.
+        delivery = InMemoryNotificationAdapter()
+        notifier = AgentNotifications(
+            adapter=delivery,
+            environment=env,
+            choose_sound=lambda pool: pool[1],
+        )
+        stop_payload = {
+            "hook_event_name": "Stop",
+            "session_id": sid,
+            "turn_id": "turn-1",
+            "cwd": str(self.project),
+            "last_assistant_message": "## All tests passed.\nDetailed log.",
+        }
+        preview_res = notifier.handle("mcode", stop_payload, preview=True)
+        self.assertEqual(preview_res.outcome, "previewed")
+        self.assertEqual(preview_res.notification.title, "3:4:2 · Refactor MCode Hooks")
+        self.assertEqual(preview_res.notification.subtitle, "Add MCode notifications")
+        self.assertEqual(preview_res.notification.body, "All tests passed.")
+        self.assertEqual(preview_res.notification.sound, "Ping")
+        self.assertTrue(preview_res.notification.group.startswith("mcode-"))
+        self.assertEqual(len(preview_res.notification.group), len("mcode-") + 32)
+        self.assertIn("aipane-mcode-focus", preview_res.notification.action)
+        self.assertIn("/private/tmp/tmux-501/default", preview_res.notification.action)
+        self.assertFalse(state_dir.exists())
+        self.assertEqual(delivery.deliveries, [])
+
+        # 2. Subagent and stop_hook_active and PermissionRequest(ask_user) are ignored.
+        self.assertEqual(
+            notifier.handle("mcode", {**stop_payload, "agent_id": "sub-1"}).reason,
+            "subagent",
+        )
+        self.assertEqual(
+            notifier.handle("mcode", {**stop_payload, "stop_hook_active": True}).reason,
+            "stop_hook_active",
+        )
+        self.assertEqual(
+            notifier.handle(
+                "mcode",
+                {"hook_event_name": "PermissionRequest", "tool_name": "ask_user", "session_id": sid},
+            ).reason,
+            "duplicate_question_permission",
+        )
+
+        # 3. PermissionRequest -> approval, default sound, no raw tool_input leakage.
+        approval = notifier.handle(
+            "mcode",
+            {
+                "hook_event_name": "PermissionRequest",
+                "session_id": sid,
+                "turn_id": "turn-2",
+                "tool_name": "bash",
+                "tool_input": {"command": "export API_KEY=super-secret-value"},
+            },
+            preview=True,
+        )
+        self.assertEqual(approval.notification.event, "approval")
+        self.assertEqual(approval.notification.title, "3:4:2 · Refactor MCode Hooks · 需要批准")
+        self.assertEqual(approval.notification.sound, "default")
+        self.assertIn("bash", approval.notification.body)
+        self.assertNotIn("super-secret-value", json.dumps(approval.notification.as_dict()))
+
+        # 4. PreToolUse(ask_user) -> question, default sound, extracts first question.
+        question = notifier.handle(
+            "mcode",
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "ask_user",
+                "tool_use_id": "call-q1",
+                "session_id": sid,
+                "turn_id": "turn-2",
+                "tool_input": {
+                    "questions": [
+                        {"question": "Deploy to staging now?"},
+                        {"question": "Second question ignored"},
+                    ]
+                },
+            },
+            preview=True,
+        )
+        self.assertEqual(question.notification.event, "question")
+        self.assertEqual(question.notification.title, "3:4:2 · Refactor MCode Hooks · 等待回答")
+        self.assertEqual(question.notification.sound, "default")
+        self.assertEqual(question.notification.body, "Deploy to staging now?")
+
+        # 5. Real MacOSNotificationAdapter direct exec + failed delivery unlinks claim for retry + 0o600 log.
+        app_bin = (
+            self.home
+            / "Applications"
+            / "MCode Notifier.app"
+            / "Contents"
+            / "MacOS"
+            / "mcode-notifier"
+        )
+        app_bin.parent.mkdir(parents=True)
+        app_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        app_bin.chmod(0o755)
+        recorded_cmds: list[list[str]] = []
+        fail_once = {"fail": True}
+
+        def fake_sender(cmd: list[str], _timeout: float) -> bool:
+            recorded_cmds.append(cmd)
+            if fail_once["fail"]:
+                fail_once["fail"] = False
+                return False
+            return True
+
+        mac_notifier = AgentNotifications(
+            adapter=MacOSNotificationAdapter(environment=env, run_command=fake_sender),
+            environment=env,
+            choose_sound=lambda pool: pool[0],
+        )
+        stderr_buf = io.StringIO()
+        with redirect_stderr(stderr_buf):
+            failed_res = mac_notifier.handle("mcode", stop_payload)
+        self.assertEqual(failed_res.outcome, "failed")
+        self.assertEqual(failed_res.channel, "sender-error")
+        self.assertFalse((state_dir / "mcode" / "notifications" / failed_res.notification.group).exists())
+
+        # Retry succeeds because failed claim was unlinked.
+        ok_res = mac_notifier.handle("mcode", stop_payload)
+        self.assertEqual(ok_res.outcome, "delivered")
+        self.assertEqual(ok_res.channel, "custom-app")
+        self.assertEqual(recorded_cmds[-1][0], str(app_bin))
+        self.assertNotIn("-appIcon", recorded_cmds[-1])
+        self.assertIn("-execute", recorded_cmds[-1])
+
+        # Second identical delivery is deduplicated.
+        dup_res = mac_notifier.handle("mcode", stop_payload)
+        self.assertEqual(dup_res.outcome, "deduplicated")
+        self.assertEqual(dup_res.reason, "duplicate_event")
+
+        # Verify permissions and zero conversation-text leakage in log.
+        claim_dir = state_dir / "mcode" / "notifications"
+        claim_file = claim_dir / ok_res.notification.group
+        log_file = state_dir / "mcode" / "notifications.jsonl"
+        self.assertEqual(claim_dir.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(claim_file.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(log_file.stat().st_mode & 0o777, 0o600)
+        log_text = log_file.read_text(encoding="utf-8")
+        self.assertNotIn("All tests passed", log_text)
+        self.assertNotIn("Add MCode notifications", log_text)
+
 
 if __name__ == "__main__":
     unittest.main()

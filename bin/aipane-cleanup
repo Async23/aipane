@@ -439,6 +439,42 @@ collect_mcp_pids() {
       }
       return 0
     }
+    function is_mcode_token(token, name) {
+      name = basename(token)
+      return name ~ /^(mcode|minimax-code)$/ ||
+             token ~ /(^|\/)@minimax-ai\/code(@[^\/[:space:]]*)?(\/|$)/
+    }
+    function is_mcode_cmd(cmd, fields, count, executable, i, limit) {
+      count = split(cmd, fields, /[[:space:]]+/)
+      if (count == 0)
+        return 0
+      executable = basename(fields[1])
+      if (executable ~ /^(mcode|minimax-code)$/)
+        return 1
+      if (executable ~ /^(node|bun|deno)$/) {
+        for (i = 2; i <= count; i++) {
+          if (fields[i] ~ /^(-e|--eval|-p|--print)$/)
+            return 0
+          if (fields[i] !~ /^-/)
+            return is_mcode_token(fields[i])
+        }
+        return 0
+      }
+      if (executable !~ /^(npm|npx|pnpm|yarn|bunx)$/)
+        return 0
+      i = 2
+      if (executable ~ /^(npm|pnpm|yarn)$/) {
+        if (fields[2] !~ /^(exec|x|dlx)$/)
+          return 0
+        i = 3
+      }
+      limit = count < i + 3 ? count : i + 3
+      for (; i <= limit; i++) {
+        if (fields[i] !~ /^-/)
+          return is_mcode_token(fields[i])
+      }
+      return 0
+    }
     function is_pi_token(token, name) {
       name = basename(token)
       return name == "pi" ||
@@ -476,10 +512,10 @@ collect_mcp_pids() {
       return 0
     }
     function is_protected(cmd) {
-      return is_dsh_cmd(cmd) || is_pi_cmd(cmd) || cmd ~ /claude|@anthropic-ai\/claude-code|claude-code|claude-guard|codex|\/droid([[:space:]]|$)|factory-droid|agy|gemini|grok|tmux|zsh|bash|fish/
+      return is_dsh_cmd(cmd) || is_mcode_cmd(cmd) || is_pi_cmd(cmd) || cmd ~ /claude|@anthropic-ai\/claude-code|claude-code|claude-guard|codex|\/droid([[:space:]]|$)|factory-droid|agy|gemini|grok|tmux|zsh|bash|fish/
     }
     function is_session_root(cmd) {
-      return is_dsh_cmd(cmd) || is_pi_cmd(cmd) || cmd ~ /claude-guard|factory-droid|(^|[[:space:]]|\/)(claude|droid|codex|agy|gemini|grok)([[:space:]]|$)/
+      return is_dsh_cmd(cmd) || is_mcode_cmd(cmd) || is_pi_cmd(cmd) || cmd ~ /claude-guard|factory-droid|(^|[[:space:]]|\/)(claude|droid|codex|agy|gemini|grok)([[:space:]]|$)/
     }
     function is_shell_cmd(cmd) {
       return cmd ~ /^(bash|zsh|sh|fish)$/

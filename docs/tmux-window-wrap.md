@@ -78,7 +78,8 @@ managers, and browser helpers do not:
 Each pane contributes at most one agent, so wrappers and nested helper
 processes do not inflate the count. Supported command identities are shared
 with `pane-agent-status`, including Codex, Claude Code, dsh-TUI, Kimi, Pi, Grok,
-Gemini, and Antigravity CLI (`agy`). Browser helpers are excluded here.
+Gemini, Antigravity CLI (`agy`), and MiniMax Code (`mcode` / `minimax-code`).
+Browser helpers are excluded here.
 
 The animator reuses the activity probe's `list-panes` snapshot and shared
 numeric-`tdev` process table to refresh presence whenever the pane set, pane
@@ -139,8 +140,9 @@ sessions. Within each group it prefers the current window.
 
 The existing activity probe projects waiting only on changes. It reads
 Antigravity's approval flag and matched `ask_question` hook IDs, Claude's
-foreground session registry, Codex's unanswered Plan-mode calls, and dsh's
-live root-session approvals and questions. Codex async questions keep the
+foreground session registry, Codex's unanswered Plan-mode calls, dsh's
+live root-session approvals and questions, and MiniMax Code's `PermissionRequest`,
+`PreToolUse(ask_user)`, and `#{pane_title}` waiting states. Codex async questions keep the
 running badge. Other integrations show `*` for a running turn. A waiting
 turn still counts as busy in the window list and restart checks.
 
@@ -350,6 +352,19 @@ process, an index deletion, a path outside the Kimi sessions root, or malformed
 evidence fails safe and leaves the pane busy. As with Codex, the repair is
 written only after two identical probe observations and a locked identity
 recheck.
+
+### MiniMax Code hooks
+
+MiniMax Code (`mcode`) drives pane activity and session binding through
+`~/.minimax/hooks.json` (template at
+[`integrations/mcode/hooks.json`](../integrations/mcode/hooks.json)), which must
+set `"enabled": true` and remain a regular file inside `~/.minimax/`. Because
+`mcode` strips `TMUX` and `TMUX_PANE` from hook subprocesses,
+`bin/aipane-mcode-activity` resolves the enclosing pane synchronously through
+ancestor `PPID` → TTY → `tmux list-panes` (`lib/mcode_hook.py`). Subagent hooks
+(`agent_id` present) are ignored, and `lib/agent_activity.py` also accepts
+`mcode`'s native `#{pane_title}` (`<Status> | <Title> | MCode`) as fallback
+reconciliation evidence; see [MiniMax Code integration](mcode-integration.md).
 
 ### dsh / dsh-TUI plugin
 

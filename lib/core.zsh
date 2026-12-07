@@ -1,7 +1,7 @@
 #!/usr/bin/env zsh
 # Shared helpers for aipane.
 
-if [[ "${_AIPANE_CORE_VERSION:-}" == "7" ]]; then
+if [[ "${_AIPANE_CORE_VERSION:-}" == "8" ]]; then
   return 0
 fi
 # Migrate the previous built-in default when an existing shell reloads.
@@ -14,7 +14,7 @@ if [[ -n "${_AIPANE_CORE_VERSION:-}" ]]; then
   unset AIPANE_OPENCODE_LAUNCH_CMD AIPANE_CURSOR_LAUNCH_CMD AIPANE_QWEN_LAUNCH_CMD
 fi
 typeset -g _AIPANE_CORE_LOADED=1
-typeset -g _AIPANE_CORE_VERSION=7
+typeset -g _AIPANE_CORE_VERSION=8
 
 # User-configurable values (export before sourcing init.zsh to override).
 typeset -g AIPANE_CLAUDE_LAUNCH_CMD="${AIPANE_CLAUDE_LAUNCH_CMD:-claude --dangerously-skip-permissions}"
@@ -26,6 +26,7 @@ typeset -g AIPANE_GROK_LAUNCH_CMD="${AIPANE_GROK_LAUNCH_CMD:-grok --always-appro
 typeset -g AIPANE_PI_LAUNCH_CMD="${AIPANE_PI_LAUNCH_CMD:-pi}"
 typeset -g AIPANE_KIMI_LAUNCH_CMD="${AIPANE_KIMI_LAUNCH_CMD:-kimi --auto}"
 typeset -g AIPANE_AGY_LAUNCH_CMD="${AIPANE_AGY_LAUNCH_CMD:-agy}"
+typeset -g AIPANE_MCODE_LAUNCH_CMD="${AIPANE_MCODE_LAUNCH_CMD:-mcode}"
 typeset -g AIPANE_MIN_PANE_WIDTH="${AIPANE_MIN_PANE_WIDTH:-24}"
 typeset -g AIPANE_MIN_PANE_HEIGHT="${AIPANE_MIN_PANE_HEIGHT:-7}"
 

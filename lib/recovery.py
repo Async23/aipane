@@ -115,6 +115,28 @@ def read_plan(path: Path) -> list[dict[str, Any]]:
     return normalize_plan(raw_items, source="recovery plan")
 
 
+def is_mcode_command_line(command: str) -> bool:
+    """Recognize mcode in the executable/script position, never a later argument."""
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return False
+    if not argv:
+        return False
+    script = argv[0]
+    if Path(script).name.lower() == "node":
+        script = argv[1] if len(argv) > 1 else ""
+        if not script or script.startswith("-"):
+            return False
+    name = Path(script).name.lower()
+    normalized = script.lower().replace("\\", "/")
+    return (
+        name in {"mcode", "minimax-code"}
+        or "/@minimax-ai/code/" in normalized
+        or normalized.endswith("/@minimax-ai/code")
+    )
+
+
 def command_matches(
     tool: str,
     current_command: str,
@@ -140,6 +162,10 @@ def command_matches(
         return command == "kimi" or command.startswith("kimi-")
     if tool == "dsh":
         return command in {"dsh", "dsh-tui", "dst"} or (
+            allow_ambiguous_node and command == "node"
+        )
+    if tool == "mcode":
+        return command in {"mcode", "minimax-code"} or (
             allow_ambiguous_node and command == "node"
         )
     return False
@@ -629,7 +655,19 @@ class RestoreExecutor:
             time.sleep(self.poll_interval)
         return False
 
+    def mcode_foreground_running(self, target: str) -> bool:
+        return any(
+            is_mcode_command_line(command)
+            for _, command in self.tmux.foreground_processes(target)
+        )
+
     def tool_running(self, item: dict[str, Any], current_command: str) -> bool:
+        if item["tool"] == "mcode":
+            if command_matches("mcode", current_command, allow_ambiguous_node=False):
+                return True
+            if current_command.lower() == "node":
+                return self.mcode_foreground_running(item["target"])
+            return False
         if command_matches(item["tool"], current_command):
             return True
         if item["tool"] != "claude":
@@ -956,10 +994,14 @@ class RestoreExecutor:
                         failures[identifier] = self.tmux.capture_failure(target)
                         active.pop(identifier)
                         continue
-                elif auto_launcher:
-                    # A managed recovery launcher (Claude, Antigravity, ...) may
-                    # briefly run env or Python before execing the native binary.
-                    # Wait for the real tool, never verifying the wrapper itself.
+                elif auto_launcher or (
+                    attempt.sent
+                    and item["tool"] == "mcode"
+                    and current.lower() == "node"
+                ):
+                    # A managed recovery launcher (Claude, Antigravity, ...) or
+                    # mcode's Node wrapper may briefly expose an outer runtime
+                    # before the real tool is observable. Never verify plain node.
                     pass
                 else:
                     failures[identifier] = f"pane switched to unexpected process {current}"

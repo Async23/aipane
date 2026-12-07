@@ -14,6 +14,7 @@ Tools:
   p  Pi             (${AIPANE_PI_LAUNCH_CMD})
   k  Kimi Code     (${AIPANE_KIMI_LAUNCH_CMD})
   a  Antigravity   (${AIPANE_AGY_LAUNCH_CMD})
+  m  MiniMax Code  (${AIPANE_MCODE_LAUNCH_CMD})
 
 Notes:
   Single-tool calls run in the current pane unless --new or --layout is used.
@@ -113,6 +114,9 @@ _aipane_tool_command() {
       ;;
     a)
       _aipane_agy_command "$@"
+      ;;
+    m)
+      _aipane_command_with_args "$AIPANE_MCODE_LAUNCH_CMD" "$@"
       ;;
     *)
       print -u2 "ai: internal error: unknown tool '${tool}'"
@@ -472,9 +476,9 @@ ai() {
   for (( i = 1; i <= ${#tools_str}; i++ )); do
     ch="${tools_str[i]}"
     case "$ch" in
-      c|x|d|g|p|k|a) tools+=("$ch") ;;
+      c|x|d|g|p|k|a|m) tools+=("$ch") ;;
       *)
-        print -u2 "ai: unknown tool '${ch}' (valid: c/x/d/g/p/k/a)"
+        print -u2 "ai: unknown tool '${ch}' (valid: c/x/d/g/p/k/a/m)"
         return 1
         ;;
     esac

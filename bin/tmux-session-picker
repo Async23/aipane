@@ -43,6 +43,7 @@ BOLD = "\033[1m"
 CYAN = "\033[36m"
 GREEN = "\033[32m"
 YELLOW = "\033[33m"
+BLUE = "\033[34m"
 MAGENTA = "\033[35m"
 ACTIVITY_BADGES = {
     "waiting": f"\033[1;38;5;232;41m ? {RESET} {'Needs input':<11} ",
@@ -57,6 +58,7 @@ AGENT_COLOURS = {
     "kimi": CYAN,
     "grok": YELLOW,
     "pi": GREEN,
+    "mcode": BLUE,
 }
 
 

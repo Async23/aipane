@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <!-- Original geometric MCode (MiniMax Code) emblem for macOS Notification Center. -->
+  <defs>
+    <linearGradient id="mcode-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#141626"/>
+      <stop offset="100%" stop-color="#20233B"/>
+    </linearGradient>
+    <linearGradient id="mcode-left" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FF6B6B"/>
+      <stop offset="100%" stop-color="#F43F85"/>
+    </linearGradient>
+    <linearGradient id="mcode-right" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#E83F90"/>
+      <stop offset="100%" stop-color="#8B5CF6"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#mcode-bg)"/>
+  <rect x="2" y="2" width="124" height="124" rx="26" fill="none" stroke="#FFFFFF" stroke-opacity="0.10" stroke-width="2"/>
+  <path d="M26 92V38C26 33.58 29.58 30 34 30H39.5C42.3 30 44.88 31.46 46.32 33.86L64 63.3L81.68 33.86C83.12 31.46 85.7 30 88.5 30H94C98.42 30 102 33.58 102 38V92" fill="none" stroke="url(#mcode-right)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M26 92V38C26 33.58 29.58 30 34 30H39.5C42.3 30 44.88 31.46 46.32 33.86L64 63.3" fill="none" stroke="url(#mcode-left)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="52" y="88" width="24" height="8" rx="4" fill="#F8FAFC"/>
+</svg>

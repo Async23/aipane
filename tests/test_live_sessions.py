@@ -117,7 +117,10 @@ class LiveSessionsUnitTests(unittest.TestCase):
         self.assertEqual((parsed_19.pane_top, parsed_19.pane_left), (12, 48))
         self.assertEqual(parsed_19.cwd, "/Users/demo/CloudDrives/BaiduPan/sub dir")
 
-    def test_resolves_all_seven_agents_and_rejects_plain_node(self) -> None:
+    def test_resolves_all_eight_agents_and_rejects_plain_node(self) -> None:
+        from contextlib import closing
+        import sqlite3
+
         agy_sid = "11111111-1111-4111-8111-111111111111"
         codex_sid = "22222222-2222-7222-8222-222222222222"
         claude_sid = "33333333-3333-4333-8333-333333333333"
@@ -125,6 +128,7 @@ class LiveSessionsUnitTests(unittest.TestCase):
         grok_sid = "55555555-5555-7555-8555-555555555555"
         kimi_sid = "session_66666666-6666-4666-8666-666666666666"
         pi_sid = "77777777-7777-7777-8777-777777777777"
+        mcode_sid = "mvs_88888888888888888888888888888888"
 
         # 1. Antigravity runtime file
         agy_key = hashlib.sha256(f"{self.sock}\0{self.srv}\0%1".encode()).hexdigest()
@@ -213,7 +217,7 @@ class LiveSessionsUnitTests(unittest.TestCase):
         )
         kimi_act = json.dumps({"version": 1, "session": {"id": kimi_sid}})
 
-        # 7. Pi binding + stale vite node binding (must NOT misclassify vite as Pi!)
+        # 7. Pi binding + stale vite node binding (must NOT misclassify vite as Pi or mcode!)
         reg_path = self.state_dir / "registry.jsonl"
         reg_path.parent.mkdir(parents=True, exist_ok=True)
         reg_path.write_text(
@@ -227,6 +231,42 @@ class LiveSessionsUnitTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+        # 8. MiniMax Code (mcode): pane_current_command is `node`, process.title is `minimax-code`
+        mcode_ws = self.home / "mcode-proj"
+        mcode_ws.mkdir(parents=True, exist_ok=True)
+        mcode_db = self.home / ".minimax/v2/sqlite/runtime-state.sqlite"
+        mcode_db.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(mcode_db)) as conn, conn:
+            conn.execute(
+                """
+                CREATE TABLE local_runtime_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    workspace_dir TEXT,
+                    project_workspace_dir TEXT,
+                    title TEXT,
+                    created_at_ms INTEGER,
+                    updated_at_ms INTEGER,
+                    archived INTEGER,
+                    session_kind TEXT,
+                    history_relative_dir TEXT
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO local_runtime_sessions VALUES (?, ?, ?, ?, ?, ?, 0, 'conversation', ?)
+                """,
+                (
+                    mcode_sid,
+                    str(mcode_ws),
+                    str(mcode_ws),
+                    "Configure MiniMax Code effort",
+                    1796612649000,
+                    1796614411000,
+                    "2026/12/07/03-04-09-233-session_mcode",
+                ),
+            )
+
         tmux_stdout = "\n".join(
             [
                 _make_raw_line("%1", pane_index="1", cmd="agy", tty="/dev/ttys001", title="agy", sock=self.sock, srv=self.srv),
@@ -238,6 +278,7 @@ class LiveSessionsUnitTests(unittest.TestCase):
                 _make_raw_line("%7", pane_index="7", cmd="node", tty="/dev/ttys007", title="Pi Chat", sock=self.sock, srv=self.srv),
                 _make_raw_line("%8", pane_index="8", cmd="node", tty="/dev/ttys008", title="vite dev", sock=self.sock, srv=self.srv),
                 _make_raw_line("%9", pane_index="9", cmd="zsh", tty="/dev/ttys009", title="alfheim@mac", sock=self.sock, srv=self.srv),
+                _make_raw_line("%10", pane_index="10", cmd="node", cwd=str(mcode_ws), tty="/dev/ttys010", title="Done | Configure MiniMax Code effort | MCode", sock=self.sock, srv=self.srv),
             ]
         )
 
@@ -250,6 +291,8 @@ class LiveSessionsUnitTests(unittest.TestCase):
                 return [2002]
             if name == "node":
                 return [2007, 2008]
+            if name == "minimax-code":
+                return [2010]
             return []
 
         def fake_lsof(args: list[str]) -> str:
@@ -263,6 +306,8 @@ class LiveSessionsUnitTests(unittest.TestCase):
                 out.extend(["p2007", "f0", "au", "n/dev/ttys007", "f5", "ar", "n/Users/u/node_modules/@earendil-works/pi-coding-agent/index.js"])
             if "2008" in pid_arg:
                 out.extend(["p2008", "f0", "au", "n/dev/ttys008", "f5", "ar", "n/tmp/app/node_modules/vite/bin/vite.js"])
+            if "2010" in pid_arg:
+                out.extend(["p2010", "f0", "au", "n/dev/ttys010", "f11", "ar", f"n{mcode_db}"])
             return "\n".join(out) + "\n"
 
         env = {
@@ -276,7 +321,7 @@ class LiveSessionsUnitTests(unittest.TestCase):
             tmux_runner=fake_tmux,
             pgrep_runner=fake_pgrep,
             lsof_runner=fake_lsof,
-            process_exists=lambda pid: pid in {2001, 2002, 2003, 2004, 2005, 2007, 2008},
+            process_exists=lambda pid: pid in {2001, 2002, 2003, 2004, 2005, 2007, 2008, 2010},
         )
         by_id = {p.pane_id: p for p in panes}
 
@@ -296,10 +341,22 @@ class LiveSessionsUnitTests(unittest.TestCase):
                          ("kimi", kimi_sid, "Kimi State Title", "kimi_activity"))
         self.assertEqual((by_id["%7"].agent, by_id["%7"].session_id, by_id["%7"].authority),
                          ("pi", pi_sid, "registry"))
+        self.assertEqual(
+            (by_id["%10"].agent, by_id["%10"].agent_alias, by_id["%10"].session_id, by_id["%10"].title, by_id["%10"].authority),
+            ("mcode", "mcode", mcode_sid, "Configure MiniMax Code effort", "mcode_sqlite"),
+        )
         # Plain node (vite) and zsh must NOT be treated as AI panes.
         self.assertEqual(by_id["%8"].agent, "")
         self.assertEqual(by_id["%8"].session_id, "")
         self.assertEqual(by_id["%9"].agent, "")
+
+        # Picker styling for mcode
+        picker = _load_picker_module()
+        self.assertIn("mcode", picker.AGENT_COLOURS)
+        mcode_row = picker.format_live_row(by_id["%10"], in_origin_window=True, is_origin_pane=False)
+        self.assertIn("mcode", mcode_row)
+        self.assertIn(mcode_sid, mcode_row)
+        self.assertIn(picker.AGENT_COLOURS["mcode"], mcode_row)
 
         # Relative topology addressing from %2 (0:1.2)
         self.assertEqual(live_mod.resolve_pane_spec(".", panes, current_pane_id="%2").pane_id, "%2")
@@ -307,6 +364,269 @@ class LiveSessionsUnitTests(unittest.TestCase):
         self.assertEqual(live_mod.resolve_pane_spec("1.3", panes, current_pane_id="%2").pane_id, "%3")
         self.assertEqual(live_mod.resolve_pane_spec("0:1.4", panes, current_pane_id="%2").pane_id, "%4")
         self.assertEqual(live_mod.resolve_pane_spec("%6", panes, current_pane_id="%2").pane_id, "%6")
+        self.assertEqual(live_mod.resolve_pane_spec("%10", panes, current_pane_id="%2").pane_id, "%10")
+
+    def test_mcode_live_resolution_priorities_ps_detection_and_plain_node_rejection(self) -> None:
+        from contextlib import closing
+        import sqlite3
+        from unittest import mock
+
+        ws_a = self.home / "ws-a"
+        ws_b = self.home / "ws-b"
+        ws_a.mkdir(parents=True, exist_ok=True)
+        ws_b.mkdir(parents=True, exist_ok=True)
+
+        sid_act = "mvs_10101010101010101010101010101010"
+        sid_reg = "mvs_20202020202020202020202020202020"
+        sid_sql_title = "mvs_30303030303030303030303030303030"
+        sid_sql_newer = "mvs_40404040404040404040404040404040"
+        sid_archived = "mvs_50505050505050505050505050505050"
+        sid_task = "mvs_60606060606060606060606060606060"
+
+        # Custom MINIMAX_DATA_DIR for activity-bound pane + transcript for read --pane test
+        custom_mcode_dir = self.home / "custom-mcode-data"
+        custom_jl = custom_mcode_dir / "v2/sessions/2026/12/07/03-00-00-000-session_act/messages.jsonl"
+        custom_jl.parent.mkdir(parents=True, exist_ok=True)
+        custom_jl.write_text(
+            json.dumps(
+                {
+                    "message_id": "m1",
+                    "turn_id": "t1",
+                    "message": {
+                        "role": "user",
+                        "timestamp": 1796612500000,
+                        "content": [{"type": "text", "text": "CUSTOM_DATA_DIR_PROMPT"}],
+                    },
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (custom_jl.parent / "manifest.json").write_text(
+            json.dumps({"schemaVersion": 1, "sessionId": sid_act}),
+            encoding="utf-8",
+        )
+
+        # Default ~/.minimax SQLite with multiple rows in ws_a & ws_b
+        default_db = self.home / ".minimax/v2/sqlite/runtime-state.sqlite"
+        default_db.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(default_db)) as conn, conn:
+            conn.execute(
+                """
+                CREATE TABLE local_runtime_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    workspace_dir TEXT,
+                    project_workspace_dir TEXT,
+                    title TEXT,
+                    created_at_ms INTEGER,
+                    updated_at_ms INTEGER,
+                    archived INTEGER,
+                    session_kind TEXT,
+                    history_relative_dir TEXT
+                )
+                """
+            )
+            conn.executemany(
+                "INSERT INTO local_runtime_sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (sid_sql_title, str(ws_a), str(ws_a), "Debug hook env stripping", 1000, 2000, 0, "conversation", "2026/12/07/a"),
+                    (sid_sql_newer, str(ws_a), str(ws_a), "Newer unrelated session", 1000, 5000, 0, "conversation", "2026/12/07/b"),
+                    (sid_archived, str(ws_a), str(ws_a), "Archived latest", 1000, 9000, 1, "conversation", "2026/12/07/c"),
+                    (sid_task, str(ws_a), str(ws_a), "Subagent task latest", 1000, 9500, 0, "task", "2026/12/07/d"),
+                    (sid_reg, str(ws_b), str(ws_b), "Registry Session Title", 1000, 3000, 0, "conversation", "2026/12/07/e"),
+                ],
+            )
+
+        act_json = json.dumps(
+            {
+                "version": 1,
+                "agent": "mcode",
+                "mcode": {
+                    "session_id": sid_act,
+                    "cwd": str(ws_a),
+                    "data_dir": str(custom_mcode_dir),
+                },
+            }
+        )
+        stale_act_json = json.dumps(
+            {
+                "version": 1,
+                "agent": "mcode",
+                "mcode": {"session_id": "mvs_deadbeefdeadbeefdeadbeefdeadbeef", "cwd": str(ws_a)},
+            }
+        )
+        reg_path = self.state_dir / "registry.jsonl"
+        reg_path.parent.mkdir(parents=True, exist_ok=True)
+        reg_path.write_text(
+            "\n".join(
+                [
+                    json.dumps({"sock": self.sock, "srv": self.srv, "pane": "%22", "tool": "m", "sid": sid_reg}),
+                    json.dumps({"sock": self.sock, "srv": self.srv, "pane": "%26", "tool": "m", "sid": "mvs_stale"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        tmux_stdout = "\n".join(
+            [
+                # %21: explicit `minimax-code` cmd with verified hook activity record + custom data_dir
+                _make_raw_line("%21", pane_index="1", cmd="minimax-code", cwd=str(ws_a), tty="/dev/ttys021", title="Working | Custom Activity | MCode", sock=self.sock, srv=self.srv, activity=act_json),
+                # %22: explicit `mcode` cmd with registry binding (beats SQLite)
+                _make_raw_line("%22", pane_index="2", cmd="mcode", cwd=str(ws_a), tty="/dev/ttys022", title="Done | Ignored Pane Title | MCode", sock=self.sock, srv=self.srv),
+                # %23: `node` cmd detected via ps_runner (`minimax-code`), SQLite picks title-matching row over newer row!
+                _make_raw_line("%23", pane_index="3", cmd="node", cwd=str(ws_a), tty="/dev/ttys023", title="Done | Debug hook env stripping | MCode", sock=self.sock, srv=self.srv),
+                # %24: `node` cmd detected via ps_runner (`node .../@minimax-ai/code/cli.js`), Ready | MCode -> picks newest non-archived conversation
+                _make_raw_line("%24", pane_index="4", cmd="node", cwd=str(ws_a), tty="/dev/ttys024", title="Ready | MCode", sock=self.sock, srv=self.srv),
+                # %25: `node` cmd detected via node lsof (`@minimax-ai/code/cli.js`), no SQLite row in ws_b -> cleans pane title only
+                _make_raw_line("%25", pane_index="5", cmd="node", cwd=str(self.home / "empty-ws"), tty="/dev/ttys025", title="Ready | MCode", sock=self.sock, srv=self.srv),
+                # %26: plain `node` (vite) with STALE mcode registry + STALE mcode activity record -> MUST NOT match mcode!
+                _make_raw_line("%26", pane_index="6", cmd="node", cwd=str(ws_a), tty="/dev/ttys026", title="Done | Fake | MCode", sock=self.sock, srv=self.srv, activity=stale_act_json),
+            ]
+        )
+
+        def fake_tmux(args: list[str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, 0, stdout=tmux_stdout + "\n", stderr="")
+
+        def fake_pgrep(args: list[str]) -> list[int]:
+            if args[-1] == "node":
+                return [4025, 4026]
+            return []
+
+        def fake_lsof(args: list[str]) -> str:
+            pid_arg = args[args.index("-p") + 1]
+            out: list[str] = []
+            if "4025" in pid_arg:
+                out.extend(["p4025", "f0", "au", "n/dev/ttys025", "f5", "ar", "n/Users/u/.local/lib/node_modules/@minimax-ai/code/cli.js"])
+            if "4026" in pid_arg:
+                out.extend(["p4026", "f0", "au", "n/dev/ttys026", "f5", "ar", "n/tmp/app/node_modules/vite/bin/vite.js"])
+            return "\n".join(out) + "\n"
+
+        def fake_ps(args: list[str]) -> str:
+            return "\n".join(
+                [
+                    "ttys023 minimax-code minimax-code",
+                    "ttys024 node /Users/u/.local/lib/node_modules/@minimax-ai/code/cli.js",
+                    "ttys026 node /tmp/app/node_modules/vite/bin/vite.js",
+                    "ttys026 node -e console.log('minimax-code')",
+                ]
+            ) + "\n"
+
+        env = {"HOME": str(self.home), "AIPANE_STATE_DIR": str(self.state_dir), "TMUX_PANE": "%21"}
+        panes = live_mod.list_live_panes(
+            environment=env,
+            home=self.home,
+            tmux_runner=fake_tmux,
+            pgrep_runner=fake_pgrep,
+            lsof_runner=fake_lsof,
+            ps_runner=fake_ps,
+            process_exists=lambda pid: True,
+        )
+        by_id = {p.pane_id: p for p in panes}
+
+        self.assertEqual((by_id["%21"].agent, by_id["%21"].session_id, by_id["%21"].authority, by_id["%21"].title),
+                         ("mcode", sid_act, "mcode_activity", "Custom Activity"))
+        self.assertEqual(by_id["%21"].storage_root, str(custom_mcode_dir))
+
+        self.assertEqual((by_id["%22"].agent, by_id["%22"].session_id, by_id["%22"].authority, by_id["%22"].title),
+                         ("mcode", sid_reg, "registry", "Registry Session Title"))
+
+        self.assertEqual((by_id["%23"].agent, by_id["%23"].session_id, by_id["%23"].authority, by_id["%23"].title),
+                         ("mcode", sid_sql_title, "mcode_sqlite", "Debug hook env stripping"))
+
+        self.assertEqual((by_id["%24"].agent, by_id["%24"].session_id, by_id["%24"].authority, by_id["%24"].title),
+                         ("mcode", sid_sql_newer, "mcode_sqlite", "Newer unrelated session"))
+
+        # %25 has no matching SQLite session -> title strips "Ready | MCode" cleanly to ""
+        self.assertEqual((by_id["%25"].agent, by_id["%25"].session_id, by_id["%25"].title), ("mcode", "", ""))
+
+        # %26 plain node rejected despite stale registry & activity record
+        self.assertEqual((by_id["%26"].agent, by_id["%26"].session_id), ("", ""))
+
+        # Verify read_session --pane %21 propagates custom MINIMAX_DATA_DIR via storage_root
+        real_list_live_panes = live_mod.list_live_panes
+
+        def patched_list_live_panes(**kwargs):
+            kwargs.setdefault("tmux_runner", fake_tmux)
+            kwargs.setdefault("pgrep_runner", fake_pgrep)
+            kwargs.setdefault("lsof_runner", fake_lsof)
+            kwargs.setdefault("ps_runner", fake_ps)
+            kwargs.setdefault("process_exists", lambda pid: True)
+            return real_list_live_panes(**kwargs)
+
+        with mock.patch.object(live_mod, "list_live_panes", side_effect=patched_list_live_panes):
+            res = sessions_mod.read_session(pane="%21", view="timeline", full=True, include_children=False, home=self.home, environment=env)
+            self.assertTrue(res["complete"])
+            self.assertEqual([ev["text"] for s in res["sources"] for ev in s["events"]], ["CUSTOM_DATA_DIR_PROMPT"])
+
+    def test_mcode_command_ps_and_lsof_matching_rejects_false_positives(self) -> None:
+        # Positive cases
+        for cmd in (
+            "mcode",
+            "minimax-code",
+            "/Users/u/.local/bin/mcode",
+            "node /Users/u/.local/lib/node_modules/@minimax-ai/code/cli.js",
+            "node --no-warnings /Users/u/.local/lib/node_modules/@minimax-ai/code@0.8.4/cli.js",
+            "node /Users/u/.local/bin/mcode --session mvs_123",
+        ):
+            self.assertTrue(live_mod._is_mcode_cmd(cmd), f"expected _is_mcode_cmd({cmd!r}) True")
+
+        for ps_entry in (
+            "minimax-code minimax-code",
+            "node minimax-code",
+            "node /Users/u/.local/lib/node_modules/@minimax-ai/code/cli.js",
+            "/opt/homebrew/bin/node node /Users/u/.local/lib/node_modules/@minimax-ai/code/cli.js",
+            "node node --no-warnings /Users/u/.local/lib/node_modules/@minimax-ai/code/cli.js",
+        ):
+            self.assertTrue(live_mod._is_mcode_ps_entry(ps_entry), f"expected _is_mcode_ps_entry({ps_entry!r}) True")
+
+        # Negative cases (must NEVER match plain node, sibling packages, eval, or later args)
+        for cmd in (
+            "",
+            "node",
+            "node /usr/local/lib/node_modules/@minimax-ai/code-tools/cli.js",
+            'node -e \'console.log("@minimax-ai/code")\'',
+            'node --eval="console.log(\'@minimax-ai/code\')"',
+            "node -p '@minimax-ai/code'",
+            "node server.js --ref @minimax-ai/code",
+            "node -r @minimax-ai/code server.js",
+            "grep @minimax-ai/code README.md",
+        ):
+            self.assertFalse(live_mod._is_mcode_cmd(cmd), f"expected _is_mcode_cmd({cmd!r}) False")
+
+        for ps_entry in (
+            "",
+            "node node /opt/node_modules/@minimax-ai/code-tools/cli.js",
+            "node node -e console.log('@minimax-ai/code')",
+            "node node --print '@minimax-ai/code'",
+            "node node server.js --ref @minimax-ai/code",
+            "node -r @minimax-ai/code server.js",
+            "grep grep @minimax-ai/code README.md",
+        ):
+            self.assertFalse(live_mod._is_mcode_ps_entry(ps_entry), f"expected _is_mcode_ps_entry({ps_entry!r}) False")
+
+        # lsof path boundary must reject sibling packages like @minimax-ai/code-tools
+        lsof_out = "\n".join(
+            [
+                "p5001",
+                "f0",
+                "au",
+                "n/dev/ttys051",
+                "f5",
+                "ar",
+                "n/opt/node_modules/@minimax-ai/code-tools/cli.js",
+                "p5002",
+                "f0",
+                "au",
+                "n/dev/ttys052",
+                "f5",
+                "ar",
+                "n/opt/node_modules/@minimax-ai/code/cli.js",
+            ]
+        ) + "\n"
+        parsed = live_mod._run_lsof_batch([5001, 5002], lsof_runner=lambda _: lsof_out)
+        self.assertEqual(parsed[5001]["mcode_paths"], [])
+        self.assertEqual(parsed[5002]["mcode_paths"], ["/opt/node_modules/@minimax-ai/code/cli.js"])
 
     def test_codex_pane_propagates_custom_codex_home_and_detects_future_threads_end_to_end(self) -> None:
         from unittest import mock

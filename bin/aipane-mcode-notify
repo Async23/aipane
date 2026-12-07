@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""MiniMax Code (mcode) macOS notification Adapter.
+
+Resolves tmux pane/socket synchronously before spawning a new-session detached
+worker so the worker survives mcode's post-exit ``kill(-child.pid, SIGKILL)``
+process-group reap while keeping hook latency under ~30ms.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+LIB_DIR = Path(__file__).resolve().parents[1] / "lib"
+if str(LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(LIB_DIR))
+
+from mcode_hook import (  # noqa: E402
+    env_with_tmux_context,
+    extract_fields,
+    is_subagent_payload,
+    parse_payload,
+    resolve_tmux_context,
+)
+
+
+WORKER_FLAG = "--deliver"
+
+
+def _notifier(environment: dict[str, str]):
+    from agent_notifications import AgentNotifications, MacOSNotificationAdapter
+
+    return AgentNotifications(
+        adapter=MacOSNotificationAdapter(environment=environment),
+        environment=environment,
+    )
+
+
+def _read_stdin_payload() -> dict[str, object]:
+    try:
+        if sys.stdin.isatty():
+            return {}
+        return parse_payload(sys.stdin.read(1024 * 1024))
+    except OSError:
+        return {}
+
+
+def _is_notifiable_event(payload: dict[str, object]) -> bool:
+    if not payload or is_subagent_payload(payload):
+        return False
+    fields = extract_fields(payload)
+    event = str(fields["hook_event_name"])
+    tool_name = str(fields["tool_name"])
+    if event == "Stop":
+        return not bool(fields["stop_hook_active"])
+    if event == "PermissionRequest":
+        return tool_name != "ask_user"
+    if event == "PreToolUse":
+        return tool_name == "ask_user"
+    return False
+
+
+def _spawn_worker(payload: dict[str, object], environment: dict[str, str]) -> bool:
+    try:
+        process = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), WORKER_FLAG],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            text=True,
+            env=environment,
+        )
+        assert process.stdin is not None
+        process.stdin.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+        process.stdin.close()
+        return True
+    except (OSError, BrokenPipeError):
+        return False
+
+
+def _format_preview(result) -> dict[str, object]:
+    if result.notification is None:
+        return {
+            "outcome": result.outcome,
+            "reason": result.reason,
+        }
+    n = result.notification
+    return {
+        "action": n.action,
+        "body": n.body,
+        "category": n.category,
+        "event": n.event,
+        "group": n.group,
+        "outcome": result.outcome,
+        "pane_id": n.pane_id,
+        "reason": result.reason,
+        "sound": n.sound,
+        "subtitle": n.subtitle,
+        "title": n.title,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else list(argv)
+    environment = os.environ.copy()
+    dry_run = (
+        "--dry-run" in args
+        or "--preview" in args
+        or environment.get("MCODE_NOTIFY_DRY_RUN") == "1"
+    )
+    sync_mode = "--sync" in args
+
+    if "--test-notification" in args:
+        ctx = resolve_tmux_context(environment)
+        resolved_env = env_with_tmux_context(environment, ctx)
+        token = f"tracer:{time.time_ns()}"
+        payload: dict[str, object] = {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "ask_user",
+            "session_id": "tracer",
+            "token": token,
+            "cwd": os.getcwd(),
+            "session_title": "MCode 通知验收",
+            "tool_input": {
+                "questions": [
+                    {
+                        "question": (
+                            "请点击此通知，确认返回原来的 Ghostty/tmux 窗格。"
+                            f" ({token})"
+                        )
+                    }
+                ]
+            },
+        }
+        result = _notifier(resolved_env).handle("mcode", payload, preview=dry_run)
+        print(
+            json.dumps(
+                {
+                    "tracer": token,
+                    "outcome": result.outcome,
+                    "reason": result.reason,
+                    "channel": result.channel,
+                    "pane_id": result.notification.pane_id if result.notification else "",
+                    "notification": (
+                        result.notification.as_dict() if result.notification else None
+                    ),
+                },
+                ensure_ascii=False,
+                sort_keys=True,
+            )
+        )
+        return 0
+
+    payload = _read_stdin_payload()
+    if WORKER_FLAG in args:
+        _notifier(environment).handle("mcode", payload, preview=False)
+        return 0
+
+    if dry_run:
+        ctx = resolve_tmux_context(environment)
+        resolved_env = env_with_tmux_context(environment, ctx)
+        result = _notifier(resolved_env).handle("mcode", payload, preview=True)
+        print(json.dumps(_format_preview(result), ensure_ascii=False, sort_keys=True))
+        return 0
+
+    if not _is_notifiable_event(payload):
+        return 0
+
+    # Resolve tmux context synchronously BEFORE detaching, because mcode strips
+    # TMUX/TMUX_PANE and a setsid() worker loses the parent PPID chain once we exit.
+    ctx = resolve_tmux_context(environment)
+    resolved_env = env_with_tmux_context(environment, ctx)
+
+    if sync_mode:
+        _notifier(resolved_env).handle("mcode", payload, preview=False)
+        return 0
+
+    if not _spawn_worker(payload, resolved_env):
+        # Best-effort synchronous fallback if spawning the detached worker fails.
+        _notifier(resolved_env).handle("mcode", payload, preview=False)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception:
+        raise SystemExit(0)

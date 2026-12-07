@@ -17,11 +17,14 @@ INTEGRATIONS = ROOT / "integrations"
 WINDOW_WRAP = ROOT / "bin" / "tmux-window-wrap"
 ACTIVITY = ROOT / "bin" / "aipane-activity"
 CLAUDE_ACTIVITY = ROOT / "bin" / "aipane-claude-activity"
+MCODE_ACTIVITY = ROOT / "bin" / "aipane-mcode-activity"
 CODEX_NOTIFY = ROOT / "bin" / "aipane-codex-notify"
 TMUX_CONFIG = ROOT / "conf" / "tmux-window-wrap.conf"
 BUSY_COMMAND = "$HOME/.local/bin/aipane-activity report busy"
 IDLE_COMMAND = "$HOME/.local/bin/aipane-activity report idle"
 CLAUDE_ACTIVITY_COMMAND = "$HOME/.local/bin/aipane-claude-activity"
+MCODE_ACTIVITY_COMMAND = "$HOME/.local/bin/aipane-mcode-activity"
+MCODE_NOTIFY_COMMAND = "$HOME/.local/bin/aipane-mcode-notify"
 
 
 def nested_commands(hook_groups):
@@ -782,6 +785,260 @@ class AgentActivityIntegrationTests(unittest.TestCase):
         self.assertNotIn("pane_title", script)
         self.assertNotIn("pane_title", config)
         self.assertNotIn("CODEX_WORKING_SPINNER", script)
+
+    def test_mcode_hook_fragment_implements_contract(self):
+        raw = json.loads((INTEGRATIONS / "mcode" / "hooks.json").read_text(encoding="utf-8"))
+        self.assertIs(raw.get("enabled"), True)
+        hooks = raw["hooks"]
+
+        for event in (
+            "SessionStart",
+            "SessionEnd",
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PermissionRequest",
+            "PostToolUse",
+            "Stop",
+        ):
+            self.assert_nested_event(hooks, event, MCODE_ACTIVITY_COMMAND)
+
+        self.assert_nested_event(hooks, "PermissionRequest", MCODE_NOTIFY_COMMAND)
+        self.assert_nested_event(hooks, "Stop", MCODE_NOTIFY_COMMAND)
+        ask_groups = [
+            group
+            for group in hooks["PreToolUse"]
+            if group.get("matcher") == "ask_user"
+        ]
+        self.assertEqual(len(ask_groups), 1)
+        self.assertIn(MCODE_NOTIFY_COMMAND, nested_commands(ask_groups))
+
+        for event, groups in hooks.items():
+            for group in groups:
+                matcher = group.get("matcher")
+                if matcher is not None:
+                    self.assertNotIn("(?", matcher, f"mcode rejects lookaround in {event}")
+                for handler in group.get("hooks", []):
+                    timeout = handler.get("timeout")
+                    self.assertIsInstance(timeout, int)
+                    self.assertGreaterEqual(timeout, 1)
+                    self.assertLessEqual(timeout, 10)
+
+    @unittest.skipUnless(shutil.which("cc"), "requires a C compiler")
+    def test_mcode_activity_adapter_tracks_live_tmux_pane_and_binds_session(self):
+        socket_name = f"aipane-mcode-activity-test-{uuid.uuid4().hex}"
+        tmux = ["tmux", "-L", socket_name]
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            executable = tmp / "minimax-code"
+            subprocess.run(
+                ["cc", "-x", "c", "-o", str(executable), "-"],
+                input="#include <unistd.h>\nint main(void) {sleep(60); return 0;}\n",
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            state_dir = tmp / "state"
+            registry = state_dir / "registry.jsonl"
+            environment = os.environ.copy()
+            environment.pop("TMUX", None)
+            environment.pop("TMUX_PANE", None)
+            try:
+                subprocess.run(
+                    [*tmux, "-f", "/dev/null", "new-session", "-d", str(executable)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env=environment,
+                )
+                deadline = time.monotonic() + 3.0
+                pane_id = ""
+                while time.monotonic() < deadline:
+                    info = subprocess.run(
+                        [*tmux, "display-message", "-p", "#{pane_id}\t#{pane_current_command}"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        env=environment,
+                    ).stdout.strip().split("\t")
+                    if len(info) == 2 and info[1] == "minimax-code":
+                        pane_id = info[0]
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(pane_id, "minimax-code pane did not start")
+
+                hook_env = {
+                    **environment,
+                    "HOME": str(tmp),
+                    "AIPANE_STATE_DIR": str(state_dir),
+                    "AIPANE_REGISTRY": str(registry),
+                    "AIPANE_TMUX": f"tmux -L {socket_name}",
+                    "TMUX_PANE": pane_id,
+                }
+                sid = "mvs_0123456789abcdef0123456789abcdef"
+
+                def run_hook(payload):
+                    proc = subprocess.run(
+                        [str(MCODE_ACTIVITY)],
+                        input=json.dumps(payload),
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        env=hook_env,
+                        timeout=5,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(proc.stdout, "")
+
+                def show_opt(name):
+                    return subprocess.run(
+                        [*tmux, "show-options", "-p", "-q", "-v", "-t", pane_id, name],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        env=environment,
+                    ).stdout.strip()
+
+                run_hook({"hook_event_name": "SessionStart", "session_id": sid, "cwd": str(tmp)})
+                self.assertEqual(show_opt("@tmux-window-wrap-activity"), "")
+                record = json.loads(show_opt("@tmux-window-wrap-activity-record"))
+                self.assertEqual(record["agent"], "mcode")
+                self.assertEqual(record["mcode"]["session_id"], sid)
+                self.assertTrue(registry.is_file())
+                bindings = [json.loads(line) for line in registry.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(bindings), 1)
+                self.assertEqual(bindings[0]["tool"], "m")
+                self.assertEqual(bindings[0]["sid"], sid)
+                self.assertEqual(bindings[0]["pane"], pane_id)
+                self.assertIsInstance(bindings[0]["srv"], str)
+
+                run_hook({"hook_event_name": "UserPromptSubmit", "session_id": sid, "turn_id": "t1", "cwd": str(tmp)})
+                self.assertEqual(show_opt("@tmux-window-wrap-activity"), "minimax-code")
+                self.assertEqual(show_opt("@tmux-window-wrap-waiting"), "")
+
+                run_hook({"hook_event_name": "PreToolUse", "tool_name": "ask_user", "session_id": sid, "turn_id": "t1"})
+                self.assertEqual(show_opt("@tmux-window-wrap-waiting"), "minimax-code")
+
+                # Subagent Stop must not clear busy/waiting.
+                run_hook({"hook_event_name": "Stop", "session_id": "mvs_sub", "agent_id": "sub-1"})
+                self.assertEqual(show_opt("@tmux-window-wrap-activity"), "minimax-code")
+                self.assertEqual(show_opt("@tmux-window-wrap-waiting"), "minimax-code")
+
+                run_hook({"hook_event_name": "PostToolUse", "tool_name": "ask_user", "session_id": sid, "turn_id": "t1"})
+                self.assertEqual(show_opt("@tmux-window-wrap-activity"), "minimax-code")
+                self.assertEqual(show_opt("@tmux-window-wrap-waiting"), "")
+
+                run_hook({"hook_event_name": "Stop", "session_id": sid, "turn_id": "t1"})
+                self.assertEqual(show_opt("@tmux-window-wrap-activity"), "")
+
+                run_hook({"hook_event_name": "SessionEnd", "session_id": sid})
+                self.assertEqual(show_opt("@tmux-window-wrap-activity-record"), "")
+                self.assertEqual(show_opt("@tmux-window-wrap-activity-reporter"), "")
+            finally:
+                subprocess.run([*tmux, "kill-server"], check=False, capture_output=True, text=True, env=environment)
+
+    @unittest.skipUnless(shutil.which("cc"), "requires a C compiler")
+    def test_mcode_delayed_session_end_does_not_clobber_dsh_runtime_on_node_pane(self):
+        socket_name = f"aipane-mcode-dsh-guard-{uuid.uuid4().hex}"
+        tmux = ["tmux", "-L", socket_name]
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            executable = tmp / "node"
+            subprocess.run(
+                ["cc", "-x", "c", "-o", str(executable), "-"],
+                input="#include <unistd.h>\nint main(void) {sleep(60); return 0;}\n",
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            environment = os.environ.copy()
+            environment.pop("TMUX", None)
+            environment.pop("TMUX_PANE", None)
+            try:
+                subprocess.run(
+                    [*tmux, "-f", "/dev/null", "new-session", "-d", str(executable)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env=environment,
+                )
+                deadline = time.monotonic() + 3.0
+                pane_id = ""
+                while time.monotonic() < deadline:
+                    info = subprocess.run(
+                        [*tmux, "display-message", "-p", "#{pane_id}\t#{pane_current_command}"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        env=environment,
+                    ).stdout.strip().split("\t")
+                    if len(info) == 2 and info[1] == "node":
+                        pane_id = info[0]
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(pane_id, "node pane did not start")
+
+                dsh_record = json.dumps(
+                    {
+                        "version": 1,
+                        "revision": "rev-dsh",
+                        "owner": "node",
+                        "reported": "busy",
+                        "dsh_runtime": {"path": str(tmp / "dsh.json"), "pid": 99999, "sequence": 1},
+                    },
+                    separators=(",", ":"),
+                )
+                subprocess.run(
+                    [*tmux, "set-option", "-p", "-t", pane_id, "@tmux-window-wrap-activity", "node"],
+                    check=True,
+                    env=environment,
+                )
+                subprocess.run(
+                    [*tmux, "set-option", "-p", "-t", pane_id, "@tmux-window-wrap-activity-record", dsh_record],
+                    check=True,
+                    env=environment,
+                )
+
+                hook_env = {
+                    **environment,
+                    "HOME": str(tmp),
+                    "AIPANE_TMUX": f"tmux -L {socket_name}",
+                    "TMUX_PANE": pane_id,
+                }
+                proc = subprocess.run(
+                    [str(MCODE_ACTIVITY)],
+                    input=json.dumps(
+                        {
+                            "hook_event_name": "SessionEnd",
+                            "session_id": "mvs_old0000000000000000000000000000",
+                        }
+                    ),
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    env=hook_env,
+                    timeout=5,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout, "")
+
+                remaining_record = subprocess.run(
+                    [*tmux, "show-options", "-p", "-q", "-v", "-t", pane_id, "@tmux-window-wrap-activity-record"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env=environment,
+                ).stdout.strip()
+                remaining_marker = subprocess.run(
+                    [*tmux, "show-options", "-p", "-q", "-v", "-t", pane_id, "@tmux-window-wrap-activity"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env=environment,
+                ).stdout.strip()
+                self.assertEqual(remaining_record, dsh_record)
+                self.assertEqual(remaining_marker, "node")
+            finally:
+                subprocess.run([*tmux, "kill-server"], check=False, capture_output=True, text=True, env=environment)
 
 
 if __name__ == "__main__":

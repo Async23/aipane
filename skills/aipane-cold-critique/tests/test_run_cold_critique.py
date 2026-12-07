@@ -65,6 +65,16 @@ class ChannelSpecAndShorthandTests(unittest.TestCase):
         s7 = rcc.parse_channel_spec("kimi:kimi-code/k3.1-pro")
         self.assertEqual((s7.backend, s7.model, s7.effort), ("kimi", "kimi-code/k3.1-pro", None))
 
+        s8 = rcc.parse_channel_spec("mcode:minimax/MiniMax-M4@high")
+        self.assertEqual((s8.backend, s8.model, s8.effort), ("mcode", "minimax/MiniMax-M4", "high"))
+
+        s8_alias1 = rcc.parse_channel_spec("minimax:MiniMax-M4@default")
+        self.assertEqual((s8_alias1.backend, s8_alias1.model, s8_alias1.effort), ("mcode", "MiniMax-M4", "default"))
+        self.assertEqual(s8_alias1.label, "mcode:MiniMax-M4@default")
+
+        s8_alias2 = rcc.parse_channel_spec("minimax-code@xhigh")
+        self.assertEqual((s8_alias2.backend, s8_alias2.model, s8_alias2.effort), ("mcode", None, "xhigh"))
+
     def test_parse_openai_with_colon_in_model_and_env_prefix(self):
         spec = rcc.parse_channel_spec("openai:qwen3:32b@medium#OLLAMA")
         self.assertEqual(spec.backend, "openai")
@@ -278,6 +288,41 @@ class CommandBuilderTests(unittest.TestCase):
         self.assertIn('model: "deepseek-chat"', bare_patch)
         self.assertNotIn("provider:", bare_patch)
 
+    def test_mcode_command_critique_and_scout_modes(self):
+        spec = rcc.parse_channel_spec("mcode:minimax/MiniMax-M4@high")
+        critique_cmd = rcc.build_mcode_command(spec, executable="/mock/bin/mcode")
+        self.assertEqual(
+            critique_cmd,
+            [
+                "/mock/bin/mcode",
+                "exec",
+                "--permission", "smart",
+                "--output-format", "json",
+                "--input", "-",
+                "--model", "minimax/MiniMax-M4",
+                "--effort", "high",
+            ],
+        )
+        self.assertNotIn("--cwd", critique_cmd)
+
+        scout_cmd = rcc.build_mcode_command(
+            rcc.parse_channel_spec("minimax"),
+            executable="/mock/bin/mcode",
+            mode="scout",
+            scout_cwd="/tmp/repo",
+        )
+        self.assertEqual(
+            scout_cmd,
+            [
+                "/mock/bin/mcode",
+                "exec",
+                "--permission", "smart",
+                "--output-format", "json",
+                "--input", "-",
+                "--cwd", "/tmp/repo",
+            ],
+        )
+
 
 class OpenAIBackendTests(unittest.TestCase):
     def test_resolve_openai_env_custom_prefix(self):
@@ -420,6 +465,80 @@ class HybridModelProbeAndPresetTests(unittest.TestCase):
         )
         self.assertEqual(env_presets[0]["channels"], ["pi:m1@high", "pi:m2@high"])
 
+    def test_probe_mcode_local_yaml_env_overrides_and_model_family(self):
+        sample_yaml = (
+            "logLevel: info\n"
+            "defaultModel: minimax/MiniMax-M4 # active default\n"
+            "provider:\n"
+            "  minimax:\n"
+            "    name: MiniMax\n"
+            "    models:\n"
+            "      MiniMax-M3:\n"
+            "        name: M3\n"
+            "        limit:\n"
+            "          context: 512000\n"
+            "      MiniMax-M3.1-Flash:\n"
+            "        name: M3.1-Flash\n"
+            "      MiniMax-M4:\n"
+            "        name: M4\n"
+            "    model_order:\n"
+            "      - MiniMax-M4\n"
+            "      - MiniMax-M3.1-Flash\n"
+            "      - MiniMax-M3\n"
+            "    options:\n"
+            "      apiKey: sk-secret-must-never-appear\n"
+            "      baseURL: https://example.invalid/v1\n"
+            "defaultModelThinking:\n"
+            "  effort: xhigh\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            (home / ".minimax").mkdir()
+            (home / ".minimax" / "config.yaml").write_text(sample_yaml, encoding="utf-8")
+
+            meta = rcc.probe_backend_models("mcode", home=home, env={})
+            self.assertEqual(meta["default_model"], "minimax/MiniMax-M4")
+            self.assertEqual(meta["default_effort"], "xhigh")
+            self.assertEqual(
+                meta["models"],
+                ["minimax/MiniMax-M4", "minimax/MiniMax-M3.1-Flash", "minimax/MiniMax-M3"],
+            )
+            self.assertEqual(meta["model_source"], "local_config")
+            self.assertNotIn("sk-secret-must-never-appear", json.dumps(meta))
+
+            # Shorthand resolution against probed mcode models
+            r_m4 = rcc.resolve_model_shorthand(rcc.parse_channel_spec("mcode:M4@high"), meta["models"])
+            self.assertEqual(r_m4.model, "minimax/MiniMax-M4")
+            r_flash = rcc.resolve_model_shorthand(rcc.parse_channel_spec("mcode:M3.1-Flash"), meta["models"])
+            self.assertEqual(r_flash.model, "minimax/MiniMax-M3.1-Flash")
+
+            # Respects MINIMAX_DATA_DIR and MCODE_CONFIG_DIR overrides
+            alt_data = home / "alt-minimax"
+            alt_data.mkdir()
+            (alt_data / "config.yaml").write_text(
+                'defaultModel: "minimax/MiniMax-M3.1-Flash"\ndefaultModelThinking:\n  effort: medium\n',
+                encoding="utf-8",
+            )
+            alt_meta = rcc.probe_backend_models("mcode", home=home, env={"MINIMAX_DATA_DIR": str(alt_data)})
+            self.assertEqual(alt_meta["default_model"], "minimax/MiniMax-M3.1-Flash")
+            self.assertEqual(alt_meta["default_effort"], "medium")
+
+            cfg_override = home / "cfg-override"
+            cfg_override.mkdir()
+            (cfg_override / "config.yaml").write_text("defaultModel: minimax/MiniMax-M3\n", encoding="utf-8")
+            cfg_meta = rcc.probe_backend_models(
+                "mcode",
+                home=home,
+                env={"MCODE_CONFIG_DIR": str(cfg_override), "MINIMAX_DATA_DIR": str(alt_data)},
+            )
+            self.assertEqual(cfg_meta["default_model"], "minimax/MiniMax-M3")
+
+        # Model family inference treats MiniMax / M2/M3/M4 as distinct 'minimax' family
+        self.assertEqual(rcc._infer_model_family("mcode", "minimax/MiniMax-M4"), "minimax")
+        self.assertEqual(rcc._infer_model_family("claude", "MiniMax-M3.1-Flash"), "minimax")
+        self.assertEqual(rcc._infer_model_family("openai", "m2.5"), "minimax")
+        self.assertEqual(rcc._infer_model_family("mcode", None), "minimax")
+
 
 class CliIntegrationAndPersistenceTests(unittest.TestCase):
     def test_dry_run_profiles_adaptive_timeouts_and_argv_warning(self):
@@ -526,7 +645,7 @@ class CliIntegrationAndPersistenceTests(unittest.TestCase):
                 self.assertEqual(rc3, 0)
                 self.assertEqual(len(calls), 5)
 
-    def test_all_seven_cli_backends_run_in_fresh_empty_workdir_with_utf8(self):
+    def test_all_eight_cli_backends_run_in_fresh_empty_workdir_with_utf8(self):
         seen_cwds: list[str] = []
 
         def fake_run(cmd, **kwargs):
@@ -581,6 +700,22 @@ class CliIntegrationAndPersistenceTests(unittest.TestCase):
                 self.assertIn("tool-bash", pathlib.Path(patch_file).read_text(encoding="utf-8"))
                 self.assertEqual(kwargs.get("input"), "prompt")
                 return mock.Mock(returncode=0, stdout="dsh critique\n", stderr="")
+            if exe_name.startswith("mcode"):
+                self.assertEqual(cmd[1:8], ["exec", "--permission", "smart", "--output-format", "json", "--input", "-"])
+                self.assertEqual(kwargs.get("input"), "prompt")
+                exec_res = {
+                    "schemaVersion": 1,
+                    "type": "exec.result",
+                    "runId": "run_1",
+                    "sessionId": "mvs_0123456789abcdef0123456789abcdef",
+                    "turnId": "turn_1",
+                    "status": "succeeded",
+                    "output": "mcode critique",
+                    "model": {"providerId": "minimax", "modelId": "MiniMax-M4"},
+                    "usage": {"input": 10, "output": 20, "totalTokens": 30},
+                    "durationMs": 420,
+                }
+                return mock.Mock(returncode=0, stdout=json.dumps(exec_res), stderr="")
             raise AssertionError(f"unexpected cmd: {cmd}")
 
         with mock.patch("shutil.which", side_effect=lambda b: f"/mock/bin/{b}"), mock.patch(
@@ -588,7 +723,7 @@ class CliIntegrationAndPersistenceTests(unittest.TestCase):
         ), mock.patch.object(rcc, "list_codex_enabled_mcp_servers", return_value=[]):
             results = [
                 rcc.run_channel(rcc.parse_channel_spec(ch), "prompt", 30)
-                for ch in ("codex", "claude", "agy", "grok", "pi", "kimi", "dsh")
+                for ch in ("codex", "claude", "agy", "grok", "pi", "kimi", "dsh", "mcode")
             ]
 
         self.assertTrue(all(r["ok"] for r in results), results)
@@ -600,12 +735,34 @@ class CliIntegrationAndPersistenceTests(unittest.TestCase):
             "pi critique",
             "kimi critique",
             "dsh critique",
+            "mcode critique",
         ])
         self.assertEqual(results[2]["model"], "gemini-4-neon-xhigh")
         self.assertEqual(results[3]["model"], "grok-4.7-build")
-        self.assertEqual(len(set(seen_cwds)), 7)
+        self.assertEqual(results[7]["model"], "minimax/MiniMax-M4")
+        self.assertEqual(results[7]["usage"]["totalTokens"], 30)
+        self.assertEqual(len(set(seen_cwds)), 8)
         for d in seen_cwds:
             self.assertFalse(os.path.exists(d))
+
+    def test_mcode_structured_error_json_reporting(self):
+        err_json = {
+            "schemaVersion": 1,
+            "type": "exec.result",
+            "sessionId": "mvs_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "status": "failed",
+            "model": {"providerId": "minimax", "modelId": "MiniMax-M4"},
+            "error": {"category": "runtime", "code": "INTERACTION_NOT_AVAILABLE", "message": "approval needed"},
+        }
+        with mock.patch("shutil.which", return_value="/mock/bin/mcode"), mock.patch(
+            "subprocess.run", return_value=mock.Mock(returncode=4, stdout=json.dumps(err_json), stderr="mcode exec failed")
+        ):
+            res = rcc.run_channel(rcc.parse_channel_spec("mcode"), "prompt", 30)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["model"], "minimax/MiniMax-M4")
+        self.assertIn("INTERACTION_NOT_AVAILABLE", res["error"])
+        self.assertIn("approval needed", res["error"])
+        self.assertIn("mvs_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", res["error"])
 
     def test_probe_local_timeout_defaults_and_zero_timeout_execution(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -715,8 +872,12 @@ class UpgradedSyntaxFastCleanupAndScoutTests(unittest.TestCase):
         )
         self.assertEqual(parts, ["codex:6.2-astra@max+fast", "agy:neon@xhigh", "claude:k3@max"])
 
-        compact = rcc.split_channel_specs("codex:6.2-astra@max(fast模式)+agy:neon@xhigh;grok@high")
-        self.assertEqual(compact, ["codex:6.2-astra@max(fast模式)", "agy:neon@xhigh", "grok@high"])
+        compact = rcc.split_channel_specs("codex:6.2-astra@max(fast模式)+agy:neon@xhigh;grok@high+mcode:M4@high+minimax-code")
+        self.assertEqual(
+            compact,
+            ["codex:6.2-astra@max(fast模式)", "agy:neon@xhigh", "grok@high", "mcode:M4@high", "minimax-code"],
+        )
+        self.assertEqual(rcc.split_channel_specs("codex+mcode+minimax"), ["codex", "mcode", "minimax"])
 
         s_fast = rcc.parse_channel_spec("codex:6.2-astra@max+fast")
         self.assertEqual((s_fast.backend, s_fast.model, s_fast.effort, s_fast.fast), ("codex", "6.2-astra", "max", True))
@@ -840,7 +1001,7 @@ class UpgradedSyntaxFastCleanupAndScoutTests(unittest.TestCase):
         self.assertEqual(len(recorded_cmds), 2)
         self.assertEqual(recorded_cmds[1], ["/mock/bin/agy", "conversations", "clean", "--yes", cid])
 
-    def test_scout_mode_across_all_seven_clis_preserves_urls_and_rejects_openai(self):
+    def test_scout_mode_across_all_eight_clis_preserves_urls_and_rejects_openai(self):
         with tempfile.TemporaryDirectory() as tmp:
             scout_dir = pathlib.Path(tmp)
             observed: list[tuple[str, list[str], str]] = []
@@ -878,6 +1039,18 @@ class UpgradedSyntaxFastCleanupAndScoutTests(unittest.TestCase):
                     self.assertNotIn("- id: tool-fs-search\n  disabled: true", patch_txt)
                     self.assertIn("- id: tool-bash\n  disabled: true", patch_txt)
                     return mock.Mock(returncode=0, stdout="dsh scout", stderr="")
+                if exe_name.startswith("mcode"):
+                    return mock.Mock(
+                        returncode=0,
+                        stdout=json.dumps({
+                            "schemaVersion": 1,
+                            "type": "exec.result",
+                            "status": "succeeded",
+                            "output": "mcode scout",
+                            "model": {"providerId": "minimax", "modelId": "MiniMax-M4"},
+                        }),
+                        stderr="",
+                    )
                 raise AssertionError(f"unexpected cmd: {cmd}")
 
             with mock.patch("shutil.which", side_effect=lambda b: f"/mock/bin/{b}"), mock.patch(
@@ -891,11 +1064,11 @@ class UpgradedSyntaxFastCleanupAndScoutTests(unittest.TestCase):
                         mode="scout",
                         scout_cwd=str(scout_dir),
                     )
-                    for ch in ("codex", "claude", "agy", "grok", "pi", "kimi", "dsh")
+                    for ch in ("codex", "claude", "agy", "grok", "pi", "kimi", "dsh", "mcode")
                 ]
 
             self.assertTrue(all(r["ok"] for r in results), results)
-            self.assertEqual(len(observed), 7)
+            self.assertEqual(len(observed), 8)
             for exe_name, cmd, cwd in observed:
                 self.assertEqual(os.path.realpath(cwd), os.path.realpath(scout_dir))
                 if exe_name == "codex":
@@ -918,6 +1091,10 @@ class UpgradedSyntaxFastCleanupAndScoutTests(unittest.TestCase):
                     self.assertIn("--plan", cmd)
                     self.assertNotIn("--yolo", cmd)
                     self.assertNotIn("--auto", cmd)
+                elif exe_name == "mcode":
+                    self.assertEqual(os.path.realpath(cmd[cmd.index("--cwd") + 1]), os.path.realpath(scout_dir))
+                    self.assertEqual(cmd[cmd.index("--permission") + 1], "smart")
+                    self.assertEqual(cmd[cmd.index("--input") + 1], "-")
 
             # openai HTTP backend cannot run in scout mode
             with self.assertRaisesRegex(ValueError, "--mode scout"):

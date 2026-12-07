@@ -73,6 +73,42 @@ case "$name" in
             ;;
         esac
         ;;
+      mcp_under_minimax_code)
+        case "$*" in
+          '-axo pid=,ppid=,tty=,etime=,command=')
+            printf '%s\n' \
+              '999990 1 ?? 7:00:00 minimax-code' \
+              '999991 999990 ?? 7:00:00 /opt/homebrew/bin/chrome-devtools-mcp --stdio'
+            ;;
+        esac
+        ;;
+      mcp_under_mcode_node)
+        case "$*" in
+          '-axo pid=,ppid=,tty=,etime=,command=')
+            printf '%s\n' \
+              '999990 1 ?? 7:00:00 /opt/homebrew/bin/node /Users/test/.local/lib/node_modules/@minimax-ai/code/cli.js' \
+              '999991 999990 ?? 7:00:00 /opt/homebrew/bin/chrome-devtools-mcp --stdio'
+            ;;
+        esac
+        ;;
+      mcp_under_unrelated_mcode_like_node)
+        case "$*" in
+          '-axo pid=,ppid=,tty=,etime=,command=')
+            printf '%s\n' \
+              '999990 1 ?? 7:00:00 /opt/homebrew/bin/node /tmp/node_modules/@minimax-ai/code-tools/cli.js' \
+              '999991 999990 ?? 7:00:00 /opt/homebrew/bin/chrome-devtools-mcp --stdio'
+            ;;
+        esac
+        ;;
+      mcp_session_age_minimax_code)
+        case "$*" in
+          '-axo pid=,ppid=,tty=,etime=,command=')
+            printf '%s\n' \
+              '999990 1 ?? 20:00 minimax-code' \
+              '999991 999990 ?? 01:00 /opt/homebrew/bin/chrome-devtools-mcp --stdio'
+            ;;
+        esac
+        ;;
       rod_false_positive)
         case "$*" in
           '-axo pid=,command=')
@@ -178,6 +214,30 @@ assert_eq \
   'killmcp: mcp: would kill 1 stale MCP helper process(es): 999991' \
   "$output" \
   'MCP cleanup must not confuse unrelated pip processes with Pi'
+
+output=$(run_cleanup mcp_under_minimax_code mcp --dry-run --verbose)
+assert_eq \
+  'killmcp: no stale MCP helper processes found' \
+  "$output" \
+  'MCP cleanup must protect MCP helpers owned by a live minimax-code process'
+
+output=$(run_cleanup mcp_under_mcode_node mcp --dry-run --verbose)
+assert_eq \
+  'killmcp: no stale MCP helper processes found' \
+  "$output" \
+  'MCP cleanup must protect MCP helpers owned by node running @minimax-ai/code'
+
+output=$(run_cleanup mcp_under_unrelated_mcode_like_node mcp --dry-run --verbose)
+assert_eq \
+  'killmcp: mcp: would kill 1 stale MCP helper process(es): 999991' \
+  "$output" \
+  'MCP cleanup must not treat unrelated @minimax-ai/code-tools node processes as protected'
+
+output=$(run_cleanup mcp_session_age_minimax_code mcp --session-age 600 --dry-run --verbose)
+assert_eq \
+  'killmcp: mcp: would kill 1 stale MCP helper process(es): 999991' \
+  "$output" \
+  'MCP cleanup --session-age must recognize detached minimax-code as a session root'
 
 output=$(run_cleanup rod_false_positive rod --force --dry-run --verbose)
 assert_eq \

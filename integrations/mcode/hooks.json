@@ -1,0 +1,112 @@
+{
+  "enabled": true,
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "aipane-mcode-activity-session-start",
+            "command": "$HOME/.local/bin/aipane-mcode-activity",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "aipane-mcode-activity-session-end",
+            "command": "$HOME/.local/bin/aipane-mcode-activity",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "aipane-mcode-activity-prompt",
+            "command": "$HOME/.local/bin/aipane-mcode-activity",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "aipane-mcode-activity-pre-tool",
+            "command": "$HOME/.local/bin/aipane-mcode-activity",
+            "timeout": 5
+          }
+        ]
+      },
+      {
+        "matcher": "ask_user",
+        "hooks": [
+          {
+            "type": "command",
+            "name": "aipane-mcode-notify-question",
+            "command": "$HOME/.local/bin/aipane-mcode-notify",
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "aipane-mcode-activity-permission",
+            "command": "$HOME/.local/bin/aipane-mcode-activity",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "name": "aipane-mcode-notify-permission",
+            "command": "$HOME/.local/bin/aipane-mcode-notify",
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "aipane-mcode-activity-post-tool",
+            "command": "$HOME/.local/bin/aipane-mcode-activity",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "name": "aipane-mcode-activity-stop",
+            "command": "$HOME/.local/bin/aipane-mcode-activity",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "name": "aipane-mcode-notify-stop",
+            "command": "$HOME/.local/bin/aipane-mcode-notify",
+            "timeout": 8
+          }
+        ]
+      }
+    ]
+  }
+}

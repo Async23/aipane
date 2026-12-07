@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Translate MiniMax Code (mcode) lifecycle hooks to Agent Activity & pane session bindings."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+
+LIB_DIR = Path(__file__).resolve().parents[1] / "lib"
+if str(LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(LIB_DIR))
+
+from agent_activity import (  # noqa: E402
+    ActivityError,
+    ActivityReadError,
+    AgentActivity,
+    TmuxActivityAdapter,
+    _is_mcode_record,
+    is_mcode_command,
+)
+from mcode_hook import (  # noqa: E402
+    env_with_tmux_context,
+    extract_fields,
+    is_subagent_payload,
+    parse_payload,
+    record_session_binding,
+    resolve_tmux_context,
+    tmux_command,
+)
+
+
+EVENT_STATES: dict[str, str] = {
+    "SessionStart": "idle",
+    "UserPromptSubmit": "busy",
+    "PreToolUse": "busy",
+    "PermissionRequest": "busy",
+    "PostToolUse": "busy",
+    "Stop": "idle",
+}
+
+
+def _existing_mcode_session_id(raw_record: str) -> str:
+    if not raw_record:
+        return ""
+    try:
+        parsed = json.loads(raw_record)
+    except ValueError:
+        return ""
+    if not isinstance(parsed, dict) or parsed.get("agent") != "mcode":
+        return ""
+    mcode = parsed.get("mcode")
+    if not isinstance(mcode, dict):
+        return ""
+    sid = mcode.get("session_id")
+    return sid.strip() if isinstance(sid, str) else ""
+
+
+def main() -> int:
+    raw = ""
+    try:
+        if not sys.stdin.isatty():
+            raw = sys.stdin.read(1024 * 1024)
+    except OSError:
+        return 0
+    payload = parse_payload(raw)
+    if not payload or is_subagent_payload(payload):
+        return 0
+
+    fields = extract_fields(payload)
+    event_name = str(fields["hook_event_name"])
+    if event_name != "SessionEnd" and event_name not in EVENT_STATES:
+        return 0
+
+    environment = os.environ.copy()
+    ctx = resolve_tmux_context(environment)
+    if ctx is None:
+        return 0
+    resolved_env = env_with_tmux_context(environment, ctx)
+    adapter = TmuxActivityAdapter(
+        environment=resolved_env,
+        command=tmux_command(resolved_env),
+    )
+    activity = AgentActivity(adapter=adapter, environment=resolved_env)
+
+    try:
+        if event_name == "SessionEnd":
+            try:
+                pane = adapter.read(ctx.pane_id)
+            except ActivityReadError:
+                return 0
+            existing_sid = _existing_mcode_session_id(pane.record)
+            payload_sid = str(fields["session_id"])
+            same_or_unknown_sid = (
+                not existing_sid or not payload_sid or existing_sid == payload_sid
+            )
+            owns_pane = (
+                (_is_mcode_record(pane.record) and same_or_unknown_sid)
+                or (is_mcode_command(pane.current_command) and same_or_unknown_sid)
+                or (pane.current_command == "node" and not pane.record)
+            )
+            if owns_pane and activity.clear(ctx.pane_id):
+                activity._wake_best_effort()
+            return 0
+
+        existing_sid = ""
+        socket_path = ctx.socket_path
+        server_pid = ctx.server_pid
+        try:
+            pane = adapter.read(ctx.pane_id)
+            existing_sid = _existing_mcode_session_id(pane.record)
+            socket_path = socket_path or pane.socket_path
+            server_pid = server_pid or pane.server_pid
+        except ActivityReadError:
+            pass
+
+        result = activity.report(
+            ctx.pane_id,
+            EVENT_STATES[event_name],
+            payload,
+            owner="mcode",
+            hook_event_name=event_name,
+        )
+        session_id = str(fields["session_id"])
+        cwd = str(fields["cwd"])
+        if result.accepted and session_id and (
+            event_name == "SessionStart" or existing_sid != session_id
+        ):
+            record_session_binding(
+                ctx.pane_id,
+                session_id,
+                cwd,
+                socket_path=socket_path,
+                server_pid=server_pid,
+                environment=resolved_env,
+            )
+    except (ActivityError, OSError, ValueError):
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception:
+        raise SystemExit(0)

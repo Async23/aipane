@@ -15,7 +15,16 @@ LIB = ROOT / "lib"
 if str(LIB) not in sys.path:
     sys.path.insert(0, str(LIB))
 
-from recovery_plan import RecoveryPlanError, load_sealed_plan, seal_plan, normalize_plan
+from recovery_plan import (
+    BINDING_TOOLS,
+    RecoveryPlanError,
+    TOOL_TAGS,
+    ensure_unique_sessions,
+    load_sealed_plan,
+    normalize_plan,
+    seal_plan,
+    session_identity,
+)
 
 
 class RecoveryPlanTests(unittest.TestCase):
@@ -111,6 +120,43 @@ class RecoveryPlanTests(unittest.TestCase):
 
             with self.assertRaisesRegex(RecoveryPlanError, "digest"):
                 load_sealed_plan(plan_path)
+
+    def test_mcode_identity_uses_data_dir_and_rejects_duplicate_session_in_plan(self):
+        self.assertEqual(TOOL_TAGS["mcode"], "m")
+        self.assertIn("mcode", BINDING_TOOLS)
+        self.assertIn("m", BINDING_TOOLS)
+        sid = "mvs_0123456789abcdef0123456789abcdef"
+        item = {
+            "target": "0:1.0",
+            "tool": "mcode",
+            "kind": "resume",
+            "restorable": True,
+            "cwd": "/tmp",
+            "command": f"mcode --session {sid}",
+            "sid": sid,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            minimax_dir = root / "minimax-data"
+            mavis_dir = root / "mavis-data"
+            home_dir = root / "home"
+            self.assertEqual(
+                session_identity(item, {"HOME": str(home_dir), "MINIMAX_DATA_DIR": str(minimax_dir), "MAVIS_DATA_DIR": str(mavis_dir)}).store,
+                str(minimax_dir),
+            )
+            self.assertEqual(
+                session_identity(item, {"HOME": str(home_dir), "MAVIS_DATA_DIR": str(mavis_dir)}).store,
+                str(mavis_dir),
+            )
+            self.assertEqual(
+                session_identity(item, {"HOME": str(home_dir)}).store,
+                str(home_dir / ".minimax"),
+            )
+            with patch.dict("os.environ", {"MINIMAX_DATA_DIR": str(minimax_dir)}):
+                ensure_unique_sessions([item])
+                duplicate = {**item, "target": "0:1.1"}
+                with self.assertRaisesRegex(RecoveryPlanError, "MiniMax Code conversation"):
+                    ensure_unique_sessions([item, duplicate])
 
 
 if __name__ == "__main__":

@@ -139,6 +139,8 @@ class MacOSNotificationAdapter:
             if notification.action:
                 args.extend(["-execute", notification.action])
             return "custom-app" if _executable(notifier) and self._run(args, timeout=10) else "failed"
+        if agent == "mcode":
+            return self._deliver_mcode(notification)
         raise ValueError(f"unsupported notification agent: {agent}")
 
     def _deliver_claude(self, notification: Notification) -> str:
@@ -422,6 +424,89 @@ class MacOSNotificationAdapter:
             return "sender-error"
         return "sent" if result.returncode == 0 else f"sender-exit-{result.returncode}"
 
+    def _deliver_mcode(self, notification: Notification) -> str:
+        app = Path(
+            self.environment.get("AIPANE_MCODE_NOTIFIER_APP")
+            or self.home / "Applications" / "MCode Notifier.app"
+        ).expanduser()
+        notifier = app / "Contents" / "MacOS" / "mcode-notifier"
+        if not _executable(notifier):
+            print(
+                json.dumps(
+                    {
+                        "event": "notify_sender_failed",
+                        "agent": "mcode",
+                        "sender": str(notifier),
+                        "reason": "sender-missing",
+                    },
+                    separators=(",", ":"),
+                ),
+                file=sys.stderr,
+            )
+            return "sender-missing"
+        arguments = [
+            str(notifier),
+            "-title",
+            notification.title,
+            "-subtitle",
+            notification.subtitle,
+            "-message",
+            notification.body,
+            "-group",
+            notification.group,
+        ]
+        if notification.sound:
+            arguments.extend(["-sound", notification.sound])
+        if notification.action:
+            arguments.extend(["-execute", notification.action])
+        if self.run_command is not None:
+            if self._run(arguments, timeout=8):
+                return "custom-app"
+            print(
+                json.dumps(
+                    {
+                        "event": "notify_sender_failed",
+                        "agent": "mcode",
+                        "sender": str(notifier),
+                        "reason": "sender-error",
+                    },
+                    separators=(",", ":"),
+                ),
+                file=sys.stderr,
+            )
+            return "sender-error"
+        try:
+            result = subprocess.run(
+                arguments,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=8,
+                env=self.environment,
+            )
+        except subprocess.TimeoutExpired:
+            reason = "sender-timeout"
+        except OSError:
+            reason = "sender-error"
+        else:
+            if result.returncode == 0:
+                return "custom-app"
+            reason = f"sender-exit-{result.returncode}"
+        print(
+            json.dumps(
+                {
+                    "event": "notify_sender_failed",
+                    "agent": "mcode",
+                    "sender": str(notifier),
+                    "reason": reason,
+                },
+                separators=(",", ":"),
+            ),
+            file=sys.stderr,
+        )
+        return reason
+
 
 class AgentNotifications:
     """Own notification adaptation and delivery for supported AI Tools."""
@@ -448,6 +533,8 @@ class AgentNotifications:
         normalized = dict(payload) if isinstance(payload, Mapping) else {}
         if agent == "agy":
             return self._handle_agy(normalized, preview=preview)
+        if agent == "mcode":
+            return self._handle_mcode(normalized, preview=preview)
         if agent == "claude":
             # Other CLIs can import Claude hooks without owning a Claude session.
             if any(
@@ -653,6 +740,248 @@ class AgentNotifications:
             stream.write(json.dumps({"at": time.time(), "event": event, "group": group,
                                      "session_id": payload["session_id"], "pane": target[2], "channel": channel}) + "\n")
         return NotificationResult(outcome="failed" if failed else "delivered", notification=notification, channel=channel)
+
+    def _handle_mcode(
+        self,
+        payload: dict[str, object],
+        *,
+        preview: bool,
+    ) -> NotificationResult:
+        from mcode_hook import (
+            aipane_state_dir,
+            extract_ask_user_question,
+            is_subagent_payload,
+            parse_mcode_pane_title,
+            read_mcode_session_context,
+        )
+
+        if is_subagent_payload(payload):
+            return NotificationResult(outcome="ignored", reason="subagent")
+
+        raw_event = _compact(payload.get("hook_event_name") or payload.get("event"))
+        tool_name = _compact(payload.get("tool_name"))
+        sound_override = self.environment.get("MCODE_NOTIFY_SOUND", "").strip()
+
+        if raw_event == "Stop":
+            if payload.get("stop_hook_active") is True:
+                return NotificationResult(outcome="ignored", reason="stop_hook_active")
+            norm_event = "completed"
+            label = "任务完成"
+            fallback = "当前任务已执行完成。"
+            sound = sound_override or self.choose_sound(COMPLETION_SOUNDS)
+        elif raw_event == "PermissionRequest":
+            if tool_name == "ask_user":
+                return NotificationResult(
+                    outcome="ignored", reason="duplicate_question_permission"
+                )
+            norm_event = "approval"
+            label = "需要批准"
+            fallback = "MCode 正在等待你的批准。"
+            sound = sound_override or "default"
+        elif raw_event == "PreToolUse" and tool_name == "ask_user":
+            norm_event = "question"
+            label = "等待回答"
+            fallback = "MCode 正在等待你的回答。"
+            sound = sound_override or "default"
+        else:
+            return NotificationResult(outcome="ignored", reason="unsupported_event")
+
+        session_id = _compact(payload.get("session_id"))
+        turn_id = _compact(payload.get("turn_id"))
+        tool_use_id = _compact(payload.get("tool_use_id"))
+        cwd = str(payload.get("cwd") or "")
+        session_ctx = (
+            read_mcode_session_context(session_id, self.environment)
+            if session_id
+            else {}
+        )
+        target = _mcode_tmux_target(self.environment)
+        pane_title_info = parse_mcode_pane_title(target.get("pane_title", ""))
+        raw_title = (
+            _compact(payload.get("session_title") or payload.get("title"))
+            or session_ctx.get("title", "")
+            or str((pane_title_info or {}).get("title") or "")
+        )
+        project = _project_title(cwd, "MCode")
+        base_title = _dsh_text(raw_title, 48) or _dsh_text(project, 48) or "MCode"
+        numeric_session = target.get("session_id", "").removeprefix("$")
+        if (
+            numeric_session.isdigit()
+            and target.get("window_index", "").isdigit()
+            and target.get("pane_index", "").isdigit()
+        ):
+            base_title = (
+                f"{numeric_session}:{target['window_index']}:{target['pane_index']}"
+                f" · {base_title}"
+            )
+        title = base_title if norm_event == "completed" else f"{base_title} · {label}"
+
+        prompt_source = payload.get("prompt") or session_ctx.get("prompt") or ""
+        subtitle = _dsh_text(str(prompt_source), 80) or label
+
+        if norm_event == "completed":
+            body_source = (
+                payload.get("last_assistant_message")
+                or session_ctx.get("assistant")
+                or ""
+            )
+        elif norm_event == "approval":
+            body_source = (
+                payload.get("message")
+                or (f"MCode 请求执行 {tool_name}" if tool_name else "")
+            )
+        else:
+            body_source = (
+                extract_ask_user_question(payload.get("tool_input"))
+                or payload.get("question")
+                or ""
+            )
+        body = _dsh_text(str(body_source), 140) or fallback
+
+        action = ""
+        focus_override = self.environment.get("AIPANE_MCODE_FOCUS", "").strip()
+        if focus_override:
+            focus = Path(focus_override).expanduser()
+        else:
+            home = Path(self.environment.get("HOME", str(Path.home()))).expanduser()
+            local_focus = home / ".local" / "bin" / "aipane-mcode-focus"
+            repo_focus = Path(__file__).resolve().parents[1] / "bin" / "aipane-mcode-focus"
+            focus = local_focus if _executable(local_focus) else repo_focus
+        if _executable(focus) and any(
+            target.get(key) for key in ("session", "window_id", "pane_id", "window_index")
+        ):
+            focus_args = [
+                str(focus),
+                target.get("session", ""),
+                target.get("window_id", ""),
+                target.get("pane_id", ""),
+                target.get("window_index", ""),
+            ]
+            socket = self.environment.get("TMUX", "").rsplit(",", 2)[0]
+            if socket:
+                focus_args.append(socket)
+            action = shlex.join(focus_args)
+
+        explicit_token = _compact(payload.get("token"))
+        if explicit_token:
+            token = explicit_token
+        elif norm_event == "question":
+            token = (
+                tool_use_id
+                or turn_id
+                or hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+            )
+        elif norm_event == "approval":
+            token = (
+                tool_use_id
+                or (f"{turn_id}:{tool_name}" if turn_id and tool_name else "")
+                or turn_id
+                or tool_name
+                or hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+            )
+        else:
+            token = turn_id or hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+
+        identity = json.dumps(
+            [session_id or "unknown", token, norm_event], separators=(",", ":")
+        )
+        group = "mcode-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
+        notification = Notification(
+            title=title,
+            subtitle=subtitle,
+            body=body,
+            sound=sound,
+            event=norm_event,
+            group=group,
+            action=action,
+            category="main" if norm_event == "completed" else norm_event,
+            pane_id=target.get("pane_id", ""),
+        )
+        if preview:
+            return NotificationResult(outcome="previewed", notification=notification)
+
+        mcode_state = aipane_state_dir(self.environment) / "mcode"
+        claims = mcode_state / "notifications"
+        claim = claims / group
+        claimed = False
+        try:
+            _ensure_private_directory(claims)
+            descriptor = os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                json.dump({"at": time.time(), "event": norm_event}, stream)
+            claimed = True
+        except FileExistsError:
+            self._write_mcode_log(
+                mcode_state,
+                notification=notification,
+                session_id=session_id,
+                turn_id=turn_id,
+                tool_use_id=tool_use_id,
+                outcome="deduplicated",
+                channel="",
+            )
+            return NotificationResult(
+                outcome="deduplicated",
+                notification=notification,
+                reason="duplicate_event",
+            )
+        except OSError:
+            pass
+
+        channel = self.adapter.deliver("mcode", notification)
+        failed = _delivery_failed(channel)
+        if failed and claimed:
+            try:
+                claim.unlink(missing_ok=True)
+            except OSError:
+                pass
+        outcome = "failed" if failed else "delivered"
+        self._write_mcode_log(
+            mcode_state,
+            notification=notification,
+            session_id=session_id,
+            turn_id=turn_id,
+            tool_use_id=tool_use_id,
+            outcome=outcome,
+            channel=channel,
+        )
+        return NotificationResult(
+            outcome=outcome,
+            notification=notification,
+            channel=channel,
+        )
+
+    @staticmethod
+    def _write_mcode_log(
+        mcode_state: Path,
+        *,
+        notification: Notification,
+        session_id: str,
+        turn_id: str,
+        tool_use_id: str,
+        outcome: str,
+        channel: str,
+    ) -> None:
+        log = mcode_state / "notifications.jsonl"
+        record = {
+            "at": time.time(),
+            "event": notification.event,
+            "group": notification.group,
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "tool_use_id": tool_use_id,
+            "pane": notification.pane_id,
+            "outcome": outcome,
+            "channel": channel,
+        }
+        try:
+            _ensure_private_directory(log.parent)
+            descriptor = os.open(log, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+            with os.fdopen(descriptor, "a", encoding="utf-8") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(json.dumps(record, separators=(",", ":")) + "\n")
+        except OSError:
+            pass
 
     def _dsh_notification(self, payload: Mapping[str, object]) -> Notification | None:
         event = payload.get("event")
@@ -1685,6 +2014,50 @@ def _kimi_session_content(
     wire_prompt, answer = _kimi_latest_turn_content(directory)
     prompt = _kimi_first_line(state.get("lastPrompt"), 80)
     return title, prompt or wire_prompt, answer
+
+
+def _mcode_tmux_target(environment: Mapping[str, str]) -> dict[str, str]:
+    pane = environment.get("TMUX_PANE", "")
+    if not pane:
+        return {}
+    from mcode_hook import tmux_command
+
+    command = tmux_command(environment)
+    if not command:
+        return {}
+    try:
+        result = subprocess.run(
+            [
+                *command,
+                "display-message",
+                "-p",
+                "-t",
+                pane,
+                "#{session_id}\t#{session_name}\t#{window_id}\t#{pane_id}\t"
+                "#{window_index}\t#{pane_index}\t#{pane_title}",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            env=dict(environment),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {"pane_id": pane}
+    parts = result.stdout.rstrip("\n").split("\t")
+    if len(parts) < 6:
+        return {"pane_id": pane}
+    target = {
+        "session_id": parts[0],
+        "session": parts[1],
+        "window_id": parts[2],
+        "pane_id": parts[3],
+        "window_index": parts[4],
+        "pane_index": parts[5],
+    }
+    if len(parts) >= 7:
+        target["pane_title"] = parts[6]
+    return target
 
 
 def _kimi_tmux_target(environment: Mapping[str, str]) -> dict[str, str]:
