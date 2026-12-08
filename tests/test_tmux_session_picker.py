@@ -901,6 +901,8 @@ class PickerIntegrationAndPTYTests(unittest.TestCase):
                 (b"\x1b", b"Enter Jump"),      # Esc clears query and restores live footer (not stuck on No matches!)
                 (b"\t", b"1 selected"),
                 (b"zzzznomatch", b"No matching sessions"),
+                (b"\x1bp", b"1 selected"),      # Hide the preview with zero matches.
+                (b"\x1bp", b"No matching sessions"),  # Reopen it with the selection intact.
                 (b"\x1b", b"2/2 (1)"),         # Esc #1 clears query, preserves 1 selected
                 (b"\x1b", b"Enter Jump"),      # Esc #2 deselects and restores Enter Jump footer
                 (b"\x1b", None),               # Esc #3 aborts cleanly
@@ -919,10 +921,14 @@ class PickerIntegrationAndPTYTests(unittest.TestCase):
             extra_env={"AIPANE_PICKER_SKIP_DISK": "1"},
             wait_token=b"1 Live",
             steps=[
-                (b"zzzznomatch", b"No matches"),
+                (b"?", b"No live panes match '?'"),
                 (b"\x18", b"Only live tmux panes"),  # ^X on 0 matches (must NOT shift args!)
                 (b"\x1b", b"3/3"),                    # Esc clears query, stays open!
                 (b"\t", b"1 selected"),
+                (b"?", b"No live panes match '?'"),
+                (b"\x1bp", b"1 selected"),
+                (b"\x1bp", b"No live panes match '?'"),
+                (b"\x1b", b"3/3 (1)"),
                 (b"\x1b4", b"4 All"),                 # Tab switch resets stale selected footer
                 (b"\x03", None),
             ],

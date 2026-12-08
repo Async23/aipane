@@ -2067,7 +2067,7 @@ def _build_fzf_command(
         # trailing args left, and ALWAYS pass them as %s arguments (pane IDs start with '%').
         preview_cmd = (
             "printf 'preview\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\037%s\\n' "
-            "''{1} ''{2} ''{3} ''{4} \"$FZF_PREVIEW_COLUMNS\" \"$FZF_PREVIEW_LINES\" \"$FZF_QUERY\" "
+            "''{1} ''{2} ''{3} ''{4} \"$FZF_PREVIEW_COLUMNS\" \"$FZF_PREVIEW_LINES\" {q} "
             f"| {nc_q} -U {sock_q}"
         )
 
@@ -2139,8 +2139,9 @@ def _build_fzf_command(
     else:
         # Subprocess fallback (AIPANE_PICKER_NO_SOCKET=1 or non-Darwin).
         sessions_cli = str(ROOT / "bin" / "aipane-sessions")
+        # The query placeholder keeps fzf rendering the preview when no row matches.
         preview_cmd = (
-            "if [ -n ''{1} ] && [ ''{1} != hdr ]; then "
+            ": {q}; if [ -n ''{1} ] && [ ''{1} != hdr ]; then "
             f"{shlex.quote(sys.executable)} {shlex.quote(sessions_cli)} "
             "preview --kind ''{1} --pane ''{2} --agent ''{3} --sid ''{4}; "
             "else printf 'No matching sessions. Press Esc to clear filter.\\n'; fi"
