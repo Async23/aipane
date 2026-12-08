@@ -3550,22 +3550,33 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.wait_for_client_count(2)
         for fd in clients:
             self.wait_for_status_text(fd, marker, timeout=2)
-            self.wait_for_status_text(fd, "▓", timeout=2)
         self.wait_for_animation_tick_change()
-        # Consume startup redraws while attachment/layout work settles. Leaving
-        # a PTY unread fills its buffer, which itself makes tmux redraw the pane
-        # after the client catches up (unrelated to the animation).
-        deadline = time.monotonic() + (1.2 if os.environ.get("CI") else 0.3)
-        while time.monotonic() < deadline:
-            readable, _, _ = select.select(clients, [], [], 0.02)
-            for fd in readable:
-                os.read(fd, 65536)
-        output = {fd: bytearray() for fd in clients}
-        deadline = time.monotonic() + (2.0 if os.environ.get("CI") else 1.2)
-        while time.monotonic() < deadline:
-            readable, _, _ = select.select(clients, [], [], 0.02)
-            for fd in readable:
-                output[fd].extend(os.read(fd, 65536))
+
+        def committed_layout():
+            generation, requested, rendered = self.tmux(
+                "display-message", "-p", "-t", self.session_id,
+                "#{TMUX_WINDOW_WRAP_GENERATION}|#{@tmux-window-wrap-render-request}|"
+                "#{@tmux-window-wrap-rendered-request}",
+            ).stdout.strip().split("|")
+            return (generation, rendered) if requested and requested == rendered else None
+
+        # Attaching a client can schedule a full layout redraw after animation starts.
+        # Measure a complete interval under one layout, starting at a fresh status frame.
+        for _ in range(3):
+            layout = committed_layout()
+            for fd in clients:
+                self.drain_client_output(fd)
+                self.wait_for_status_text(fd, "▓", timeout=2)
+            output = {fd: bytearray() for fd in clients}
+            deadline = time.monotonic() + (2.0 if os.environ.get("CI") else 1.2)
+            while time.monotonic() < deadline:
+                readable, _, _ = select.select(clients, [], [], 0.02)
+                for fd in readable:
+                    output[fd].extend(os.read(fd, 65536))
+            if layout is not None and committed_layout() == layout:
+                break
+        else:
+            self.fail("no stable layout during animation sampling")
         for fd in clients:
             with self.subTest(client=fd):
                 self.assertGreaterEqual(output[fd].count("▓".encode()), 5)
