@@ -11,6 +11,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import unittest
@@ -73,6 +74,25 @@ try:
 except KeyboardInterrupt:
     print('CANCELLED', flush=True)
     raise SystemExit(130)
+"""
+
+SLOW_RENDER = r"""
+import atexit, io, sys, time
+
+if sys.argv[1:3] == ["--_picker-helper", "render"]:
+    terminal = sys.stdout
+    sys.stdout = io.StringIO()
+
+    @atexit.register
+    def stream_render():
+        # fzf receives the header and four rows before the current model arrives.
+        records = sys.stdout.getvalue().split("\0", 5)
+        terminal.write("\0".join(records[:5]) + "\0")
+        terminal.flush()
+        time.sleep(0.35)
+        terminal.write(records[5])
+        terminal.flush()
+        time.sleep(0.35)
 """
 
 
@@ -394,15 +414,49 @@ class InteractivePickerTests(unittest.TestCase):
                 )
                 if manual:
                     picker.send(b"\x14")
-                    picker.wait_for("全部档位")
-                picker.send(b"grok low")
+                    picker.wait_for("Claude Code · 全部档位")
+                picker.send(b"\x1b[200~grok low\x1b[201~")
                 picker.wait_for("1/24")
+                picker.wait_for("grok-fast")
+                picker.wait_for("[LOW]")
                 picker.resize(158, 30)
                 picker.wait_for("用量来源")
                 picker.wait_for("1/24")
                 picker.send(b"\r")
                 result = picker.finish_result()
                 self.assertEqual((result["model"], result["effort"]), ("grok-fast", "low"))
+
+    def test_streamed_resize_updates_the_header_and_keeps_a_late_selection(self):
+        options = [{"model": f"route-{i:03}", "label": f"Northern Lights Observatory Reference Model {i:03}"}
+                   for i in range(120)]
+        options[0]["model"] = "pair-first"
+        options[-2]["model"] = "pair-late"
+        models = {option["model"]: {"context_tokens": 500_000, "billing_source": "Local subscription catalog",
+                                    "effort_levels": ["low", "medium"], "default_effort": "medium"}
+                  for option in options}
+        default = options[-2]
+        with tempfile.TemporaryDirectory() as hook_dir:
+            Path(hook_dir, "sitecustomize.py").write_text(SLOW_RENDER, encoding="utf-8")
+            for flat in (False, True):
+                with self.subTest(flat=flat):
+                    picker = self.picker(
+                        columns=52, options=options, models=models,
+                        default=options[0]["model"] if flat else default["model"], effort_mode=True,
+                        extra_env={"PYTHONPATH": hook_dir, "AIPANE_PICKER_NO_SOCKET": "1", "NO_COLOR": "1"},
+                    )
+                    if flat:
+                        picker.send(b"\x14")
+                        picker.wait_for("Claude Code · 全部档位")
+                        picker.wait_for("360/360")
+                        picker.send(b"\x1b[200~pair medium\x1b[201~")
+                        picker.wait_for("2/360")
+                        picker.wait_for(default["model"])
+                    picker.resize(158, 30)
+                    picker.wait_for("模型" + " " * (len(default["label"]) - 2) + "推理")
+                    picker.wait_for(default["label"])
+                    picker.send(b"\r")
+                    result = picker.finish_result()
+                    self.assertEqual((result["model"], result["effort"]), (default["model"], "medium"))
 
     def test_global_fzf_options_cannot_auto_accept_or_replace_choices(self):
         picker = self.picker(extra_env={"FZF_DEFAULT_OPTS": "--filter=wrong --bind=start:accept",

@@ -703,6 +703,7 @@ def _build_dynamic_binds(
     hints: Mapping[str, str],
     wide_threshold: int,
     resize_script: str,
+    resize_header_flag: str,
 ) -> list[str]:
     helper = " ".join(_sh_quote(part) for part in bindings.helper_command)
     state = _sh_quote(bindings.state_file)
@@ -755,8 +756,9 @@ def _build_dynamic_binds(
             return f"printf 'refresh\\n' | {nc} -U {sock}"
         return f"{helper} refresh --state {state}"
 
-    if bindings.render_on_resize:
-        reload_view = _sh_quote(fzf_action("reload-sync", render_cmd()))
+    if resize_header_flag:
+        render = f"{render_cmd()} && : > {resize_header_flag}"
+        reload_view = _sh_quote(fzf_action("reload-sync", render))
         resize_script += (
             f'; printf "+%s" {reload_view}; '
             'if [ "${FZF_POS:-0}" -gt 0 ]; then printf "+pos(%s)" "$FZF_POS"; fi'
@@ -1064,18 +1066,32 @@ def select_with_fzf(
     initial_footer = hints["empty_wide"] if is_wide else hints["empty_narrow"]
     initial_header = page.subtitle if is_wide else (page.subtitle_narrow or page.subtitle)
 
+    resize_header_flag = ""
+    start_bind = ""
+    load_actions: list[str] = []
     if bindings is not None and bindings.next_pos_file is not None:
         next_pos_q = _sh_quote(bindings.next_pos_file)
-        load_bind = (
-            f"--bind=load:transform:if [ -f {next_pos_q} ]; then "
+        restore_position = (
+            f"if [ -f {next_pos_q} ]; then "
             f'read -r p < {next_pos_q} 2>/dev/null || true; rm -f {next_pos_q}; '
             f'if [ -n "$p" ]; then printf "pos(%s)" "$p"; fi; fi'
         )
+        load_actions.append(fzf_action("transform", restore_position))
+    elif bindings is not None and bindings.render_on_resize:
+        start_bind = f"start:pos({default_index}),"
     else:
-        load_bind = f"--bind=load:pos({default_index})+unbind(load)"
+        load_actions.append(f"pos({default_index})+unbind(load)")
 
     if bindings is not None and bindings.render_on_resize:
+        # A streaming reload-sync can cache the previous header. Refresh it once
+        # the resized rows have loaded, after any requested position is applied.
+        resize_header_flag = _sh_quote(str(bindings.state_file) + ".resize-header")
+        load_actions.append(
+            f"transform:if [ -f {resize_header_flag} ]; then rm -f {resize_header_flag}; "
+            'printf "%s" "change-header-lines(0)+change-header-lines(1)"; fi'
+        )
         wide_threshold -= FZF_FRAME_WIDTH
+    load_bind = f"--bind={start_bind}load:{'+'.join(load_actions)}"
     footer_fn = _sh_footer_fn(hints, wide_threshold)
     is_flat_expr = _sh_is_flat_expr(bindings)
     hdr_wide_q = _sh_quote(fzf_action("change-header", page.subtitle))
@@ -1140,7 +1156,9 @@ def select_with_fzf(
         "ctrl-j:down,ctrl-k:up,ctrl-n:down,ctrl-p:up,tab:down,shift-tab:up,ctrl-u:clear-query",
     ]
     if bindings is not None:
-        command.extend(_build_dynamic_binds(bindings, page, hints, wide_threshold, resize_script))
+        command.extend(_build_dynamic_binds(
+            bindings, page, hints, wide_threshold, resize_script, resize_header_flag
+        ))
     else:
         command.append(f"--bind=resize:transform:{resize_script}")
         command.append(f"--bind=change:transform:{footer_fn}_f 0")
