@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import fnmatch
 import hashlib
 import json
@@ -25,12 +25,13 @@ from tui_picker import (
     SEARCH_PAD_WIDTH,
     WIDE_THRESHOLD,
     cell,
-    cell_width,
     color_enabled,
     display_text,
+    fit_columns,
     format_effort_bar,
     format_records,
     fzf_action,
+    picker_columns,
     reload_action,
     select,
     style_accent,
@@ -174,6 +175,25 @@ class PiModel:
 class PiCatalog:
     models: tuple[PiModel, ...]
     settings: dict[str, Any]
+
+    def picker_snapshot(self) -> dict[str, Any]:
+        defaults = ("defaultProvider", "defaultModel", "defaultThinkingLevel", "modelThinkingLevels")
+        return {
+            "models": [asdict(model) for model in self.models],
+            "settings": {key: self.settings[key] for key in defaults if key in self.settings},
+        }
+
+    @classmethod
+    def from_picker_snapshot(cls, data: dict[str, Any]) -> PiCatalog:
+        models = tuple(
+            PiModel(**{
+                **item,
+                "inputs": tuple(item["inputs"]),
+                "thinking_levels": tuple(item["thinking_levels"]),
+            })
+            for item in data["models"]
+        )
+        return cls(models=models, settings=data["settings"])
 
     def by_key(self) -> dict[str, PiModel]:
         return {item.key: item for item in self.models}
@@ -1238,98 +1258,6 @@ def _format_thinking_bar(
     )
 
 
-def _compute_model_column_widths(
-    catalog: PiCatalog,
-    *,
-    columns: int,
-) -> tuple[int, int, int, int]:
-    """Return (name_width, thinking_width, ctx_width, source_width) fitting inside `columns`."""
-    ctx_width = 6
-    badge_width = 4
-    # Reserve 8 cells for fzf horizontal chrome (empirically verified on fzf 0.70.0
-    # with --border=sharp --padding=0,1 --pointer=› --gutter=' ').
-    avail = max(70, min(max(columns, WIDE_THRESHOLD), 120) - 8)
-    flex = max(46, avail - ctx_width - badge_width - 8)
-
-    nat_name = max(12, *(cell_width(_row_display_name(m)) for m in catalog.models))
-    nat_bar = max(
-        (
-            max(
-                cell_width(_format_thinking_bar(m, lvl, wide=True, color=False))
-                for lvl in (m.thinking_levels or ("",))
-            )
-            for m in catalog.models
-        ),
-        default=18,
-    )
-    nat_source = max(8, *(cell_width(m.billing_source) for m in catalog.models))
-
-    want_name = min(24, nat_name)
-    want_bar = min(42, max(cell_width("思考档位 (←/→)"), nat_bar))
-    want_source = min(24, nat_source)
-
-    if want_name + want_bar + want_source <= flex:
-        return want_name, want_bar, ctx_width, want_source
-
-    name_w = min(want_name, 16)
-    bar_w = min(want_bar, 18)
-    source_w = min(want_source, 12)
-    extra = flex - (name_w + bar_w + source_w)
-
-    # First protect full model names up to 20 cells before expanding bar/source.
-    if extra > 0 and name_w < min(want_name, 20):
-        add = min(extra, min(want_name, 20) - name_w)
-        name_w += add
-        extra -= add
-
-    if extra > 0:
-        add_bar = min(extra, want_bar - bar_w, max(0, (extra * 55) // 100))
-        bar_w += add_bar
-        extra -= add_bar
-    if extra > 0:
-        add_src = min(extra, want_source - source_w, max(0, (extra * 65) // 100))
-        source_w += add_src
-        extra -= add_src
-    if extra > 0:
-        add_name = min(extra, want_name - name_w)
-        name_w += add_name
-        extra -= add_name
-    if extra > 0:
-        add_bar = min(extra, want_bar - bar_w)
-        bar_w += add_bar
-        extra -= add_bar
-    if extra > 0:
-        add_src = min(extra, want_source - source_w)
-        source_w += add_src
-        extra -= add_src
-
-    return name_w, bar_w, ctx_width, source_w
-
-
-def _compute_flat_column_widths(
-    flat_labels: list[str],
-    catalog: PiCatalog,
-    *,
-    columns: int,
-) -> tuple[int, int, int]:
-    """Return (name_width, ctx_width, source_width) for flat view fitting inside `columns`."""
-    ctx_width = 6
-    badge_width = 4
-    avail = max(70, min(max(columns, WIDE_THRESHOLD), 120) - 8)
-    flex = max(48, avail - ctx_width - badge_width - 6)
-
-    want_name = min(34, max(18, *(cell_width(lbl) for lbl in flat_labels)))
-    want_source = min(24, max(10, *(cell_width(m.billing_source) for m in catalog.models)))
-
-    if want_name + want_source <= flex:
-        return want_name, ctx_width, want_source
-
-    source_w = min(want_source, max(12, min(18, flex - min(want_name, 28))))
-    name_w = max(18, min(want_name, flex - source_w))
-    source_w = max(10, min(want_source, flex - name_w))
-    return name_w, ctx_width, source_w
-
-
 def _build_subtitles(
     catalog: PiCatalog,
     *,
@@ -1371,6 +1299,9 @@ def build_picker_page(
 
     rows: list[PickerRow] = []
     default_index = 1
+    badge_column = (4, ("标记", "默认"))
+    context_column = (6, ["上下文", *(compact_tokens(m.context_window) for m in catalog.models)])
+    source_column = (8, ["提供方", *(m.billing_source for m in catalog.models)])
 
     if view == "flat":
         flat_items: list[tuple[PiModel, str]] = []
@@ -1385,27 +1316,21 @@ def build_picker_page(
             base = _row_display_name(entry)
             return f"{base} ({level})" if level else base
 
-        def _flat_styled(entry: PiModel, level: str) -> str:
-            base = _row_display_name(entry)
-            if not level:
-                return base
-            return f"{base} {style_accent(f'({level})', color=use_color)}"
-
-        flat_plain_labels = [_flat_plain(e, l) for e, l in flat_items]
-        name_width, ctx_width, source_width = _compute_flat_column_widths(
-            flat_plain_labels,
-            catalog,
-            columns=term_columns,
+        name_column = (20, ["模型 · 档位", *(_flat_plain(e, level) for e, level in flat_items)])
+        _, ctx_width, source_width, name_width = fit_columns(
+            term_columns, badge_column, context_column, source_column, name_column,
         )
+        _, narrow_name_w = fit_columns(term_columns, badge_column, name_column, compact=True)
         header_wide = (
             f"{cell('模型 · 档位', name_width)}  {cell('上下文', ctx_width)}  "
             f"{cell('提供方', source_width)}  标记"
         )
-        header_narrow = f"{cell('模型 · 档位', 29)}  标记"
+        header_narrow = f"{cell('模型 · 档位', narrow_name_w)}  标记"
         default_active = thinking_by_model.get(default_key, "")
 
         for idx, (entry, level) in enumerate(flat_items, 1):
-            styled_label = _flat_styled(entry, level)
+            name = _row_display_name(entry)
+            suffix = f" {style_accent(f'({level})', color=use_color)}" if level else ""
             plain_label = f"{entry.display_name} ({level})" if level else entry.display_name
             ctx_short = compact_tokens(entry.context_window)
             is_default = entry.key == default_key and (not level or level == default_active)
@@ -1413,13 +1338,13 @@ def build_picker_page(
             if is_default:
                 default_index = idx
             wide = (
-                f"{cell(styled_label, name_width)}  "
+                f"{cell(name, name_width, suffix=suffix)}  "
                 f"{cell(style_dim(ctx_short, color=use_color), ctx_width)}  "
                 f"{cell(style_dim(entry.billing_source, color=use_color), source_width)}"
                 + (f"  {style_badge(badge, color=use_color)}" if badge else "")
             ).rstrip()
             narrow = (
-                f"{cell(styled_label, 29)}"
+                f"{cell(name, narrow_name_w, suffix=suffix)}"
                 + (f"  {style_badge(badge, color=use_color)}" if badge else "")
             ).rstrip()
             out_detail = compact_tokens(entry.max_tokens) if entry.max_tokens else "未知"
@@ -1444,6 +1369,7 @@ def build_picker_page(
                 entry.provider,
                 entry.provider_label,
                 entry.billing_source,
+                ctx_short,
                 *level_aliases,
             ]))
             rows.append(
@@ -1457,20 +1383,32 @@ def build_picker_page(
                 )
             )
     else:
-        name_width, thinking_width, ctx_width, source_width = _compute_model_column_widths(
-            catalog,
-            columns=term_columns,
+        active_models = []
+        for entry in catalog.models:
+            active = thinking_by_model.get(entry.key, entry.default_thinking)
+            if entry.thinking_levels and active not in entry.thinking_levels:
+                active = clamp_thinking_level(entry.thinking_levels, active)
+            active_models.append((entry, active))
+        name_column = (16, ["模型", *(_row_display_name(m) for m in catalog.models)])
+        wide_bars = ["思考档位 (←/→)", *(
+            _format_thinking_bar(m, level, wide=True, color=False) for m, level in active_models
+        )]
+        narrow_bars = ["档位", *(
+            _format_thinking_bar(m, level, wide=False, color=False) for m, level in active_models
+        )]
+        _, ctx_width, source_width, name_width, thinking_width = fit_columns(
+            term_columns, badge_column, context_column, source_column, name_column, (14, wide_bars),
+        )
+        _, narrow_thinking_w, narrow_name_w = fit_columns(
+            term_columns, badge_column, (6, narrow_bars), name_column, compact=True,
         )
         header_wide = (
             f"{cell('模型', name_width)}  {cell('思考档位 (←/→)', thinking_width)}  "
             f"{cell('上下文', ctx_width)}  {cell('提供方', source_width)}  标记"
         )
-        header_narrow = f"{cell('模型', 20)}  {cell('档位', 8)}  标记"
+        header_narrow = f"{cell('模型', narrow_name_w)}  {cell('档位', narrow_thinking_w)}  标记"
 
-        for idx, entry in enumerate(catalog.models, 1):
-            active = thinking_by_model.get(entry.key, entry.default_thinking)
-            if entry.thinking_levels and active not in entry.thinking_levels:
-                active = clamp_thinking_level(entry.thinking_levels, active)
+        for idx, (entry, active) in enumerate(active_models, 1):
             badge = "默认" if entry.key == default_key else ""
             if badge:
                 default_index = idx
@@ -1486,7 +1424,7 @@ def build_picker_page(
                 entry,
                 active,
                 wide=False,
-                max_width=8,
+                max_width=narrow_thinking_w,
                 color=use_color,
             )
             ctx_short = compact_tokens(entry.context_window)
@@ -1497,7 +1435,7 @@ def build_picker_page(
                 + (f"  {style_badge(badge, color=use_color)}" if badge else "")
             ).rstrip()
             narrow = (
-                f"{cell(row_name, 20)}  {cell(bar_narrow, 8)}"
+                f"{cell(row_name, narrow_name_w)}  {cell(bar_narrow, narrow_thinking_w)}"
                 + (f"  {style_badge(badge, color=use_color)}" if badge else "")
             ).rstrip()
             out_detail = compact_tokens(entry.max_tokens) if entry.max_tokens else "未知"
@@ -1527,6 +1465,7 @@ def build_picker_page(
                 entry.provider,
                 entry.provider_label,
                 entry.billing_source,
+                ctx_short,
                 *level_tokens,
             ]))
             plain = f"{entry.display_name} ({active})" if active else entry.display_name
@@ -1581,6 +1520,8 @@ class _PiPickerSession:
         self.ui_state = ui_state
         self.env = env
         self._catalog = catalog
+        if catalog is None and "catalog" in ui_state:
+            self._catalog = PiCatalog.from_picker_snapshot(ui_state["catalog"])
 
     def _load_filtered_catalog(self) -> PiCatalog:
         loaded = load_pi_catalog(Path(self.ui_state["agent_dir"]), environment=self.env)
@@ -1623,14 +1564,16 @@ class _PiPickerSession:
             if loaded.models:
                 self._catalog = loaded
                 self._sync_catalog_thinking(loaded)
+                if "catalog" in self.ui_state:
+                    self.ui_state["catalog"] = loaded.picker_snapshot()
         if self._catalog is None:
             return PiCatalog(models=(), settings={})
         return self._catalog
 
     def _build_records(self, *, catalog: PiCatalog, view: str) -> tuple[PickerPage, str]:
         use_color = bool(self.ui_state.get("color", color_enabled(self.env)))
-        cols = self.ui_state.get("columns")
-        pad_width = max(SEARCH_PAD_WIDTH, (cols if isinstance(cols, int) else 80) + 40)
+        cols = picker_columns()
+        pad_width = max(SEARCH_PAD_WIDTH, cols + 40)
         page = build_picker_page(
             catalog,
             view=view,
@@ -1695,7 +1638,7 @@ class _PiPickerSession:
         return 1
 
     def render(self, view: str | None = None) -> str:
-        target_view = "flat" if view == "flat" else "model"
+        target_view = view or self.ui_state["view"]
         catalog = self._get_catalog(force_reload=False)
         if not catalog.models:
             raw_records_file = self.ui_state.get("records_file")
@@ -1926,7 +1869,7 @@ def run_interactive_picker(
     base_env: dict[str, str],
     provider_filter: str | None = None,
 ) -> tuple[PiModel, str, dict[str, str], set[str], PiCatalog]:
-    term_columns = shutil.get_terminal_size().columns
+    term_columns = picker_columns()
     use_color = color_enabled(base_env)
     canonical_lock = canonical_thinking(thinking_lock) or None
     page = build_picker_page(
@@ -1965,7 +1908,6 @@ def run_interactive_picker(
             "agent_dir": str(agent_dir),
             "thinking_lock": canonical_lock,
             "provider_filter": provider_filter,
-            "columns": term_columns,
             "color": use_color,
             "helper_command": list(helper_command),
             "auto_flat_flag": str(auto_flag),
@@ -1993,11 +1935,9 @@ def run_interactive_picker(
         def text_resolver(query: str) -> str | PickerPage | None:
             lowered = query.casefold()
             if lowered == "r":
-                reloaded = session._load_filtered_catalog()
+                reloaded = session._get_catalog(force_reload=True)
                 if reloaded.models:
                     text_state["catalog"] = reloaded
-                    session._catalog = reloaded
-                    session._sync_catalog_thinking(reloaded)
                     _save_ui_state(state_file, ui_state)
                 cur_cat: PiCatalog = text_state["catalog"]
                 return build_picker_page(
@@ -2007,7 +1947,7 @@ def run_interactive_picker(
                     default_key=ui_state["default_key"],
                     thinking_lock=canonical_lock,
                     provider_filter=provider_filter,
-                    columns=term_columns,
+                    columns=picker_columns(),
                     color=False,
                 )
             cur_cat = text_state["catalog"]
@@ -2057,6 +1997,9 @@ def run_interactive_picker(
 
         with PickerServer(session, sock_path, env=base_env) as server:
             used_socket = server.socket_path is not None
+            if not used_socket:
+                ui_state["catalog"] = catalog.picker_snapshot()
+                _save_ui_state(state_file, ui_state)
             bindings = DynamicBindings(
                 helper_command=helper_command,
                 state_file=state_file,
@@ -2071,6 +2014,7 @@ def run_interactive_picker(
                 allow_view_toggle=True,
                 allow_route_toggle=False,
                 allow_refresh=True,
+                render_on_resize=True,
                 auto_flat_tokens=AUTO_FLAT_TOKENS,
                 use_query_view_sync=True,
                 empty_query_hint_wide=FOOTER_MODEL_EMPTY_WIDE,
@@ -2090,12 +2034,8 @@ def run_interactive_picker(
             )
         final_ui = _load_ui_state(state_file)
         final_catalog = session._catalog or text_state["catalog"]
-        # In --_picker-helper subprocess mode (no AF_UNIX socket), Ctrl+R refreshed in
-        # a child process without updating parent session._catalog — reload from disk.
         if not used_socket:
-            reloaded = session._load_filtered_catalog()
-            if reloaded.models:
-                final_catalog = reloaded
+            final_catalog = PiCatalog.from_picker_snapshot(final_ui["catalog"])
 
     stepped_keys = set(final_ui.get("stepped_keys") or [])
     if selected_key.startswith("variant:"):

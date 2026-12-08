@@ -13,7 +13,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import sys
 import tempfile
 from typing import Any
@@ -289,71 +288,6 @@ def _effort_display_token(level: str) -> str:
     return short.upper() if short.isascii() else short
 
 
-def _wide_column_widths(
-    entries: tuple[ModelEntry, ...],
-    *,
-    columns: int,
-    view: str,
-) -> tuple[int, int, int, int, int]:
-    """Return (name_w, effort_w, ctx_w, source_w, badge_w) guaranteed to fit wide panes."""
-    wide_avail = max(tui_picker.WIDE_THRESHOLD, columns) - 8  # empirical fzf inner chrome
-    ctx_w = 6
-    badge_w = 4
-    gaps = 8  # 4 x "  "
-    rem = max(42, wide_avail - ctx_w - badge_w - gaps)
-
-    max_name = min(30, max(12, *(cell_width(e.label) for e in entries)))
-    max_source = min(28, max(8, *(cell_width(e.billing_source) for e in entries)))
-
-    if view == "flat":
-        effort_w = 8
-        name_w = min(max_name, 18)
-        source_w = min(max_source, 16)
-        extra = max(0, rem - (name_w + effort_w + source_w))
-        grow = min(extra, max(0, min(max_name, 26) - name_w))
-        name_w += grow
-        extra -= grow
-        grow = min(extra, max(0, max_source - source_w))
-        source_w += grow
-        extra -= grow
-        grow = min(extra, max(0, max_name - name_w))
-        name_w += grow
-        return name_w, effort_w, ctx_w, source_w, badge_w
-
-    max_effort = 10  # width of "推理 (←/→)"
-    for entry in entries:
-        if entry.levels:
-            plain = tui_picker.format_effort_bar(
-                entry.levels,
-                entry.levels[0],
-                wide=True,
-                short_map=EFFORT_SHORT_MAP,
-                color=False,
-            )
-            max_effort = max(max_effort, cell_width(plain))
-
-    name_w = min(max_name, 16)
-    effort_w = min(max_effort, 22)
-    source_w = min(max_source, 14)
-    extra = max(0, rem - (name_w + effort_w + source_w))
-
-    grow = min(extra, max(0, min(max_name, 24) - name_w))
-    name_w += grow
-    extra -= grow
-
-    grow = min(extra, max(0, max_effort - effort_w))
-    effort_w += grow
-    extra -= grow
-
-    grow = min(extra, max(0, max_source - source_w))
-    source_w += grow
-    extra -= grow
-
-    grow = min(extra, max(0, max_name - name_w))
-    name_w += grow
-    return name_w, effort_w, ctx_w, source_w, badge_w
-
-
 class ClaudePickerSession:
     """In-memory and helper-serializable state machine for the Claude model picker."""
 
@@ -378,7 +312,7 @@ class ClaudePickerSession:
         self.default_badge = display_text(default_badge) or "默认"
         self.is_resume = is_resume
         self.cli_effort = cli_effort
-        self.columns = columns if columns is not None else shutil.get_terminal_size().columns
+        self._columns = columns
         self.color = tui_picker.color_enabled() if color is None else color
         self.workdir = workdir
         self.state_file = workdir / "state.json" if workdir else None
@@ -393,6 +327,10 @@ class ClaudePickerSession:
             else {e.model: e.initial_effort for e in entries}
         )
         self.stepped_models: set[str] = set(stepped_models or ())
+
+    @property
+    def columns(self) -> int:
+        return self._columns if self._columns is not None else tui_picker.picker_columns()
 
     def init_workdir_files(self) -> None:
         assert self.family_label_file is not None
@@ -426,7 +364,7 @@ class ClaudePickerSession:
             "default_badge": self.default_badge,
             "is_resume": self.is_resume,
             "cli_effort": self.cli_effort,
-            "columns": self.columns,
+            "columns": self._columns,
             "color": self.color,
             "active_efforts": self.active_efforts,
             "stepped_models": sorted(self.stepped_models),
@@ -468,7 +406,7 @@ class ClaudePickerSession:
             default_badge=str(data.get("default_badge", "默认")),
             is_resume=bool(data.get("is_resume", False)),
             cli_effort=data.get("cli_effort"),
-            columns=int(data.get("columns", tui_picker.WIDE_THRESHOLD)),
+            columns=data.get("columns"),
             color=bool(data.get("color", False)),
             workdir=state_file.parent,
             active_efforts=dict(data.get("active_efforts", {})),
@@ -556,24 +494,46 @@ class ClaudePickerSession:
 
     def build_page(self, view: str = "model") -> tui_picker.PickerPage:
         use_color = self.color
-        name_w, effort_w, ctx_w, source_w, badge_w = _wide_column_widths(
-            self.entries, columns=self.columns, view=view
-        )
-        narrow_name_w = 20
-        narrow_effort_w = 6
-        narrow_ctx_w = 6
-
         if view == "flat":
-            header_wide = (
-                f"{cell('模型', name_w)}  {cell('推理', effort_w)}  "
-                f"{cell('上下文', ctx_w)}  {cell('用量来源', source_w)}  {cell('标记', badge_w)}"
-            )
-            header_narrow = (
-                f"{cell('模型', narrow_name_w)}  {cell('推理', narrow_effort_w)}  "
-                f"{cell('上下文', narrow_ctx_w)}"
-            )
-            rows: list[tui_picker.PickerRow] = []
-            default_index = 1
+            effort_header = "推理"
+            narrow_bars = wide_bars = [effort_header, *(
+                f"[{_effort_display_token(level)}]" if level else "固定"
+                for entry in self.entries for level in (entry.levels or ("",))
+            )]
+        else:
+            effort_header = "推理 (←/→)"
+            wide_bars = [effort_header]
+            narrow_bars = ["推理"]
+            for entry in self.entries:
+                level = self.active_efforts.get(entry.model, entry.initial_effort)
+                wide_bars.append(tui_picker.format_effort_bar(
+                    entry.levels, level, short_map=EFFORT_SHORT_MAP, color=False,
+                ))
+                narrow_bars.append(tui_picker.format_effort_bar(
+                    entry.levels, level, wide=False, short_map=EFFORT_SHORT_MAP, color=False,
+                ))
+        names = ["模型", *(entry.label for entry in self.entries)]
+        context_column = (6, ["上下文", *(compact_tokens(e.context_tokens) for e in self.entries)])
+        sources = ["用量来源", *(entry.billing_source for entry in self.entries)]
+        min_effort = max(cell_width(effort_header), max(map(cell_width, narrow_bars)))
+        badge_w, ctx_w, source_w, name_w, effort_w = tui_picker.fit_columns(
+            self.columns, (4, ("标记", self.default_badge)), context_column,
+            (8, sources), (16, names), (min_effort, wide_bars),
+        )
+        narrow_ctx_w, narrow_effort_w, narrow_name_w = tui_picker.fit_columns(
+            self.columns, context_column, (6, narrow_bars), (14, names), compact=True,
+        )
+        header_wide = (
+            f"{cell('模型', name_w)}  {cell(effort_header, effort_w)}  "
+            f"{cell('上下文', ctx_w)}  {cell('用量来源', source_w)}  {cell('标记', badge_w)}"
+        )
+        header_narrow = (
+            f"{cell('模型', narrow_name_w)}  {cell('推理', narrow_effort_w)}  "
+            f"{cell('上下文', narrow_ctx_w)}"
+        )
+        rows: list[tui_picker.PickerRow] = []
+        default_index = 1
+        if view == "flat":
             for entry in self.entries:
                 ctx_text = compact_tokens(entry.context_tokens)
                 ctx_styled = tui_picker.style_dim(ctx_text, color=use_color)
@@ -615,7 +575,7 @@ class ClaudePickerSession:
                             wide_summary=wide_row,
                             narrow_summary=narrow_row,
                             details=self._entry_details(entry, lvl, flat=True),
-                            search_text=f"{self._base_search_text(entry)} {syn}",
+                            search_text=f"{self._base_search_text(entry)} {syn} {badge}",
                             plain_label=plain_label,
                         )
                     )
@@ -632,17 +592,7 @@ class ClaudePickerSession:
                 item_name="模型",
             )
 
-        header_wide = (
-            f"{cell('模型', name_w)}  {cell('推理 (←/→)', effort_w)}  "
-            f"{cell('上下文', ctx_w)}  {cell('用量来源', source_w)}  {cell('标记', badge_w)}"
-        )
-        header_narrow = (
-            f"{cell('模型', narrow_name_w)}  {cell('推理', narrow_effort_w)}  "
-            f"{cell('上下文', narrow_ctx_w)}"
-        )
-        rows = []
-        default_index = 1
-        for entry in self.entries:
+        for entry, full_bar in zip(self.entries, wide_bars[1:]):
             active = self.active_efforts.get(entry.model, entry.initial_effort)
             ctx_text = compact_tokens(entry.context_tokens)
             ctx_styled = tui_picker.style_dim(ctx_text, color=use_color)
@@ -690,7 +640,7 @@ class ClaudePickerSession:
                     wide_summary=wide_row,
                     narrow_summary=narrow_row,
                     details=self._entry_details(entry, active, flat=False),
-                    search_text=self._base_search_text(entry),
+                    search_text=f"{self._base_search_text(entry)} {full_bar} {badge}",
                     plain_label=plain_label,
                 )
             )
@@ -709,9 +659,7 @@ class ClaudePickerSession:
 
     def _write_records(self, view: str) -> str:
         assert self.records_file is not None
-        page = self.build_page(view)
-        pad_width = max(tui_picker.SEARCH_PAD_WIDTH, self.columns + 40)
-        recs = tui_picker.format_records(page, search_pad_width=pad_width, color=self.color)
+        recs = self.render(view)
         tui_picker.write_records_atomic(self.records_file, recs)
         return recs
 
@@ -848,7 +796,9 @@ class ClaudePickerSession:
             border_label=BORDER_LABEL_FLAT,
         )
 
-    def render(self, view: str) -> str:
+    def render(self, view: str | None = None) -> str:
+        if view is None:
+            view = "flat" if self._is_flat_active() else "model"
         page = self.build_page("flat" if view == "flat" else "model")
         pad_width = max(tui_picker.SEARCH_PAD_WIDTH, self.columns + 40)
         return tui_picker.format_records(page, search_pad_width=pad_width, color=self.color)
@@ -872,7 +822,7 @@ class ClaudePickerSession:
             query = parts[3] if len(parts) > 3 else ""
             return self.toggle_view(key, pos, query)
         if action == "render":
-            view = parts[1] if len(parts) > 1 else "model"
+            view = parts[1] if len(parts) > 1 else None
             return self.render(view)
         return ""
 
@@ -1036,7 +986,6 @@ def select_model_and_effort(
         remembered_base_efforts=remembered_base_efforts,
         is_resume=is_resume,
     )
-    columns, _ = shutil.get_terminal_size()
     with _make_short_tempdir() as td:
         workdir = Path(td)
         session = ClaudePickerSession(
@@ -1045,7 +994,6 @@ def select_model_and_effort(
             default_badge=default_badge,
             is_resume=is_resume,
             cli_effort=cli_effort,
-            columns=columns,
             workdir=workdir,
         )
         session.init_workdir_files()
@@ -1065,6 +1013,7 @@ def select_model_and_effort(
                 allow_view_toggle=True,
                 allow_route_toggle=False,
                 allow_refresh=False,
+                render_on_resize=True,
                 auto_flat_tokens=AUTO_FLAT_TOKENS,
                 use_query_view_sync=True,
                 empty_query_hint_wide=EMPTY_HINT_WIDE,
@@ -1123,7 +1072,7 @@ def _run_picker_helper(argv: list[str]) -> int:
 
     p_render = sub.add_parser("render")
     p_render.add_argument("--state", required=True)
-    p_render.add_argument("--view", default="model")
+    p_render.add_argument("--view")
 
     ns = parser.parse_args(argv)
     session = ClaudePickerSession.load_state(Path(ns.state))

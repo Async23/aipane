@@ -23,6 +23,7 @@ from agy_catalog import (
     ModelVariant,
     atomic_write_json,
     binary_signature,
+    build_catalog,
     fallback_catalog,
     fetch_live_catalog,
     format_quota_for_group,
@@ -40,13 +41,16 @@ from tui_picker import (
     PickerPage,
     PickerRow,
     PickerServer,
+    SEARCH_PAD_WIDTH,
     WIDE_THRESHOLD,
     cell,
     cell_width,
     color_enabled,
     display_text,
+    fit_columns,
     format_effort_bar,
     format_records,
+    picker_columns,
     reload_action,
     select,
     strip_ansi,
@@ -786,10 +790,12 @@ def build_picker_page(
     has_multiple_routes: bool,
     scheme: str,
     effort_lock: str | None = None,
+    columns: int | None = None,
     color: bool | None = None,
 ) -> PickerPage:
     del has_multiple_routes
     use_color = color_enabled() if color is None else color
+    term_columns = shutil.get_terminal_size().columns if columns is None else columns
     now = time.time()
     freshness = _catalog_freshness_note(catalog, now)
     view_tag = "全部变体" if view == "flat" else "模型家族"
@@ -798,6 +804,7 @@ def build_picker_page(
 
     rows: list[PickerRow] = []
     default_index = 1
+    badge_column = (4, ("标记", "默认"))
 
     # Show the quota column only on plan route when at least one row has a quota readout.
     quota_cache: dict[str, tuple[str, str]] = {}
@@ -814,43 +821,33 @@ def build_picker_page(
     if view == "flat":
         effective_default = catalog.resolve_identifier(default_slug) or catalog.variants[0]
         effective_default_slug = effective_default.slug
-        show_quota = route_cfg.name == "plan" and any(
-            bool(_quota_for(v.display_name)[0]) for v in catalog.variants
+        flat_rows = [(variant, *_quota_for(variant.display_name)) for variant in catalog.variants]
+        quotas = [quota for _, quota, _ in flat_rows]
+        quota_column = (8, ["配额余量", *quotas] if any(quotas) else [])
+        name_column = (20, ["模型变体", *(v.display_name for v in catalog.variants)])
+        _, quota_width, name_width = fit_columns(
+            term_columns, badge_column, quota_column, name_column,
         )
-        quota_width = 16
-        name_cap = 30 if show_quota else 34
-        name_width = min(
-            name_cap,
-            max(20, *(cell_width(v.display_name) for v in catalog.variants)),
-        )
-        if show_quota:
+        _, narrow_name_w = fit_columns(term_columns, badge_column, name_column, compact=True)
+        if quota_width:
             header_wide = f"{cell('模型变体', name_width)}  {cell('配额余量', quota_width)}  标记"
         else:
             header_wide = f"{cell('模型变体', name_width)}  标记"
-        narrow_name_w = 30
         header_narrow = f"{cell('模型变体', narrow_name_w)}  标记"
 
-        for idx, variant in enumerate(catalog.variants, 1):
-            q_compact, q_detail = _quota_for(variant.display_name)
+        for idx, (variant, q_compact, q_detail) in enumerate(flat_rows, 1):
             is_default = variant.slug == effective_default_slug
             if is_default:
                 default_index = idx
             badge = style_badge("默认", color=use_color) if is_default else ""
-            if show_quota:
+            suffix = variant.display_name[len(variant.family):]
+            badge_suffix = f"  {badge}" if badge else ""
+            wide = cell(variant.family, name_width, suffix=suffix)
+            if quota_width:
                 q_styled = _style_quota_cell(q_compact, color=use_color)
-                wide = (
-                    f"{cell(variant.display_name, name_width)}  {cell(q_styled, quota_width)}"
-                    + (f"  {badge}" if badge else "")
-                ).rstrip()
-            else:
-                wide = (
-                    f"{cell(variant.display_name, name_width)}"
-                    + (f"  {badge}" if badge else "")
-                ).rstrip()
-            narrow = (
-                f"{cell(variant.display_name, narrow_name_w)}"
-                + (f"  {badge}" if badge else "")
-            ).rstrip()
+                wide += f"  {cell(q_styled, quota_width)}"
+            wide = (wide + badge_suffix).rstrip()
+            narrow = (cell(variant.family, narrow_name_w, suffix=suffix) + badge_suffix).rstrip()
             meta_parts = [f"主题 {scheme}"]
             if freshness:
                 meta_parts.append(freshness)
@@ -868,6 +865,7 @@ def build_picker_page(
                     variant.family,
                     variant.variant_label,
                     short_effort,
+                    q_compact,
                 )
                 if part
             )
@@ -902,21 +900,31 @@ def build_picker_page(
             q_compact, q_detail = _quota_for(active_variant.display_name)
             resolved_rows.append((family, active_variant, q_compact, q_detail))
 
-        show_quota = route_cfg.name == "plan" and any(bool(item[2]) for item in resolved_rows)
-        quota_width = 16
-        if show_quota:
-            name_width = min(20, max(16, *(cell_width(f.name) for f in catalog.families)))
-            effort_width = 24
+        quotas = [quota for _, _, quota, _ in resolved_rows]
+        quota_column = (8, ["配额余量", *quotas] if any(quotas) else [])
+        name_column = (16, ["模型家族", *(f.name for f in catalog.families)])
+        wide_bars = ["推理档位 (←/→)", *(
+            _format_effort_bar(f, v.variant_label, wide=True, color=False)
+            for f, v, _, _ in resolved_rows
+        )]
+        narrow_bars = ["档位", *(
+            _format_effort_bar(f, v.variant_label, wide=False, color=False)
+            for f, v, _, _ in resolved_rows
+        )]
+        min_effort = max(cell_width("推理档位 (←/→)"), max(map(cell_width, narrow_bars)))
+        _, quota_width, name_width, effort_width = fit_columns(
+            term_columns, badge_column, quota_column, name_column, (min_effort, wide_bars),
+        )
+        _, narrow_effort_w, narrow_name_w = fit_columns(
+            term_columns, badge_column, (8, narrow_bars), name_column, compact=True,
+        )
+        if quota_width:
             header_wide = (
                 f"{cell('模型家族', name_width)}  {cell('推理档位 (←/→)', effort_width)}  "
                 f"{cell('配额余量', quota_width)}  标记"
             )
         else:
-            name_width = min(24, max(16, *(cell_width(f.name) for f in catalog.families)))
-            effort_width = 26
             header_wide = f"{cell('模型家族', name_width)}  {cell('推理档位 (←/→)', effort_width)}  标记"
-        narrow_name_w = 18
-        narrow_effort_w = 10
         header_narrow = f"{cell('模型家族', narrow_name_w)}  {cell('档位', narrow_effort_w)}  标记"
 
         for idx, (family, active_variant, q_compact, q_detail) in enumerate(resolved_rows, 1):
@@ -938,7 +946,7 @@ def build_picker_page(
                 max_width=narrow_effort_w,
                 color=use_color,
             )
-            if show_quota:
+            if quota_width:
                 q_styled = _style_quota_cell(q_compact, color=use_color)
                 wide = (
                     f"{cell(family.name, name_width)}  {cell(bar_wide, effort_width)}  "
@@ -971,6 +979,7 @@ def build_picker_page(
             search_tokens = " ".join([
                 family.name,
                 active_variant.slug,
+                q_compact,
                 *(v.slug for v in family.variants),
                 *(v.variant_label for v in family.variants),
                 *(EFFORT_SHORT.get(v.variant_label, v.variant_label) for v in family.variants),
@@ -1066,8 +1075,12 @@ class _PickerSession:
         return self._quota_snapshot
 
     def _catalog(self, route_cfg: RouteConfig, *, force_refresh: bool = False) -> Catalog:
-        if not force_refresh and route_cfg.name in self.catalogs:
-            return self.catalogs[route_cfg.name]
+        if not force_refresh:
+            if route_cfg.name in self.catalogs:
+                return self.catalogs[route_cfg.name]
+            snapshot = self.ui_state.get("catalogs", {}).get(route_cfg.name)
+            if snapshot is not None:
+                return build_catalog(**snapshot)
         catalog = get_catalog_for_route(
             Path(self.ui_state["binary"]),
             route_cfg,
@@ -1079,10 +1092,23 @@ class _PickerSession:
             launcher_script=self._launcher_script(),
             quiet=True,
         )
-        self.catalogs[route_cfg.name] = catalog
+        self._remember_catalog(catalog)
         return catalog
 
+    def _remember_catalog(self, catalog: Catalog) -> None:
+        self.catalogs[catalog.route] = catalog
+        if "catalogs" in self.ui_state:
+            self.ui_state["catalogs"][catalog.route] = {
+                "raw_rows": [(v.slug, v.display_name) for v in catalog.variants],
+                "route": catalog.route,
+                "fetched_at": catalog.fetched_at,
+                "binary_sig": catalog.binary_signature,
+                "source": catalog.source,
+            }
+            _save_ui_state(self.state_file, self.ui_state)
+
     def _build_records(self, *, route_cfg: RouteConfig, catalog: Catalog, view: str) -> tuple[PickerPage, str]:
+        columns = picker_columns()
         page = build_picker_page(
             catalog,
             route_cfg=route_cfg,
@@ -1094,8 +1120,9 @@ class _PickerSession:
             scheme=self.ui_state["scheme"],
             effort_lock=self.ui_state.get("effort_lock"),
             color=self._use_color(),
+            columns=columns,
         )
-        pad_width = int(self.ui_state.get("search_pad_width") or 320)
+        pad_width = max(SEARCH_PAD_WIDTH, columns + 40)
         return page, format_records(page, search_pad_width=pad_width, color=self._use_color())
 
     def _reload_action(
@@ -1302,8 +1329,7 @@ class _PickerSession:
             if view == "flat"
             else Path(self.ui_state["family_label_file"]).read_text(encoding="utf-8")
         )
-        columns = int(self.ui_state.get("columns") or WIDE_THRESHOLD)
-        is_narrow = columns < WIDE_THRESHOLD
+        is_narrow = picker_columns() < WIDE_THRESHOLD
         status_header: str | None = None
         if catalog.source == "stale-cache":
             self.ui_state["custom_header_active"] = True
@@ -1551,10 +1577,8 @@ def run_interactive_picker(
         scheme=scheme,
         effort_lock=effort_lock,
         color=use_color,
+        columns=picker_columns(),
     )
-
-    columns = shutil.get_terminal_size().columns
-    search_pad_width = max(320, columns + 40)
 
     with tempfile.TemporaryDirectory(prefix="agyp-") as tmp:
         os.chmod(tmp, 0o700)
@@ -1580,8 +1604,6 @@ def run_interactive_picker(
             "applied_lock_routes": applied_lock_routes,
             "suppress_auto_flat_query": "",
             "custom_header_active": False,
-            "columns": columns,
-            "search_pad_width": search_pad_width,
             "helper_command": list(helper_command),
             "auto_flat_flag": str(auto_flag),
             "manual_flat_flag": str(manual_flag),
@@ -1631,7 +1653,7 @@ def run_interactive_picker(
                     ui_state["applied_lock_routes"].append(nxt)
                 _save_ui_state(state_file, ui_state)
                 text_state["catalog"] = nxt_cat
-                session.catalogs[nxt] = nxt_cat
+                session._remember_catalog(nxt_cat)
                 return build_picker_page(
                     nxt_cat,
                     route_cfg=nxt_cfg,
@@ -1643,6 +1665,7 @@ def run_interactive_picker(
                     scheme=scheme,
                     effort_lock=effort_lock,
                     color=use_color,
+                    columns=picker_columns(),
                 )
             if lowered == "r":
                 cur_cfg = routes[text_state["route"]]
@@ -1658,7 +1681,7 @@ def run_interactive_picker(
                     _apply_effort_lock(refreshed, cur_cfg.name, ui_state["efforts"], canonical_lock, overwrite_existing=False)
                     _save_ui_state(state_file, ui_state)
                 text_state["catalog"] = refreshed
-                session.catalogs[cur_cfg.name] = refreshed
+                session._remember_catalog(refreshed)
                 return build_picker_page(
                     refreshed,
                     route_cfg=cur_cfg,
@@ -1670,6 +1693,7 @@ def run_interactive_picker(
                     scheme=scheme,
                     effort_lock=effort_lock,
                     color=use_color,
+                    columns=picker_columns(),
                 )
             tokens = lowered.split()
             if len(tokens) >= 2 or (len(tokens) == 1 and tokens[0] in EFFORT_ALIASES):
@@ -1696,6 +1720,10 @@ def run_interactive_picker(
         footer_hints = _build_footer_hints(has_multiple_routes=len(routes) > 1)
         auto_flat_tokens = _collect_auto_flat_tokens(known_catalogs)
         with _PickerServer(session, sock_path, env=base_env) as server:
+            used_socket = server.socket_path is not None
+            if not used_socket:
+                ui_state["catalogs"] = {}
+                session._remember_catalog(catalog)
             bindings = DynamicBindings(
                 helper_command=helper_command,
                 state_file=state_file,
@@ -1710,6 +1738,7 @@ def run_interactive_picker(
                 allow_view_toggle=True,
                 allow_route_toggle=len(routes) > 1,
                 allow_refresh=True,
+                render_on_resize=True,
                 auto_flat_tokens=auto_flat_tokens,
                 use_query_view_sync=True,
                 **footer_hints,
@@ -1720,22 +1749,13 @@ def run_interactive_picker(
                 text_resolver=text_resolver,
                 extra_text_prompt=extra_text,
             )
-            used_socket = server.socket_path is not None
         final_ui = _load_ui_state(state_file)
 
     final_route_cfg = routes.get(final_ui["route"]) or route_cfg
-    if used_socket and final_route_cfg.name in session.catalogs:
+    if used_socket:
         final_catalog = session.catalogs[final_route_cfg.name]
-    elif final_route_cfg.name == route_cfg.name and load_cached_catalog(route_cfg.name, environment=base_env) is None:
-        final_catalog = catalog
     else:
-        final_catalog = get_catalog_for_route(
-            binary,
-            final_route_cfg,
-            base_env=base_env,
-            settings_model=settings_model,
-            allow_background_refresh=False,
-        )
+        final_catalog = build_catalog(**final_ui["catalogs"][final_route_cfg.name])
     if selected_key.startswith("slug:"):
         chosen = final_catalog.resolve_identifier(selected_key.removeprefix("slug:"))
         if chosen is None:

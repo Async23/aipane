@@ -358,6 +358,7 @@ class InteractivePickerTests(unittest.TestCase):
                 picker.wait_for("[LOW]")
                 picker.resize(158, 30)
                 picker.wait_for(label)
+                picker.wait_for("模型" + " " * (len(label) - 2) + "推理")
                 picker.wait_for("2/3")
                 picker.send(b"\x1b[C")
                 picker.wait_for("[MED]")
@@ -368,6 +369,37 @@ class InteractivePickerTests(unittest.TestCase):
                 picker.send(b"\r")
                 result = picker.finish_result()
                 self.assertEqual((result["model"], result["effort"]), ("sample-two", "medium"))
+
+    def test_resize_keeps_effort_filter_when_the_wide_effort_bar_disappears(self):
+        picker = self.picker(columns=158, default="gpt-sol")
+        picker.send(b"max")
+        picker.wait_for("4/4")
+        picker.send(b"\x1b[B")
+        picker.wait_for("kimi-pro")
+        picker.resize(52, 25)
+        picker.wait_for("Esc 清空 · Enter")
+        picker.wait_for("4/4")
+        picker.send(b"\r")
+        picker.finish("SELECTED=kimi-pro")
+
+    def test_resize_keeps_manual_and_automatic_flat_views(self):
+        for manual, no_socket in ((False, "0"), (True, "1")):
+            with self.subTest(manual=manual, no_socket=no_socket):
+                picker = self.picker(
+                    columns=52, effort_mode=True,
+                    extra_env={"AIPANE_PICKER_NO_SOCKET": no_socket},
+                )
+                if manual:
+                    picker.send(b"\x14")
+                    picker.wait_for("全部档位")
+                picker.send(b"grok low")
+                picker.wait_for("1/24")
+                picker.resize(158, 30)
+                picker.wait_for("用量来源")
+                picker.wait_for("1/24")
+                picker.send(b"\r")
+                result = picker.finish_result()
+                self.assertEqual((result["model"], result["effort"]), ("grok-fast", "low"))
 
     def test_global_fzf_options_cannot_auto_accept_or_replace_choices(self):
         picker = self.picker(extra_env={"FZF_DEFAULT_OPTS": "--filter=wrong --bind=start:accept",

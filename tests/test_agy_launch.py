@@ -17,7 +17,6 @@ import tempfile
 import termios
 import time
 import unittest
-from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -239,8 +238,7 @@ class AgyCatalogUnitTests(unittest.TestCase):
         self.assertFalse(agy_launch._should_auto_flat(plan_cat, "opus max"))
         self.assertTrue(agy_launch._should_auto_flat(gcp_cat, "opus max"))
 
-    @patch("shutil.get_terminal_size", return_value=os.terminal_size((78, 24)))
-    def test_layout_width_budgets_ansi_styling_and_flat_default_fallback(self, terminal_size):
+    def test_layout_width_budgets_ansi_styling_and_flat_default_fallback(self):
         now = 10_000.0
         snap = agy_catalog.normalize_quota_payload(
             {
@@ -267,6 +265,7 @@ class AgyCatalogUnitTests(unittest.TestCase):
             quota_snapshot=snap,
             has_multiple_routes=True,
             scheme="solarized dark",
+            columns=78,
             color=True,
         )
         self.assertIn("推理档位 (←/→)", page_plan.header_wide)
@@ -294,6 +293,7 @@ class AgyCatalogUnitTests(unittest.TestCase):
             quota_snapshot=None,
             has_multiple_routes=True,
             scheme="solarized dark",
+            columns=78,
             color=False,
         )
         self.assertNotIn("配额余量", page_no_quota.header_wide)
@@ -310,6 +310,7 @@ class AgyCatalogUnitTests(unittest.TestCase):
             quota_snapshot=snap,
             has_multiple_routes=True,
             scheme="solarized dark",
+            columns=78,
             color=False,
         )
         self.assertNotIn("配额余量", page_gcp_fam.header_wide)
@@ -329,6 +330,7 @@ class AgyCatalogUnitTests(unittest.TestCase):
             quota_snapshot=snap,
             has_multiple_routes=True,
             scheme="solarized dark",
+            columns=78,
             color=False,
         )
         self.assertEqual(page_gcp_flat.default_index, 1)
@@ -363,12 +365,11 @@ class AgyCatalogUnitTests(unittest.TestCase):
             for cols in (44, 76, 78, 158):
                 for view in ("family", "flat"):
                     with self.subTest(route=route, quota=bool(quota), columns=cols, view=view):
-                        with patch("shutil.get_terminal_size", return_value=os.terminal_size((cols, 24))):
-                            page = agy_launch.build_picker_page(
-                                catalog, view=view, route_cfg=agy_launch.RouteConfig(name=route, label=route),
-                                efforts={f"{route}:{family}": "max"}, default_slug="max", quota_snapshot=quota,
-                                has_multiple_routes=True, scheme="dark", color=False,
-                            )
+                        page = agy_launch.build_picker_page(
+                            catalog, view=view, route_cfg=agy_launch.RouteConfig(name=route, label=route),
+                            efforts={f"{route}:{family}": "max"}, default_slug="max", quota_snapshot=quota,
+                            has_multiple_routes=True, scheme="dark", columns=cols, color=False,
+                        )
                         row = page.rows[page.default_index - 1]
                         summary = row.narrow_summary if cols < 78 else row.wide_summary
                         self.assertLessEqual(tui_picker.cell_width(summary), cols - 8)
@@ -514,6 +515,27 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
     def native_from_pty(self, output: bytes) -> dict:
         self.assertIn(b"NATIVE=", output, output.decode(errors="ignore"))
         return json.loads(output.split(b"NATIVE=", 1)[1].splitlines()[0].decode())
+
+    @unittest.skipUnless(shutil.which("fzf"), "fzf is not installed")
+    def test_resize_keeps_quota_query_without_fetching_the_catalog(self):
+        quota = agy_catalog.normalize_quota_payload({"quota": {
+            "gemini-5h": {"remaining_fraction": .86, "reset_in_seconds": 3600},
+        }}, now=time.time())
+        agy_catalog.atomic_write_json(agy_catalog.quota_snapshot_path(self.env()), quota)
+        proc, master = self.spawn_pty([], columns=158, AIPANE_PICKER_NO_SOCKET="1")
+        self.read_until(proc, master, "配额余量".encode())
+        os.write(master, b"86% carbon")
+        self.read_until(proc, master, b"gemini-4-carbon-medium")
+
+        agy_catalog.catalog_cache_path("plan", self.env()).unlink()
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 25, 52, 0, 0))
+        os.killpg(proc.pid, signal.SIGWINCH)
+        self.read_until(proc, master, "Esc 清空 · Enter".encode())
+        os.write(master, b"\r")
+        native = self.native_from_pty(self.read_until(proc, master, b"NATIVE="))
+        self.assertEqual(native["route"], "plan")
+        self.assertIn("gemini-4-carbon-medium", native["args"])
+        self.assertFalse(self.models_log.exists())
 
     def test_subcommand_passthrough_and_explicit_model_skip_picker(self):
         # Subcommand `models` passes straight through to native agy without picker.

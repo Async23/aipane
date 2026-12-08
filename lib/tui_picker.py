@@ -8,7 +8,7 @@ nothing about Claude, Antigravity, Pi, quotas, or model routing.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -30,6 +30,8 @@ MIN_FZF_LINES = 12
 # and internal margin/scrollbar): usable inner width for rows, headers, and footer is
 # `columns - ROW_CHROME_WIDTH` (36 cells at 44 cols, 70 at 78 cols).
 ROW_CHROME_WIDTH = 8
+# FZF_COLUMNS excludes both padded border edges and --padding=0,1.
+FZF_FRAME_WIDTH = 6
 SEARCH_PAD_WIDTH = 320
 
 DEFAULT_EFFORT_SHORT: dict[str, str] = {
@@ -133,6 +135,21 @@ class DynamicBindings:
     flat_empty_hint_narrow: str | tuple[str, str] = DEFAULT_FLAT_EMPTY_NARROW
     flat_active_hint_wide: str = DEFAULT_FLAT_ACTIVE_WIDE
     flat_active_hint_narrow: str | tuple[str, str] = DEFAULT_FLAT_ACTIVE_NARROW
+    render_on_resize: bool = False
+
+
+def picker_columns() -> int:
+    """Get the pane width in the picker process or an fzf action subprocess."""
+    try:
+        columns = os.get_terminal_size(sys.stderr.fileno()).columns
+        if columns > 0:
+            return columns
+    except (OSError, ValueError):
+        pass
+    inner = os.environ.get("FZF_COLUMNS", "")
+    if inner.isdecimal() and int(inner) > 0:
+        return int(inner) + FZF_FRAME_WIDTH
+    return shutil.get_terminal_size().columns
 
 
 def color_enabled(env: Mapping[str, str] | None = None) -> bool:
@@ -255,10 +272,15 @@ def cell_width(text: str) -> int:
     return total
 
 
-def cell(text: str, width: int) -> str:
-    """Truncate (with ellipsis) or right-pad text to exact terminal cell width (ANSI-safe)."""
+def cell(text: str, width: int, *, suffix: str = "") -> str:
+    """Fit text to a terminal cell width, keeping a variant suffix visible when possible."""
     if width <= 0:
         return ""
+    if suffix:
+        suffix_width = cell_width(suffix)
+        if suffix_width < width < cell_width(text) + suffix_width:
+            return cell(text, width - suffix_width) + suffix
+        text += suffix
     visible = cell_width(text)
     if visible <= width:
         return text + " " * (width - visible)
@@ -292,6 +314,42 @@ def cell(text: str, width: int) -> str:
         truncated = "".join(parts) + "…"
     pad = max(0, width - cell_width(truncated))
     return truncated + (" " * pad)
+
+
+def fit_columns(
+    columns: int, *fields: tuple[int, Iterable[str]], compact: bool = False,
+) -> tuple[int, ...]:
+    """Fit aligned columns. Each field supplies a useful minimum and all its visible labels.
+
+    In a tight layout, complete labels in field priority order before growing partial labels.
+    An empty field takes no space or gap. The inactive layout uses its minimum pane width.
+    """
+    if compact:
+        columns = columns if columns < WIDE_THRESHOLD else MIN_FZF_COLUMNS
+    else:
+        columns = max(columns, WIDE_THRESHOLD)
+    lengths = [{cell_width(text) for text in set(labels)} for _, labels in fields]
+    natural = tuple(max(sizes, default=0) for sizes in lengths)
+    gaps = 2 * max(0, sum(bool(sizes) for sizes in lengths) - 1)
+    remaining = max(0, columns - ROW_CHROME_WIDTH - gaps)
+    if sum(natural) <= remaining:
+        return natural
+    widths = []
+    for (minimum, _), wanted in zip(fields, natural):
+        width = min(minimum, wanted, remaining)
+        widths.append(width)
+        remaining -= width
+
+    for index, sizes in enumerate(lengths):
+        current = widths[index]
+        fit = max((size for size in sizes if current < size <= current + remaining), default=current)
+        widths[index] = fit
+        remaining -= fit - current
+    for index, wanted in enumerate(natural):
+        growth = min(remaining, wanted - widths[index])
+        widths[index] += growth
+        remaining -= growth
+    return tuple(widths)
 
 
 def format_effort_bar(
@@ -643,6 +701,8 @@ def _build_dynamic_binds(
     bindings: DynamicBindings,
     page: PickerPage,
     hints: Mapping[str, str],
+    wide_threshold: int,
+    resize_script: str,
 ) -> list[str]:
     helper = " ".join(_sh_quote(part) for part in bindings.helper_command)
     state = _sh_quote(bindings.state_file)
@@ -660,7 +720,7 @@ def _build_dynamic_binds(
     use_socket = bool(bindings.socket_path and bindings.nc_executable)
     sock = _sh_quote(bindings.socket_path) if use_socket else ""
     nc = _sh_quote(bindings.nc_executable) if use_socket else ""
-    footer_fn = _sh_footer_fn(hints, page.wide_threshold)
+    footer_fn = _sh_footer_fn(hints, wide_threshold)
     is_flat_expr = _sh_is_flat_expr(bindings)
     binds: list[str] = []
 
@@ -669,10 +729,11 @@ def _build_dynamic_binds(
             return f"printf 'step\\037%s\\037{delta}\\037%s\\n' {{1}} \"$FZF_POS\" | {nc} -U {sock}"
         return f'{helper} step --state {state} --key {{1}} --delta {delta} --pos "$FZF_POS"'
 
-    def render_cmd(view: str) -> str:
+    def render_cmd(view: str = "") -> str:
         if use_socket:
-            return f"printf 'render\\037{view}\\n' | {nc} -U {sock}"
-        return f"{helper} render --state {state} --view {view}"
+            fields = f"\\037{view}" if view else ""
+            return f"printf 'render{fields}\\n' | {nc} -U {sock}"
+        return f"{helper} render --state {state}" + (f" --view {view}" if view else "")
 
     def sync_query_cmd() -> str:
         if use_socket:
@@ -693,6 +754,14 @@ def _build_dynamic_binds(
         if use_socket:
             return f"printf 'refresh\\n' | {nc} -U {sock}"
         return f"{helper} refresh --state {state}"
+
+    if bindings.render_on_resize:
+        reload_view = _sh_quote(fzf_action("reload-sync", render_cmd()))
+        resize_script += (
+            f'; printf "+%s" {reload_view}; '
+            'if [ "${FZF_POS:-0}" -gt 0 ]; then printf "+pos(%s)" "$FZF_POS"; fi'
+        )
+    binds.append(f"--bind=resize:transform:{resize_script}")
 
     if bindings.allow_step:
         # Unconditional effort stepping on arrows, Shift+arrows, and Ctrl/Alt home-row
@@ -818,7 +887,7 @@ def _build_dynamic_binds(
         hdr_narrow_q = _sh_quote(fzf_action("change-header", page.subtitle_narrow or page.subtitle))
         binds.append(
             f"--bind=ctrl-r:{sync_hdr}+transform:"
-            f'if [ "${{FZF_COLUMNS:-80}}" -ge {page.wide_threshold} ]; then hdr={hdr_wide_q}; else hdr={hdr_narrow_q}; fi; '
+            f'if [ "${{FZF_COLUMNS:-80}}" -ge {wide_threshold} ]; then hdr={hdr_wide_q}; else hdr={hdr_narrow_q}; fi; '
             'if [ -n "$FZF_POS" ]; then '
             f'printf "%s+pos(%s)+%s" {reload_ref_q} "$FZF_POS" "$hdr"; '
             "else "
@@ -962,6 +1031,8 @@ def select_with_fzf(
     bindings: DynamicBindings | None = None,
 ) -> str:
     columns, lines = shutil.get_terminal_size()
+    if bindings is not None and bindings.render_on_resize:
+        columns = picker_columns()
     use_color = color_enabled()
     wide_threshold = page.wide_threshold
     is_wide = columns >= wide_threshold
@@ -988,6 +1059,8 @@ def select_with_fzf(
     else:
         load_bind = f"--bind=load:pos({default_index})+unbind(load)"
 
+    if bindings is not None and bindings.render_on_resize:
+        wide_threshold -= FZF_FRAME_WIDTH
     footer_fn = _sh_footer_fn(hints, wide_threshold)
     is_flat_expr = _sh_is_flat_expr(bindings)
     hdr_wide_q = _sh_quote(fzf_action("change-header", page.subtitle))
@@ -1050,11 +1123,11 @@ def select_with_fzf(
         load_bind,
         "--bind=enter:accept-non-empty,double-click:accept-non-empty,ctrl-c:abort,"
         "ctrl-j:down,ctrl-k:up,ctrl-n:down,ctrl-p:up,tab:down,shift-tab:up,ctrl-u:clear-query",
-        f"--bind=resize:transform:{resize_script}",
     ]
     if bindings is not None:
-        command.extend(_build_dynamic_binds(bindings, page, hints))
+        command.extend(_build_dynamic_binds(bindings, page, hints, wide_threshold, resize_script))
     else:
+        command.append(f"--bind=resize:transform:{resize_script}")
         command.append(f"--bind=change:transform:{footer_fn}_f 0")
         command.append(
             '--bind=esc:transform:if [ -n "$FZF_QUERY" ]; then '
@@ -1174,6 +1247,8 @@ def select(
         raise ValueError(f"没有找到可选择的{page.item_name}")
     executable = shutil.which("fzf")
     columns, lines = shutil.get_terminal_size()
+    if bindings is not None and bindings.render_on_resize:
+        columns = picker_columns()
     if (
         executable
         and sys.stdin.isatty()

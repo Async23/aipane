@@ -785,6 +785,27 @@ class PiLauncherEndToEndTests(unittest.TestCase):
                 self.assertEqual(saved["last_model"], "aiproxy/deepseek-flash")
                 self.assertEqual(saved["thinking_by_model"]["aiproxy/deepseek-flash"], "max")
 
+    @unittest.skipUnless(shutil.which("fzf"), "fzf is not installed")
+    def test_resize_keeps_flat_context_query_and_the_open_catalog(self):
+        proc, master = self.spawn_pty([], columns=158, AIPANE_PICKER_NO_SOCKET="1")
+        _read_until(master, "提供方".encode())
+        os.write(master, b"\x14")
+        _read_until(master, "全部档位".encode())
+        os.write(master, b"272K")
+        _read_until(master, b"6/21")
+
+        # Only Ctrl+R should replace the catalog the picker opened.
+        (self.agent / "models.json").write_text(json.dumps({
+            "providers": {"later": {"models": [{"id": "replacement", "name": "New model"}]}}
+        }), encoding="utf-8")
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 25, 52, 0, 0))
+        os.killpg(proc.pid, signal.SIGWINCH)
+        _read_until(master, "Esc 清空 · Enter 启动".encode())
+        os.write(master, b"\r")
+        rc, out = self._finish_pty(proc, master)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("gpt-6.2-astra", self._extract_native(out)["args"])
+
     def test_pty_auto_expand_thinking_query_esc_cancel_and_ctrl_r_reload(self):
         if not shutil.which("fzf"):
             self.skipTest("fzf not installed")
