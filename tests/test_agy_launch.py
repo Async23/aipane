@@ -831,11 +831,12 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
         # Backdate GCP cache beyond TTL so Ctrl+G switches immediately AND kicks off background refresh.
         env = self.env()
         sig = agy_catalog.binary_signature(self.fake_agy)
+        stale_at = time.time() - 7200.0
         agy_catalog.save_cached_catalog(
             agy_catalog.build_catalog(
                 agy_catalog.parse_models_output(GCP_MODELS_TSV),
                 route="gcp",
-                fetched_at=time.time() - 7200.0,
+                fetched_at=stale_at,
                 binary_sig=sig,
                 source="cache",
             ),
@@ -850,9 +851,13 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
         self.assertEqual(proc.wait(timeout=4), 0)
         self.assertEqual(self.native_from_pty(out)["route"], "gcp")
         deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline and not self.models_log.exists():
+        while time.monotonic() < deadline:
+            refreshed = agy_catalog.load_cached_catalog("gcp", environment=env)
+            if refreshed and refreshed.fetched_at > stale_at:
+                break
             time.sleep(0.05)
-        self.assertTrue(self.models_log.exists(), "stale GCP route switch should trigger background refresh")
+        else:
+            self.fail("stale GCP route switch did not save a refreshed catalog")
         self.assertIn("true", self.models_log.read_text(encoding="utf-8"))
 
     @unittest.skipUnless(shutil.which("fzf"), "fzf is not installed")
