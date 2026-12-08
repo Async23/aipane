@@ -3550,6 +3550,9 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.wait_for_client_count(2)
         for fd in clients:
             self.wait_for_status_text(fd, marker, timeout=2)
+            # Answer primary DA and consume tmux's capability redraw before sampling.
+            os.write(fd, b"\x1b[?1;2c")
+            self.wait_for_status_text(fd, marker, timeout=2)
         self.wait_for_animation_tick_change()
 
         def committed_layout():
