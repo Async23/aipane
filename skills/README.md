@@ -1,6 +1,6 @@
 # aipane Agent Skills
 
-`aipane` 内置的中文 Agent Skills 合集，统一采用 `aipane-*` 命名空间，包含 **1 个终端工作台配套技能**（`aipane-sessions`）与 **7 个可脱离 `aipane` 运行时独立复用的通用工作流技能**（代码与文档治理、零前情对抗评审、第一性原理推演、公开长文改写、Obsidian CLI 操作、Skill 编写规范）。
+`aipane` 内置的中文 Agent Skills 合集，统一采用 `aipane-*` 命名空间，包含 **1 个终端工作台配套技能**（`aipane-sessions`）与 **8 个可脱离 `aipane` 运行时独立复用的通用工作流技能**（代码与文档治理、零前情对抗评审、第一性原理推演、公开长文改写、Obsidian CLI 操作、Skill 编写规范、精简 ER 图交付）。
 
 ## 技能目录
 
@@ -16,6 +16,7 @@
 | 6 | 写作与知识库 | `aipane-article-polish` | 将素材、初稿或内部复盘做“领域移植”深度脱敏，改写为公开独立长文 | 无（纯文档，可独立复用） | [SKILL.md](aipane-article-polish/SKILL.md) |
 | 7 | 写作与知识库 | `aipane-obsidian-cli` | 查搜管理走官方 Obsidian CLI（不占 MCP 上下文），写正文走 Agent 原生文件编辑并回读校验 | 官方 `obsidian` CLI（可独立复用） | [SKILL.md](aipane-obsidian-cli/SKILL.md) |
 | 8 | Skill 编写规范 | `aipane-skill-craft` | 编写、精简与重构 `SKILL.md` 和 `AGENTS.md` 的内容分层与删减测试 | 无（纯文档，可独立复用） | [SKILL.md](aipane-skill-craft/SKILL.md) |
+| 9 | 图表与可视化 | `aipane-er-diagram` | 按真实代码/表结构画精简 ER 图：只画实体与基数、省略字段，手写 SVG 布局渲染 PNG 并读回自检，附基数速查表与 Mermaid 文本版 | 无（纯文档）；渲染需 `rsvg-convert` 或等效 SVG→PNG 渲染器 | [SKILL.md](aipane-er-diagram/SKILL.md) |
 
 ## 安装方式
 
@@ -43,9 +44,9 @@ ln -sfn ~/.aipane/skills/aipane-cold-critique ~/.agents/skills/aipane-cold-criti
 
 ## 边界说明
 
-- **运行时解耦**：除 `aipane-sessions` 依赖本机 `aipane-sessions` CLI 外，其余 7 个技能均不依赖 `aipane` 终端工作台、macOS、zsh 或 tmux，可在任意平台独立安装使用。
+- **运行时解耦**：除 `aipane-sessions` 依赖本机 `aipane-sessions` CLI 外，其余 8 个技能均不依赖 `aipane` 终端工作台、macOS、zsh 或 tmux，可在任意平台独立安装使用。
 - **命名空间**：本目录全部技能统一使用 `aipane-*` 前缀，避免与宿主内置技能或社区同名技能冲突。
-- **触发方式**：除 `aipane-cold-critique` 内置零第三方依赖的 Python 脚本且设为点名触发（`disable-model-invocation: true`，防误调外部模型）外，其余 7 个技能均支持自然语言自触发。
+- **触发方式**：除 `aipane-cold-critique` 内置零第三方依赖的 Python 脚本且设为点名触发（`disable-model-invocation: true`，防误调外部模型）外，其余 8 个技能均支持自然语言自触发。
 - **按需配置**：`aipane-obsidian-cli` 需要在个人 `AGENTS.md` 或调用指令中指定实际 Vault 名称；`aipane-cold-critique` 至少需要配置一个可用后端（默认在执行前展示单轮确认菜单供选择数量/模型/effort，也支持通过 `COLD_CRITIQUE_CHANNELS` 设定预设默认通道），详见各自 `SKILL.md`。
 
 ## 自测
