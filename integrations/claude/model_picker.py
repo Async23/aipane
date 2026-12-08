@@ -25,20 +25,13 @@ import tui_picker
 from tui_picker import cell, cell_width, display_text
 
 
-STANDARD_EFFORT_LEVELS: tuple[str, ...] = (
-    "default",
-    "low",
-    "medium",
-    "high",
-    "xhigh",
-    "max",
-)
+SETTINGS_EFFORT_LEVELS = ("low", "medium", "high", "xhigh")
+NATIVE_EFFORT_LEVELS = (*SETTINGS_EFFORT_LEVELS, "max")
+EFFORT_ENV = "CLAUDE_CODE_EFFORT_LEVEL"
 EFFORT_SHORT_MAP: dict[str, str] = {
     "default": "默认",
-    "minimal": "min",
     "medium": "med",
     "xhigh": "xh",
-    "extra_high": "xh",
 }
 EFFORT_ALIASES: dict[str, str] = {
     "default": "default",
@@ -75,6 +68,7 @@ AUTO_FLAT_TOKENS: tuple[str, ...] = (
     "max",
 )
 SOURCE_LABELS: dict[str, str] = {
+    "env": EFFORT_ENV,
     "cli": "CLI --effort",
     "extra": "--settings",
     "manual": "本次手动",
@@ -88,7 +82,7 @@ SOURCE_LABELS: dict[str, str] = {
 
 BORDER_LABEL_MODEL = " Claude Code · 选择模型 "
 BORDER_LABEL_FLAT = " Claude Code · 全部档位 "
-GHOST_TEXT = "名称或档位，如 kimi max"
+GHOST_TEXT = "模型名，或模型名加档位"
 
 EMPTY_HINT_WIDE = "↑/↓ 选 · ←/→ 调档 · Ctrl+T 展开 · Enter 启动 · Esc 取消"
 EMPTY_HINT_NARROW = "↑/↓ 选 · ←/→ 调档 · Enter · Esc"
@@ -107,6 +101,7 @@ class ModelSelection:
     effort_source: str = "auto"
     explicit_effort: bool = False
     base_effort: str = "default"
+    levels: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -142,45 +137,50 @@ def compact_tokens(value: int) -> str:
 def canonical_effort(value: object) -> str | None:
     if not isinstance(value, str):
         return None
-    cleaned = value.strip()
-    if not cleaned:
-        return None
-    lowered = cleaned.casefold()
-    return EFFORT_ALIASES.get(lowered, lowered)
+    level = value.strip().casefold()
+    if level in ("default", "auto", "unset"):
+        return "default"
+    return level if level in NATIVE_EFFORT_LEVELS else None
+
+
+def cli_requests_ultracode(value: str | None) -> bool:
+    return value is not None and value.strip().casefold() == "ultracode"
 
 
 def model_effort_levels(route: Mapping[str, Any]) -> tuple[str, ...]:
     raw = route.get("effort_levels")
-    if raw is None:
-        return STANDARD_EFFORT_LEVELS
     if not isinstance(raw, (list, tuple)):
-        return STANDARD_EFFORT_LEVELS
-    levels: list[str] = []
-    for item in raw:
-        canon = canonical_effort(item)
-        if canon and canon not in levels:
-            levels.append(canon)
-    if not levels:
+        default = canonical_effort(route.get("default_effort"))
+        return ("default", default) if default in NATIVE_EFFORT_LEVELS else ("default",)
+    declared = {canonical_effort(item) for item in raw}
+    declared.discard(None)
+    if not declared:
         return ()
-    if "default" not in levels:
-        levels.insert(0, "default")
-    return tuple(levels)
+    return ("default", *(level for level in NATIVE_EFFORT_LEVELS if level in declared))
 
 
-def _extract_effort_from_settings(
-    data: Mapping[str, Any] | None,
-    model: str,
-) -> tuple[bool, str | None]:
-    """Return (explicitly_present, canonical_level_or_None) for model in settings/extra."""
-    if not isinstance(data, Mapping):
-        return False, None
+def model_settings(data: Mapping[str, Any], model: str) -> Mapping[str, Any]:
     per_model = data.get("modelSettings")
     selected = per_model.get(model) if isinstance(per_model, Mapping) else None
-    if isinstance(selected, Mapping) and "effortLevel" in selected:
-        return True, canonical_effort(selected.get("effortLevel"))
-    if "effortLevel" in data:
-        return True, canonical_effort(data.get("effortLevel"))
-    return False, None
+    return selected if isinstance(selected, Mapping) else {}
+
+
+def settings_effort(data: Mapping[str, Any] | None, model: str, levels: tuple[str, ...]) -> str | None:
+    if not isinstance(data, Mapping):
+        return None
+    for scope in (model_settings(data, model), data):
+        level = canonical_effort(scope.get("effortLevel"))
+        if level in levels:
+            return level
+    return None
+
+
+def configured_effort_env(settings: Mapping[str, Any] | None, extra: Mapping[str, Any] | None) -> object:
+    for data in (extra, settings):
+        env = data.get("env") if isinstance(data, Mapping) else None
+        if isinstance(env, Mapping) and EFFORT_ENV in env:
+            return env[EFFORT_ENV]
+    return os.environ.get(EFFORT_ENV)
 
 
 def resolve_model_effort(
@@ -195,31 +195,30 @@ def resolve_model_effort(
     is_resume: bool = False,
 ) -> tuple[tuple[str, ...], str, str, str]:
     """Resolve (levels, initial_effort, initial_source, base_effort) for a model."""
-    levels = list(model_effort_levels(route))
+    levels = model_effort_levels(route)
     if not levels:
         return (), "", "fixed", "default"
 
-    raw_route_default = route.get("default_effort")
-    if raw_route_default is not None and not isinstance(raw_route_default, str):
-        raise ValueError(f"{model} 的 default_effort 必须是 --effort 接受的档位名称")
-    route_default = canonical_effort(raw_route_default)
+    route_default = canonical_effort(route.get("default_effort"))
+    settings_level = settings_effort(settings, model, levels)
 
-    _, settings_level = _extract_effort_from_settings(settings, model)
-
-    if route_default is not None:
+    if route_default in levels:
         base_effort, base_source = route_default, "route"
     elif settings_level is not None:
         base_effort, base_source = settings_level, "settings"
     else:
         base_effort, base_source = "default", "auto"
 
-    extra_present, extra_level = _extract_effort_from_settings(extra, model)
-    cli_canon = canonical_effort(cli_effort)
+    extra_level = settings_effort(extra, model, levels)
+    env_level = canonical_effort(configured_effort_env(settings, extra))
+    cli_canon = "xhigh" if cli_requests_ultracode(cli_effort) else canonical_effort(cli_effort)
 
-    if cli_canon is not None:
+    if env_level in levels:
+        initial, source = env_level, "env"
+    elif cli_canon in levels:
         initial, source = cli_canon, "cli"
-    elif extra_present:
-        initial, source = (extra_level or "default"), "extra"
+    elif extra_level is not None:
+        initial, source = extra_level, "extra"
     elif is_resume:
         initial, source = "default", "resume"
     else:
@@ -230,11 +229,7 @@ def resolve_model_effort(
         else:
             initial, source = base_effort, base_source
 
-    if initial and initial not in levels:
-        levels.append(initial)
-    if base_effort and base_effort not in levels:
-        levels.append(base_effort)
-    return tuple(levels), initial, source, base_effort
+    return levels, initial, source, base_effort
 
 
 def _build_entries(
@@ -432,11 +427,11 @@ class ClaudePickerSession:
                 "恢复会话（推理默认跟随原会话）· Ctrl+T 展开",
                 "恢复会话 · Ctrl+T 展开",
             )
-        if self.cli_effort:
-            shown = display_text(self.cli_effort)
+        shown = next((entry.initial_effort for entry in self.entries if entry.initial_source == "cli"), None)
+        if shown:
             return (
-                f"已指定 --effort {shown}（←/→ 可改）· Ctrl+T 展开",
-                f"预置 {shown} · Ctrl+T 展开",
+                f"支持 {shown} 的模型已预选该档 · Ctrl+T 展开",
+                f"支持时预选 {shown} · Ctrl+T 展开",
             )
         return ("确认即启动 · Ctrl+T 展开全部档位", "Ctrl+T 展开档位")
 
@@ -461,6 +456,8 @@ class ClaudePickerSession:
             pill = tui_picker.style_accent(f"[{_effort_display_token(level)}]", color=use_color)
             if level == "default":
                 note = "跟随会话默认档位" if self.is_resume else "不传 --effort，由 Claude Code 决定"
+            elif level == entry.initial_effort and "xhigh" in entry.levels and cli_requests_ultracode(self.cli_effort):
+                note = "保留 --effort ultracode"
             else:
                 note = f"启动传入 --effort {level}"
             line2 = f"推理 {pill} {tui_picker.style_dim('· ' + note, color=use_color)}"
@@ -863,43 +860,28 @@ class ClaudePickerSession:
         return None
 
     def resolve_selection(self, selected_key: str) -> ModelSelection:
-        if selected_key.startswith("v:"):
-            parts = selected_key.split(":", 2)
-            if len(parts) == 3 and parts[1].isdecimal():
-                entry = self.by_index.get(int(parts[1]))
-                if entry is not None:
-                    chosen = parts[2]
-                    if not entry.levels:
-                        return ModelSelection(
-                            model=entry.model,
-                            effort=None,
-                            effort_source="fixed",
-                            explicit_effort=False,
-                            base_effort=entry.base_effort,
-                        )
-                    explicit = chosen != entry.initial_effort
-                    source = "manual" if explicit else entry.initial_source
-                    return ModelSelection(
-                        model=entry.model,
-                        effort=None if chosen in ("", "default") else chosen,
-                        effort_source=source,
-                        explicit_effort=explicit,
-                        base_effort=entry.base_effort,
-                    )
-        if selected_key.startswith("m:") and selected_key[2:].isdecimal():
-            entry = self.by_index.get(int(selected_key[2:]))
-            if entry is not None:
-                chosen = self.active_efforts.get(entry.model, entry.initial_effort)
-                explicit = entry.model in self.stepped_models
-                source = "manual" if explicit else entry.initial_source
-                return ModelSelection(
-                    model=entry.model,
-                    effort=None if chosen in ("", "default") else chosen,
-                    effort_source=source,
-                    explicit_effort=explicit,
-                    base_effort=entry.base_effort,
-                )
-        raise ValueError("模型选择器没有返回有效选项")
+        parts = selected_key.split(":", 2)
+        entry = self.by_index.get(int(parts[1])) if len(parts) >= 2 and parts[1].isdecimal() else None
+        if entry is None:
+            raise ValueError("模型选择器没有返回有效选项")
+        if parts[0] == "v" and len(parts) == 3:
+            chosen = parts[2]
+            explicit = chosen != entry.initial_effort
+        elif parts[0] == "m" and len(parts) == 2:
+            chosen = self.active_efforts.get(entry.model, entry.initial_effort)
+            explicit = entry.model in self.stepped_models
+        else:
+            raise ValueError("模型选择器没有返回有效选项")
+        if chosen not in (entry.levels or ("",)):
+            raise ValueError(f"{entry.model} 没有可选档位 {chosen!r}")
+        return ModelSelection(
+            model=entry.model,
+            levels=entry.levels,
+            effort=chosen if chosen in NATIVE_EFFORT_LEVELS else None,
+            effort_source="manual" if explicit else entry.initial_source,
+            explicit_effort=explicit,
+            base_effort=entry.base_effort,
+        )
 
 
 def picker_records(
@@ -945,7 +927,7 @@ def select_with_text(
     selected_key = tui_picker.select_with_text(
         session.build_page("model"),
         text_resolver=session.resolve_text_input,
-        extra_prompt="可加档位如 kimi max",
+        extra_prompt="可输入「序号 档位」",
     )
     return session.resolve_selection(selected_key).model
 
@@ -1029,7 +1011,7 @@ def select_model_and_effort(
                 page,
                 bindings=bindings,
                 text_resolver=session.resolve_text_input,
-                extra_text_prompt="可加档位如 kimi max",
+                extra_text_prompt="可输入「序号 档位」",
             )
             if not server.socket_path:
                 session.reload_mutable_state()

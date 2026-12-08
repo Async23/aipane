@@ -255,7 +255,7 @@ class PiCatalogUnitTests(unittest.TestCase):
                 ],
             )
             by_key = cat.by_key()
-            self.assertEqual(by_key["aiproxy/gpt-6.2-astra"].thinking_levels, ("minimal", "low", "medium", "high", "xhigh", "max"))
+            self.assertEqual(by_key["aiproxy/gpt-6.2-astra"].thinking_levels, ("low", "medium", "high", "xhigh", "max"))
             self.assertEqual(by_key["aiproxy/gpt-6.2-astra"].default_thinking, "max")
             self.assertEqual(by_key["aiproxy/gpt-6.2-astra"].billing_source, "OpenAI Codex 订阅")
             self.assertEqual(by_key["aiproxy/deepseek-flash"].thinking_levels, ("low", "high", "max"))
@@ -278,6 +278,45 @@ class PiCatalogUnitTests(unittest.TestCase):
         self.assertEqual(pi_launch.clamp_thinking_level(("high", "max"), "low"), "high")
         self.assertEqual(pi_launch.clamp_thinking_level(("off", "low", "high", "max"), "none"), "off")
         self.assertEqual(pi_launch.clamp_thinking_level((), "max"), "")
+
+    def test_grouped_and_flat_offer_only_distinct_declared_efforts(self):
+        definitions = [
+            {"id": "grouped", "thinkingLevelMap": {"off": "none", "minimal": "high", "low": "low", "high": "high"}},
+            {"id": "implicit", "thinkingLevelMap": {"minimal": "low"}},
+            {"id": "distinct", "thinkingLevelMap": {"minimal": "light", "low": "low", "high": "light"}},
+            {"id": "native"},
+            {"id": "blocked", "thinkingLevelMap": {"off": None, "low": None}},
+            {"id": "switch", "compat": {"thinkingFormat": "deepseek"}, "thinkingLevelMap": {"high": "high"}},
+            {"id": "same", "thinkingLevelMap": {"off": "low", "low": "low"}},
+            {"id": "disabled", "thinkingLevelMap": {"off": "none", "minimal": "none"}},
+            {"id": "toggle", "compat": {"thinkingFormat": "deepseek"}, "thinkingLevelMap": {"off": "low", "low": "low"}},
+        ]
+        with tempfile.TemporaryDirectory() as raw:
+            agent = Path(raw)
+            provider = {"api": "openai-completions", "models": [{"reasoning": True, **d} for d in definitions]}
+            (agent / "models.json").write_text(json.dumps({"providers": {"demo": provider}}))
+            (agent / "settings.json").write_text(json.dumps({
+                "defaultThinkingLevel": "minimal", "modelThinkingLevels": {"demo/switch": "high"},
+            }))
+            catalog = pi_launch.load_pi_catalog(agent, environment={"AIPANE_PI_BILLING_METADATA": ""})
+        options = dict(default_key="demo/grouped", thinking_by_model={}, columns=158, color=False)
+        grouped = pi_launch.build_picker_page(catalog, view="model", **options)
+        flat = pi_launch.build_picker_page(catalog, view="flat", **options)
+        rows = {r.key.removeprefix("model:"): r for r in grouped.rows}
+        self.assertIn("off · low · [HIGH]", rows["demo/grouped"].wide_summary)
+        self.assertIn("固定 (low)", rows["demo/implicit"].wide_summary)
+        self.assertIn("[MIN] · low", rows["demo/distinct"].wide_summary)
+        self.assertIn("off · [HIGH]", rows["demo/switch"].wide_summary)
+        for key in ("demo/native", "demo/blocked"):
+            self.assertIn("原生默认", rows[key].wide_summary)
+            self.assertIn("原生默认", next(r.details for r in flat.rows if r.key == f"variant:{key}:"))
+        self.assertEqual(
+            [r.key.removeprefix("variant:demo/") for r in flat.rows],
+            ["grouped:off", "grouped:low", "grouped:high", "implicit:low", "distinct:minimal",
+             "distinct:low", "native:", "blocked:", "switch:off", "switch:high", "same:low",
+             "disabled:off", "toggle:off", "toggle:low"],
+        )
+        self.assertEqual(flat.rows[flat.default_index - 1].key, "variant:demo/grouped:high")
 
     def test_parse_args_handles_subcommands_short_m_and_initial_prompt(self):
         p_sub = pi_launch.parse_args(["auth", "check"])
@@ -792,7 +831,7 @@ class PiLauncherEndToEndTests(unittest.TestCase):
         os.write(master, b"\x14")
         _read_until(master, "全部档位".encode())
         os.write(master, b"272K")
-        _read_until(master, b"6/21")
+        _read_until(master, b"5/20")
 
         # Only Ctrl+R should replace the catalog the picker opened.
         (self.agent / "models.json").write_text(json.dumps({
@@ -876,6 +915,94 @@ class PiLauncherEndToEndTests(unittest.TestCase):
         rc, out = self._finish_pty(proc, master)
         self.assertEqual(rc, 0, out)
         return self._extract_native(out)
+
+    def test_legacy_thinking_preferences_launch_equivalent_tokens_and_native_defaults(self):
+        models = [
+            {"id": "shared", "thinkingLevelMap": {"off": "none", "minimal": "high", "low": "low", "high": "high"}},
+            {"id": "translated", "thinkingLevelMap": {"minimal": "max", "low": "low", "high": "high", "max": None}},
+            {"id": "native"},
+        ]
+        (self.agent / "models.json").write_text(json.dumps({"providers": {"demo": {
+            "api": "openai-completions", "models": [{"reasoning": True, **model} for model in models],
+        }}}))
+        settings = {
+            "defaultProvider": "demo", "defaultModel": "shared", "defaultThinkingLevel": "high",
+            "enabledModels": ["demo/shared", "demo/translated:max", "demo/native"],
+        }
+        (self.agent / "settings.json").write_text(json.dumps(settings))
+        state_path = self.state / "pi/picker-state.json"
+        state_path.parent.mkdir(parents=True, exist_ok=True)
+        state = {
+            "version": 1, "last_model": "demo/shared", "thinking_by_model": {"demo/shared": "minimal"},
+            "last_seen_settings_model": "demo/shared", "last_seen_settings_thinking": "high",
+        }
+        state_path.write_text(json.dumps(state))
+
+        def launch_model(model="shared", args=(), line=b"\n"):
+            result = self._run_text_pty(list(args), line, AIPANE_PI_DEFAULT_MODEL=f"demo/{model}")
+            return result["args"]
+
+        base = ["--provider", "demo", "--model"]
+        self.assertEqual(launch_model(), [*base, "shared", "--thinking", "high"])
+        self.assertEqual(launch_model("translated"), [*base, "translated", "--thinking", "minimal"])
+
+        # A spelling-only config change must preserve a different remembered effort.
+        state["last_seen_settings_thinking"] = "minimal"
+        state["thinking_by_model"]["demo/shared"] = "low"
+        state_path.write_text(json.dumps(state))
+        self.assertEqual(launch_model(), [*base, "shared", "--thinking", "low"])
+        self.assertEqual(launch_model(args=["--thinking", "minimal"]), [*base, "shared", "--thinking", "high"])
+        self.assertEqual(json.loads(state_path.read_text())["thinking_by_model"]["demo/shared"], "low")
+        self.assertEqual(launch_model(line=b"shared minimal\n"), [*base, "shared", "--thinking", "high"])
+        self.assertEqual(launch_model("translated", ["--thinking", "max"]), [*base, "translated", "--thinking", "minimal"])
+        self.assertEqual(launch_model(args=["--thinking", "off"]), [*base, "shared", "--thinking", "off"])
+        self.assertEqual(launch_model("native", ["--thinking", "high"]), [*base, "native"])
+
+        direct = self.run_direct(["--model", "demo/shared", "--thinking", "minimal"])
+        self.assertEqual(direct["args"], ["--model", "demo/shared", "--thinking", "minimal"])
+
+    def test_encoder_without_effort_and_binary_controls_in_both_views_and_launch(self):
+        declared = {"off": "none", "minimal": None, "low": "low", "medium": None, "high": "high"}
+        models = [
+            {"id": "ignored", "compat": {"supportsReasoningEffort": False}},
+            {"id": "binary", "compat": {"thinkingFormat": "qwen-chat-template"}},
+            {"id": "plain-binary", "thinkingLevelMap": {**declared, "low": "high"}},
+            {"id": "native-switch", "compat": {"thinkingFormat": "qwen-chat-template"}, "thinkingLevelMap": {}},
+            {"id": "budget", "compat": {"thinkingFormat": "qwen-chat-template", "thinkingTokenBudgetField": "thinking_budget"},
+             "thinkingLevelMap": {**declared, "low": "high"}},
+            {"id": "router", "compat": {"thinkingFormat": "openrouter", "supportsReasoningEffort": False}},
+        ]
+        provider = {"api": "openai-completions", "models": [
+            {"reasoning": True, "thinkingLevelMap": declared, **model} for model in models
+        ]}
+        (self.agent / "models.json").write_text(json.dumps({"providers": {"demo": provider}}))
+        (self.agent / "settings.json").write_text(json.dumps({"defaultThinkingLevel": "high"}))
+        catalog = pi_launch.load_pi_catalog(self.agent, environment={"AIPANE_PI_BILLING_METADATA": ""})
+        options = dict(default_key="demo/binary", thinking_by_model={}, columns=158, color=False)
+        flat = pi_launch.build_picker_page(catalog, view="flat", **options)
+        grouped = pi_launch.build_picker_page(catalog, view="model", **options)
+        self.assertEqual([r.plain_label for r in flat.rows], [
+            "ignored (原生默认)", "binary (off)", "binary (on)", "plain-binary (off)", "plain-binary (on)",
+            "native-switch (off)", "native-switch (on)", "budget (off)", "budget (low)", "budget (high)",
+            "router (off)", "router (low)", "router (high)",
+        ])
+        self.assertIn("原生默认", grouped.rows[0].wide_summary)
+        for row in grouped.rows[1:4]:
+            self.assertIn("off · [ON]", row.wide_summary)
+            self.assertIn("off / on", row.details)
+        for model, level, expected in (
+            ("ignored", "high", []),
+            ("binary", "high", ["--thinking", "low"]),
+            ("binary", "off", ["--thinking", "off"]),
+            ("plain-binary", "low", ["--thinking", "high"]),
+            ("native-switch", "high", ["--thinking", "medium"]),
+            ("budget", "low", ["--thinking", "low"]),
+        ):
+            with self.subTest(model=model, level=level):
+                native = self._run_text_pty(["--thinking", level], b"\n", AIPANE_PI_DEFAULT_MODEL=f"demo/{model}")
+                self.assertEqual(native["args"], ["--provider", "demo", "--model", model, *expected])
+        native = self._run_text_pty([], b"plain-binary on\n")
+        self.assertEqual(native["args"], ["--provider", "demo", "--model", "plain-binary", "--thinking", "high"])
 
     def test_three_way_reconciliation_session_recovery_and_thinking_lock(self):
         # 1. Text fallback in a dumb PTY: pick grok xh and confirm memory persists.

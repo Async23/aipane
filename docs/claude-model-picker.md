@@ -66,25 +66,39 @@ export AIPANE_CLAUDE_LAUNCH_CMD="$HOME/.local/bin/claude-window --dangerously-sk
 `model-routing.json` 的 `models` 为每个 ID 提供 `context_tokens` 和可选的
 `billing_source`。启动器只展示同时出现在这两处的模型。配置与认证信息保留在本机。
 
+如果默认路由使用 CLIProxyAPI，可在 `model-routing.json` 顶层设置
+`"effort_catalog": "cliproxyapi"`。打开菜单时，启动器使用当前配置的
+`ANTHROPIC_BASE_URL` 和认证信息读取一次 `GET /muse-code/models`，按完整模型 ID
+读取该路由支持的档位。显式填写的 `effort_levels` 优先。命名提供方使用各自的路由配置。
+网关离线或缺少某个模型时，该模型沿用本地路由声明或原生默认档位。
+
 启动时会设置该模型的上下文容量，会话内的模型菜单只显示同一提供方、同一容量的模型。
 自动恢复标记与恢复执行器的配合见 [恢复运行规则](recovery-runtime.md)。
 
-要给某个模型设置默认推理档位，可在它的 `model-routing.json` 条目中加入
-`"default_effort": "max"`。如需限制或关闭某模型在菜单中的可选档位，可配置可选字段
-`"effort_levels": ["low", "medium", "high"]`（设为空数组 `[]` 表示固定档位、不可调档）。
+在模型的 `model-routing.json` 条目中，用 `effort_levels` 声明该路由实际支持的档位，
+例如 `"effort_levels": ["low", "high"]`。菜单提供「默认」和列表里 Claude Code 能传入的档位。
+空数组 `[]` 表示固定档位。缺少能力信息时，菜单提供「默认」，如果此路由配置了有效的
+`default_effort`，还会提供这一档。显式列表优先于路由默认值，例如上述路由会忽略
+`"default_effort": "max"`。
 
-启动菜单中每个模型的初始推理档位按以下优先级确定：
+启动菜单在模型可用的档位中，依次采用下列来源的首个有效值。同一配置文件先检查指定模型，
+再检查顶层设置。
 
-1. 启动命令显式传入的 `--effort`（在菜单中再次调整时会替换原参数，不重复传入；未调整则视为单次生效，不覆盖菜单记忆）。
-2. `--settings` 中适用于该模型的 `modelSettings.<模型>.effortLevel` 或顶层 `effortLevel`。
-3. 新建会话时，`model-picker-state.json` 中对该模型保存且未发生配置漂移的手动档位记忆。
-4. 新建会话时，`model-routing.json` 的 `default_effort`（未调档且选定该模型时会传入 `--effort <档位>`）。
-5. `settings.json` 的 `modelSettings.<模型>.effortLevel` 或顶层 `effortLevel`（仅展示其生效档位，未在菜单中修改时不重复传入 `--effort`）。
-6. 其余情况为 `默认`（不传 `--effort`，由 Claude Code 决定）。
+1. 环境变量 `CLAUDE_CODE_EFFORT_LEVEL`，包括配置文件 `env` 中的值。
+2. 启动命令的 `--effort`，仅对本次启动生效。
+3. `--settings` 中的 `modelSettings.<模型>.effortLevel` 或顶层 `effortLevel`。
+4. 新建会话时，`model-picker-state.json` 中与当前基础默认档位匹配的手动选择。
+5. 新建会话时，路由的 `default_effort`。
+6. 用户 `settings.json` 的 `modelSettings.<模型>.effortLevel` 或顶层 `effortLevel`。
+7. 其余情况由 Claude Code 使用当前会话或模型的默认档位。
 
-用 `--resume` 或 `--continue` 恢复会话时，菜单默认将档位设为 `默认`（跟随原会话）且不传 `--effort`；
-若在菜单中主动按 `←`/`→` 或展开档位覆盖，仅对本次恢复生效，不改写新建会话的档位记忆。
-会话内仍可用 `/effort` 调整；Claude Code 只在当前会话保留通过 `/effort` 选择的 `max`。[Claude Code 推理档位说明](https://code.claude.com/docs/en/model-config#adjust-effort-level)
+显式传入 `--effort ultracode` 时，支持 `xhigh` 的模型会预选 `xhigh`。确认该档位会保留
+Ultracode 开关，手动改档后按菜单选择启动。
+
+用 `--resume` 或 `--continue` 恢复会话时，菜单默认跟随原会话。环境变量、启动参数、附加设置
+和菜单里的手动选择仍对本次恢复生效，新建会话的档位记忆会保留。对于固定路由，或选用「默认」
+却会被已有设置强制指定具体档位时，启动器为本次进程设置 `CLAUDE_CODE_EFFORT_LEVEL=auto`。
+它让 Claude Code 省略具体档位，且在本次会话中优先于 `/effort`。[Claude Code 推理档位说明](https://code.claude.com/docs/en/model-config#send-no-effort-level)
 
 ### Google Vertex AI
 

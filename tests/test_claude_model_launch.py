@@ -29,6 +29,7 @@ settings = args[args.index('--settings') + 1]
 overlay = json.loads(settings if settings.startswith('{') else Path(settings).read_text())
 print('NATIVE=' + json.dumps({'args': args, 'overlay': overlay,
       'provider_flag': os.environ.get('CLAUDE_CODE_USE_VERTEX'),
+      'effort_env': os.environ.get('CLAUDE_CODE_EFFORT_LEVEL'),
       'automatic_marker': os.environ.get('AIPANE_AUTO_RESUME')}), flush=True)
 """
 
@@ -50,9 +51,11 @@ class ModelLauncherTests(unittest.TestCase):
         (self.config / "settings.json").write_text(json.dumps({
             "model": "grok-fast", "env": {}, "modelPicker": {"options": choices},
         }))
+        levels = ["low", "medium", "high", "xhigh", "max"]
         (self.config / "model-routing.json").write_text(json.dumps({"models": {
-            "kimi-k3": {"context_tokens": 1048576, "billing_source": "Kimi", "default_effort": "max"},
-            "grok-fast": {"context_tokens": 500000, "billing_source": "Grok"},
+            "kimi-k3": {"context_tokens": 1048576, "billing_source": "Kimi",
+                        "default_effort": "max", "effort_levels": levels},
+            "grok-fast": {"context_tokens": 500000, "billing_source": "Grok", "effort_levels": levels},
         }}))
         native = self.home / ".local/bin/claude"
         native.parent.mkdir(parents=True)
@@ -614,6 +617,115 @@ class ModelLauncherTests(unittest.TestCase):
         _, cleared = self.pick("1 default\r", args=["--effort", "low"])
         args = cleared["args"]
         self.assertFalse(any(arg == "--effort" or arg.startswith("--effort=") for arg in args))
+
+    def test_ultracode_uses_xhigh_only_on_a_supported_unchanged_pick(self):
+        routing_path = self.config / "model-routing.json"
+        routing = json.loads(routing_path.read_text())
+        routing["models"]["grok-fast"]["effort_levels"] = ["low", "high"]
+        routing_path.write_text(json.dumps(routing))
+
+        _, unchanged = self.pick("1 xh\r", args=["--effort=ultracode"])
+        self.assertIn("--effort=ultracode", unchanged["args"])
+        self.assertEqual(json.loads(self.state().read_text()), {"last_model": "kimi-k3"})
+        _, manual = self.pick("1 high\r", args=["--effort", "ultracode"])
+        self.assertEqual(manual["args"][:2], ["--effort", "high"])
+        self.assertNotIn("ultracode", manual["args"])
+        _, unsupported = self.pick("2\r", args=["--effort", "ultracode"])
+        self.assertNotIn("--effort", unsupported["args"])
+        self.assertNotIn("ultracode", unsupported["args"])
+
+    def test_picker_skips_unsupported_overrides_and_keeps_other_model_settings(self):
+        routing_path = self.config / "model-routing.json"
+        routing = json.loads(routing_path.read_text())
+        routing["models"]["kimi-k3"]["effort_levels"] = ["low", "high"]
+        routing_path.write_text(json.dumps(routing))
+        self.state().write_text(json.dumps({"effort_by_model": {"kimi-k3": "medium"},
+                                            "base_effort_by_model": {"kimi-k3": "default"}}))
+        extra = {"effortLevel": "low", "modelSettings": {
+            "kimi-k3": {"effortLevel": "xhigh", "autoCompactWindow": 120000},
+            "grok-fast": {"effortLevel": "xhigh"},
+        }}
+        _, native = self.pick("1\r", args=["--effort", "max", "--settings", json.dumps(extra)])
+        self.assertNotIn("--effort", native["args"])
+        self.assertEqual(native["overlay"]["effortLevel"], "low")
+        model_settings = native["overlay"]["modelSettings"]
+        self.assertEqual(model_settings["kimi-k3"], {"autoCompactWindow": 120000})
+        self.assertEqual(model_settings["grok-fast"], extra["modelSettings"]["grok-fast"])
+
+        _, native = self.pick("1\r", args=["--effort", "max", "--effort=high"])
+        self.assertNotIn("max", native["args"])
+        self.assertTrue("--effort=high" in native["args"] or "--effort" in native["args"])
+        _, stale = self.pick("1\r")
+        self.assertNotIn("--effort", stale["args"])
+
+    def test_picker_masks_disk_settings_when_default_or_fixed_would_reuse_a_concrete_effort(self):
+        routing_path = self.config / "model-routing.json"
+        routing = json.loads(routing_path.read_text())
+        routing["models"]["grok-fast"]["effort_levels"] = []
+        routing["models"]["kimi-k3"]["effort_levels"] = ["low", "high"]
+        routing_path.write_text(json.dumps(routing))
+        settings_path = self.config / "settings.json"
+        settings = json.loads(settings_path.read_text())
+        settings.update({"effortLevel": "medium", "modelSettings": {"kimi-k3": {"effortLevel": "high"}}})
+        settings_path.write_text(json.dumps(settings))
+
+        for choice in ("1 default\r", "2\r"):
+            with self.subTest(choice=choice):
+                _, native = self.pick(choice, args=["--settings", '{"effortLevel":"xhigh"}'])
+                self.assertNotIn("--effort", native["args"])
+                self.assertNotIn("effortLevel", native["overlay"])
+                self.assertEqual(native["overlay"]["env"]["CLAUDE_CODE_EFFORT_LEVEL"], "auto")
+        self.assertEqual(json.loads(settings_path.read_text()), settings)
+
+    def test_global_flag_setting_precedes_a_conflicting_saved_model_level(self):
+        routing_path = self.config / "model-routing.json"
+        routing = json.loads(routing_path.read_text())
+        routing["models"]["grok-fast"]["effort_levels"] = ["low", "high"]
+        routing_path.write_text(json.dumps(routing))
+        settings_path = self.config / "settings.json"
+        settings = json.loads(settings_path.read_text())
+        settings["effortLevel"] = "low"
+        settings["modelSettings"] = {"grok-fast": {"effortLevel": "xhigh"}}
+        settings_path.write_text(json.dumps(settings))
+
+        _, disk_only = self.pick("2\r")
+        self.assertEqual(disk_only["args"][:2], ["--effort", "low"])
+        _, global_override = self.pick("2\r", args=["--settings", '{"effortLevel":"low"}'])
+        self.assertNotIn("--effort", global_override["args"])
+        self.assertEqual(global_override["overlay"]["effortLevel"], "low")
+        per_model = {"modelSettings": {"grok-fast": {"effortLevel": "low"}}}
+        _, model_override = self.pick("2\r", args=["--settings", json.dumps(per_model)])
+        self.assertNotIn("--effort", model_override["args"])
+        self.assertEqual(model_override["overlay"]["modelSettings"], per_model["modelSettings"])
+
+    def test_explicit_noninteractive_effort_passes_through(self):
+        result = subprocess.run([sys.executable, str(SCRIPT), "-p", "--effort=custom"],
+                                env=self.environment(inherited_model=""), cwd=self.home,
+                                text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        native = self.native_data(result.stdout.encode())
+        self.assertIn("--effort=custom", native["args"])
+
+    def test_picker_resolves_the_native_effort_environment_for_the_selected_model(self):
+        routing_path = self.config / "model-routing.json"
+        routing = json.loads(routing_path.read_text())
+        routing["models"]["grok-fast"]["effort_levels"] = ["low", "high"]
+        routing_path.write_text(json.dumps(routing))
+        key = "CLAUDE_CODE_EFFORT_LEVEL"
+        settings_path = self.config / "settings.json"
+        settings = json.loads(settings_path.read_text())
+        settings["env"][key] = "high"
+        settings_path.write_text(json.dumps(settings))
+
+        _, preferred = self.pick("2\r", args=["--effort=low"])
+        self.assertEqual(preferred["effort_env"], "high")
+        self.assertNotIn("--effort=low", preferred["args"])
+        for choice, overrides in (("2 low\r", {}), ("2\r", {"env": {key: "max"}})):
+            with self.subTest(choice=choice):
+                _, picked = self.pick(choice, args=["--effort", "low", "--settings", json.dumps(overrides)])
+                self.assertEqual(picked["args"][:2], ["--effort", "low"])
+                self.assertEqual(picked["overlay"]["env"][key], "")
+                self.assertEqual(picked["effort_env"], "")
 
     def test_settings_json_effort_only_emits_cli_flag_when_stepped(self):
         settings_path = self.config / "settings.json"

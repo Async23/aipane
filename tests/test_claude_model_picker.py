@@ -27,11 +27,13 @@ OPTIONS = [
     {"model": "grok-fast", "label": "Grok Fast"},
     {"model": "j-k-special", "label": "J/K Special"},
 ]
+TEST_LEVELS = ["low", "medium", "high", "xhigh", "max"]
 MODELS = {
-    "gpt-sol": {"context_tokens": 500_000, "billing_source": "OpenAI Codex 订阅"},
-    "kimi-pro": {"context_tokens": 1_048_576, "billing_source": "Kimi Code 额度", "default_effort": "max"},
-    "grok-fast": {"context_tokens": 500_000, "billing_source": "Grok Build 额度"},
-    "j-k-special": {"context_tokens": 500_000, "billing_source": "测试"},
+    "gpt-sol": {"context_tokens": 500_000, "billing_source": "OpenAI Codex 订阅", "effort_levels": TEST_LEVELS},
+    "kimi-pro": {"context_tokens": 1_048_576, "billing_source": "Kimi Code 额度",
+                 "default_effort": "max", "effort_levels": TEST_LEVELS},
+    "grok-fast": {"context_tokens": 500_000, "billing_source": "Grok Build 额度", "effort_levels": TEST_LEVELS},
+    "j-k-special": {"context_tokens": 500_000, "billing_source": "测试", "effort_levels": TEST_LEVELS},
 }
 HARNESS = """
 import json, sys
@@ -343,7 +345,8 @@ class InteractivePickerTests(unittest.TestCase):
             {"model": "sample-one", "label": "First sample"},
             {"model": "sample-two", "label": label},
         ]
-        models = {opt["model"]: {"context_tokens": 500_000, "billing_source": "Local catalog"} for opt in options}
+        models = {opt["model"]: {"context_tokens": 500_000, "billing_source": "Local catalog",
+                                  "effort_levels": ["low", "medium"]} for opt in options}
         for no_socket in ("0", "1"):
             with self.subTest(no_socket=no_socket):
                 picker = self.picker(
@@ -455,10 +458,10 @@ class InteractivePickerTests(unittest.TestCase):
             {"model": "gpt-sol", "label": "GPT Sol"},
         ]
         models = {
-            "kimi-pro": {"context_tokens": 1_048_576, "billing_source": "Kimi"},
-            "kimi-highspeed": {"context_tokens": 1_048_576, "billing_source": "Kimi"},
-            "qwen3.8-max": {"context_tokens": 1_000_000, "billing_source": "百炼"},
-            "gpt-sol": {"context_tokens": 500_000, "billing_source": "Codex"},
+            "kimi-pro": {"context_tokens": 1_048_576, "billing_source": "Kimi", "effort_levels": ["high"]},
+            "kimi-highspeed": {"context_tokens": 1_048_576, "billing_source": "Kimi", "effort_levels": ["high"]},
+            "qwen3.8-max": {"context_tokens": 1_000_000, "billing_source": "百炼", "effort_levels": ["low"]},
+            "gpt-sol": {"context_tokens": 500_000, "billing_source": "Codex", "effort_levels": ["low"]},
         }
         # Two-word model name "gpt sol" stays in model view and Left/Right still steps.
         picker = self.picker(effort_mode=True, options=options, models=models, default="kimi-pro")
@@ -597,8 +600,8 @@ class TextPickerTests(unittest.TestCase):
             {"model": "qwen3.8-max", "label": "Qwen 3.8 Max"},
         ]
         models = {
-            "kimi-k3": {"context_tokens": 1_048_576, "billing_source": "Kimi"},
-            "qwen3.8-max": {"context_tokens": 1_000_000, "billing_source": "百炼"},
+            "kimi-k3": {"context_tokens": 1_048_576, "billing_source": "Kimi", "effort_levels": ["high", "xhigh"]},
+            "qwen3.8-max": {"context_tokens": 1_000_000, "billing_source": "百炼", "effort_levels": ["high"]},
         }
         entries = model_picker._build_entries(options, models)
         session = model_picker.ClaudePickerSession(entries, "kimi-k3", color=False)
@@ -607,6 +610,29 @@ class TextPickerTests(unittest.TestCase):
         # "qwen max" matches model name directly, not effort override.
         self.assertIsNone(session.resolve_text_input("qwen max"))
         self.assertEqual(session.resolve_text_input("qwen max high"), "v:2:high")
+
+    def test_flat_view_offers_only_declared_native_levels_and_rejects_stale_keys(self):
+        routes = {
+            "known": {"effort_levels": ["high", "off", "minimal", "low", "high", "ultracode"],
+                      "default_effort": "max"},
+            "one": {"default_effort": "medium"},
+            "unknown": {},
+            "malformed": {"effort_levels": "all"},
+            "fixed": {"effort_levels": [], "default_effort": "max"},
+        }
+        models = {model: {"context_tokens": 100_000, **route} for model, route in routes.items()}
+        entries = model_picker._build_entries([{"model": model} for model in routes], models,
+                                              cli_effort="xhigh", settings={"effortLevel": "max"})
+        session = model_picker.ClaudePickerSession(entries, "known", color=False)
+        self.assertEqual([row.key for row in session.build_page("flat").rows], [
+            "v:1:default", "v:1:low", "v:1:high", "v:2:default", "v:2:medium",
+            "v:3:default", "v:4:default", "v:5:",
+        ])
+        self.assertIsNone(session.resolve_text_input("1 max"))
+        with self.assertRaises(ValueError):
+            session.resolve_selection("v:1:max")
+        self.assertEqual(session.resolve_selection("m:3").effort_source, "auto")
+        self.assertEqual(session.resolve_selection("m:5").effort_source, "fixed")
 
     def test_eof_and_q_cancel(self):
         for value in ("", "q\n"):
@@ -673,7 +699,7 @@ class TextPickerTests(unittest.TestCase):
         name = "Claude 企业研究工作区 Extended Preview"
         source = "OpenRouter 企业订阅额度（亚太工作区）"
         models = {"preview": {"billing_source": source, "context_tokens": 1_234_567,
-                              "default_effort": "research", "effort_levels": ["low", "research"]}}
+                              "default_effort": "high", "effort_levels": ["low", "high"]}}
         entries = model_picker._build_entries([{"model": "preview", "label": name}], models)
         for cols in (44, 76, 78, 158):
             for view in ("model", "flat"):
@@ -684,7 +710,7 @@ class TextPickerTests(unittest.TestCase):
                     row = page.rows[page.default_index - 1]
                     summary = row.narrow_summary if cols < 78 else row.wide_summary
                     self.assertLessEqual(model_picker.cell_width(summary), cols - 8)
-                    self.assertIn("[RESEARCH]", summary)
+                    self.assertIn("[HIGH]", summary)
                     self.assertIn("1.23457M", summary)
                     if cols in (76, 158):
                         self.assertIn(name, summary)
@@ -692,7 +718,7 @@ class TextPickerTests(unittest.TestCase):
                         self.assertIn(source, summary)
                         self.assertIn("上次使用", summary)
                         if view == "model":
-                            self.assertIn("默认 · low · [RESEARCH]", summary)
+                            self.assertIn("默认 · low · [HIGH]", summary)
                     elif cols < 78:
                         self.assertNotIn("OpenRouter", summary)
 

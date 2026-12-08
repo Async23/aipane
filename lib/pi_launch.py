@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 import fnmatch
 import hashlib
 import json
@@ -87,7 +87,7 @@ THINKING_SEARCH_ALIASES: dict[str, tuple[str, ...]] = {
     "xhigh": ("xhigh", "xh", "extra"),
     "max": ("max",),
 }
-AUTO_FLAT_TOKENS: tuple[str, ...] = tuple(THINKING_ALIASES.keys())
+AUTO_FLAT_TOKENS = (*THINKING_ALIASES, "on")
 _WORD_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 
 FOOTER_MODEL_EMPTY_WIDE = "↑/↓ 选 · ←/→ 调档 · Ctrl+T 展开 · Ctrl+R 刷新 · Enter 启动 · Esc 取消"
@@ -161,6 +161,7 @@ class PiModel:
     default_thinking: str
     billing_source: str
     provider_label: str
+    thinking_aliases: dict[str, str] = field(default_factory=dict)
 
     @property
     def key(self) -> str:
@@ -169,6 +170,19 @@ class PiModel:
     @property
     def adjustable(self) -> bool:
         return len(self.thinking_levels) > 1
+
+    def normalize_thinking(self, requested: str | None) -> str:
+        return canonical_thinking(requested, self.thinking_aliases)
+
+    def clamp_thinking(self, requested: str | None) -> str:
+        return clamp_thinking_level(self.thinking_levels, self.normalize_thinking(requested))
+
+    def thinking_label(self, level: str) -> str:
+        return "on" if level == self.thinking_aliases.get("on") else level
+
+    def thinking_search_terms(self, level: str) -> tuple[str, ...]:
+        tokens = [level, *(alias for alias, target in self.thinking_aliases.items() if target == level)]
+        return tuple(term for token in tokens if token for term in THINKING_SEARCH_ALIASES.get(token, (token,)))
 
 
 @dataclass(frozen=True)
@@ -527,28 +541,97 @@ def load_billing_metadata(environment: dict[str, str] | None = None) -> dict[str
     return result
 
 
-def supported_thinking_levels(model_def: dict[str, Any]) -> tuple[str, ...]:
-    """Match Pi 1.8.0 @earendil-works/pi-ai getSupportedThinkingLevels()."""
-    if not model_def.get("reasoning"):
-        return ()
-    tmap = model_def.get("thinkingLevelMap")
-    if not isinstance(tmap, dict):
-        return ("off", "minimal", "low", "medium", "high")
-    levels: list[str] = []
-    for level in THINKING_ORDER:
-        if level in tmap:
-            if tmap[level] is None:
-                continue
-            levels.append(level)
-        elif level not in ("xhigh", "max"):
-            levels.append(level)
-    return tuple(levels)
+def _completions_thinking_controls(model: dict[str, Any], provider: dict[str, Any]) -> set[str]:
+    """Thinking fields emitted by Pi's explicitly configured OpenAI Completions encoder."""
+    compat: dict[str, Any] = {}
+    templates: dict[str, dict] = {"chatTemplateArgs": {}, "chatTemplateKwargs": {}}
+    for config in (provider, model):
+        raw = config.get("compat")
+        if isinstance(raw, dict):
+            compat.update(raw)
+            for name, fields in templates.items():
+                if isinstance(raw.get(name), dict):
+                    fields.update(raw[name])
+    fmt = compat.get("thinkingFormat")
+    controls: set[str] = set()
+    if compat.get("thinkingTokenBudgetField") or compat.get("supportsThinkingTokenBudget"):
+        controls.add("thinking.budget")
+    if fmt in ("qwen-chat-template", "qwen", "deepseek", "ant-ling", "zai", "together"):
+        controls.add("thinking.enabled")
+    if fmt in ("chat-template", "baseten"):
+        fields = templates["chatTemplateArgs" if fmt == "baseten" else "chatTemplateKwargs"]
+        for spec in fields.values():
+            if isinstance(spec, dict) and spec.get("$var") in ("thinking.enabled", "thinking.effort", "thinking.budget"):
+                controls.add(spec["$var"])
+    if fmt in ("openrouter", "string-thinking") or (
+        fmt not in ("chat-template", "qwen-chat-template") and compat.get("supportsReasoningEffort") is not False
+    ):
+        controls.add("thinking.effort")
+    return controls
 
 
-def canonical_thinking(value: str | None) -> str:
+def model_thinking_choices(
+    model: dict[str, Any], provider: dict[str, Any],
+) -> tuple[tuple[str, ...], dict[str, str]]:
+    """Return selectable Pi tokens and the equivalent spellings used by saved preferences."""
+    if not model.get("reasoning"):
+        return (), {}
+    raw_map = model.get("thinkingLevelMap")
+    mapping = raw_map if isinstance(raw_map, dict) else {}
+    api = model.get("api") or provider.get("api")
+    controls = _completions_thinking_controls(model, provider) if api == "openai-completions" else {"thinking.effort"}
+    if not controls:
+        return (), {}
+    toggle = "thinking.enabled" in controls
+    budget = "thinking.budget" in controls
+    effort = "thinking.effort" in controls
+    openai = api in ("openai-completions", "openai-responses", "azure-openai-responses", "openai-codex-responses")
+    standard = ("minimal", "low", "medium", "high")
+    explicit = {token: mapping[token] for token in THINKING_ORDER if isinstance(mapping.get(token), str) and mapping[token]}
+    groups: dict[tuple[str, str], list[str]] = {}
+    choices: set[str] = set()
+    if "off" in explicit or (toggle and "off" not in mapping):
+        if openai and effort and not toggle:
+            groups[(explicit["off"], "")] = ["off"]
+        else:
+            choices.add("off")
+    for token in THINKING_ORDER[1:]:
+        # An explicit budget/switch supports Pi's standard inputs. For an
+        # effort-only API, a missing identity mapping needs an actual reference to its output.
+        implicit = token in standard and token not in mapping and (
+            budget or not effort or (openai and token in explicit.values())
+        )
+        if token not in explicit and not implicit:
+            continue
+        output = explicit.get(token, token) if effort else ""
+        budget_level = ("high" if token in ("xhigh", "max") else token) if budget else ""
+        groups.setdefault((output, budget_level), []).append(token)
+
+    aliases: dict[str, str] = {}
+    for (output, budget_level), tokens in groups.items():
+        native = ("off" if output == "none" else output) or budget_level
+        declared = [token for token in tokens if token in explicit] or tokens
+        chosen = native if native in tokens else ("medium" if "medium" in declared else declared[0])
+        choices.add(chosen)
+        aliases.update((token, chosen) for token in tokens if token != chosen)
+        if not budget and output in THINKING_ORDER[1:] and output not in explicit and output != chosen:
+            aliases[output] = chosen
+
+    positive = choices - {"off"}
+    if len(positive) == 1 and (controls == {"thinking.enabled"} or (
+        "off" in choices and len(set(explicit) - {"off"}) > 1
+    )):
+        aliases["on"] = positive.pop()
+
+    return tuple(token for token in THINKING_ORDER if token in choices), aliases
+
+
+def canonical_thinking(value: str | None, aliases: dict[str, str] | None = None) -> str:
     if not value or not isinstance(value, str):
         return ""
-    return THINKING_ALIASES.get(value.strip().casefold(), "")
+    raw = value.strip().casefold()
+    token = THINKING_ALIASES.get(raw, raw if aliases and raw in aliases else "")
+    return aliases.get(token, token) if aliases else token
 
 
 def clamp_thinking_level(levels: tuple[str, ...], requested: str | None) -> str:
@@ -614,11 +697,11 @@ def load_pi_catalog(
             if not model_id or is_forbidden_model(provider_name, model_id):
                 continue
             key = f"{provider_name}/{model_id}"
-            levels = supported_thinking_levels(item)
+            levels, aliases = model_thinking_choices(item, provider_cfg)
             preferred = per_model_thinking.get(key)
             if not isinstance(preferred, str) or not preferred.strip():
                 preferred = global_thinking
-            default_thinking = clamp_thinking_level(levels, preferred)
+            default_thinking = clamp_thinking_level(levels, canonical_thinking(preferred, aliases))
             raw_inputs = item.get("input")
             inputs = tuple(
                 str(x).strip()
@@ -647,6 +730,7 @@ def load_pi_catalog(
                     default_thinking=default_thinking,
                     billing_source=source,
                     provider_label=provider_label,
+                    thinking_aliases=aliases,
                 )
             )
 
@@ -676,19 +760,7 @@ def load_pi_catalog(
             for match in matches:
                 seen.add(match.key)
                 if pat_thinking and match.thinking_levels and match.key not in per_model_thinking:
-                    match = PiModel(
-                        provider=match.provider,
-                        model_id=match.model_id,
-                        display_name=match.display_name,
-                        context_window=match.context_window,
-                        max_tokens=match.max_tokens,
-                        reasoning=match.reasoning,
-                        inputs=match.inputs,
-                        thinking_levels=match.thinking_levels,
-                        default_thinking=clamp_thinking_level(match.thinking_levels, pat_thinking),
-                        billing_source=match.billing_source,
-                        provider_label=match.provider_label,
-                    )
+                    match = replace(match, default_thinking=match.clamp_thinking(pat_thinking))
                 ordered.append(match)
 
     final_models = tuple(ordered) if ordered else tuple(all_models)
@@ -1081,6 +1153,10 @@ def resolve_default_selection(
     settings_thinking = _settings_default_thinking_for(catalog, settings_model_key)
     last_seen_model = str(picker_state.get("last_seen_settings_model") or "").strip()
     last_seen_thinking = str(picker_state.get("last_seen_settings_thinking") or "").strip()
+    settings_model = catalog.by_key().get(settings_model_key)
+    if settings_model:
+        settings_thinking = settings_model.normalize_thinking(settings_thinking)
+        last_seen_thinking = settings_model.normalize_thinking(last_seen_thinking)
 
     settings_model_changed = bool(
         settings_model_key and last_seen_model and settings_model_key != last_seen_model
@@ -1120,21 +1196,20 @@ def resolve_default_selection(
         for entry in catalog.models:
             if not entry.thinking_levels:
                 continue
-            mem_level = canonical_thinking(raw_mem.get(entry.key))
+            mem_level = entry.normalize_thinking(raw_mem.get(entry.key))
             if mem_level and mem_level in entry.thinking_levels:
                 thinking_by_model[entry.key] = mem_level
 
     # Respect native in-session thinking drift in settings.json for the settings default model.
     if settings_thinking_changed and settings_model_key in thinking_by_model:
-        entry = catalog.by_key().get(settings_model_key)
-        if entry is not None and settings_thinking in entry.thinking_levels:
+        if settings_model is not None and settings_thinking in settings_model.thinking_levels:
             thinking_by_model[settings_model_key] = settings_thinking
 
     # Session resume overrides the resumed model's active thinking level.
     if session_model and session_thinking:
         resumed = catalog.resolve_identifier(session_model)
         if resumed is not None and resumed.thinking_levels:
-            thinking_by_model[resumed.key] = clamp_thinking_level(resumed.thinking_levels, session_thinking)
+            thinking_by_model[resumed.key] = resumed.clamp_thinking(session_thinking)
 
     # Explicit --thinking without --model pre-positions every supporting model row.
     if thinking_lock:
@@ -1142,7 +1217,7 @@ def resolve_default_selection(
         if locked:
             for entry in catalog.models:
                 if entry.thinking_levels:
-                    thinking_by_model[entry.key] = clamp_thinking_level(entry.thinking_levels, locked)
+                    thinking_by_model[entry.key] = entry.clamp_thinking(locked)
 
     return chosen, thinking_by_model
 
@@ -1195,8 +1270,7 @@ def should_auto_flat(catalog: PiCatalog, query: str) -> bool:
     if len(tokens) < 2:
         return False
     for idx, tok in enumerate(tokens):
-        lvl = canonical_thinking(tok)
-        if not lvl:
+        if tok not in AUTO_FLAT_TOKENS:
             continue
         other_tokens = tokens[:idx] + tokens[idx + 1 :]
         if not other_tokens:
@@ -1210,7 +1284,7 @@ def should_auto_flat(catalog: PiCatalog, query: str) -> bool:
             continue
         if any(tok in _model_name_words(m) for m in matched_models):
             continue
-        if any(lvl in m.thinking_levels for m in matched_models):
+        if any(m.normalize_thinking(tok) in m.thinking_levels for m in matched_models):
             return True
     return False
 
@@ -1224,22 +1298,26 @@ def _format_thinking_bar(
     color: bool = True,
 ) -> str:
     if not entry.thinking_levels:
+        label = "原生默认" if entry.reasoning else "无思考"
+        if not wide:
+            label = "默认" if entry.reasoning else "—"
         return format_effort_bar(
             (),
             "",
             wide=wide,
             short_map=THINKING_SHORT,
-            fixed_label="无思考" if wide else "—",
+            fixed_label=label,
             max_width=max_width,
             color=color,
         )
+    labels = tuple(entry.thinking_label(level) for level in entry.thinking_levels)
     if not entry.adjustable:
-        only = entry.thinking_levels[0]
+        only = labels[0]
         short = THINKING_SHORT.get(only, only)
         if not wide:
             return style_dim(f"[{short.upper()}]", color=color)
         return format_effort_bar(
-            entry.thinking_levels,
+            labels,
             only,
             wide=True,
             short_map=THINKING_SHORT,
@@ -1248,8 +1326,8 @@ def _format_thinking_bar(
             color=color,
         )
     return format_effort_bar(
-        entry.thinking_levels,
-        active_level,
+        labels,
+        entry.thinking_label(active_level),
         wide=wide,
         short_map=THINKING_SHORT,
         fixed_label="固定",
@@ -1303,20 +1381,20 @@ def build_picker_page(
     context_column = (6, ["上下文", *(compact_tokens(m.context_window) for m in catalog.models)])
     source_column = (8, ["提供方", *(m.billing_source for m in catalog.models)])
 
+    def active_level(entry: PiModel) -> str:
+        return entry.clamp_thinking(thinking_by_model.get(entry.key, entry.default_thinking))
+
     if view == "flat":
-        flat_items: list[tuple[PiModel, str]] = []
+        flat_items: list[tuple[PiModel, str, str]] = []
         for entry in catalog.models:
-            if entry.thinking_levels:
-                for lvl in entry.thinking_levels:
-                    flat_items.append((entry, lvl))
-            else:
-                flat_items.append((entry, ""))
+            for level in entry.thinking_levels or ("",):
+                label = entry.thinking_label(level) or ("原生默认" if entry.reasoning else "")
+                flat_items.append((entry, level, label))
 
-        def _flat_plain(entry: PiModel, level: str) -> str:
-            base = _row_display_name(entry)
-            return f"{base} ({level})" if level else base
-
-        name_column = (20, ["模型 · 档位", *(_flat_plain(e, level) for e, level in flat_items)])
+        name_column = (20, ["模型 · 档位", *(
+            f"{_row_display_name(entry)} ({label})" if label else _row_display_name(entry)
+            for entry, _, label in flat_items
+        )])
         _, ctx_width, source_width, name_width = fit_columns(
             term_columns, badge_column, context_column, source_column, name_column,
         )
@@ -1326,14 +1404,12 @@ def build_picker_page(
             f"{cell('提供方', source_width)}  标记"
         )
         header_narrow = f"{cell('模型 · 档位', narrow_name_w)}  标记"
-        default_active = thinking_by_model.get(default_key, "")
-
-        for idx, (entry, level) in enumerate(flat_items, 1):
+        for idx, (entry, level, label) in enumerate(flat_items, 1):
             name = _row_display_name(entry)
-            suffix = f" {style_accent(f'({level})', color=use_color)}" if level else ""
-            plain_label = f"{entry.display_name} ({level})" if level else entry.display_name
+            suffix = f" {style_accent(f'({label})', color=use_color)}" if label else ""
+            plain_label = f"{entry.display_name} ({label})" if label else entry.display_name
             ctx_short = compact_tokens(entry.context_window)
-            is_default = entry.key == default_key and (not level or level == default_active)
+            is_default = entry.key == default_key and level == active_level(entry)
             badge = "默认" if is_default else ""
             if is_default:
                 default_index = idx
@@ -1349,7 +1425,9 @@ def build_picker_page(
             ).rstrip()
             out_detail = compact_tokens(entry.max_tokens) if entry.max_tokens else "未知"
             if level:
-                level_note = f"思考档位：{style_accent(level, color=use_color)} · 来源：{entry.billing_source}"
+                level_note = f"思考档位：{style_accent(label, color=use_color)} · 来源：{entry.billing_source}"
+            elif entry.reasoning:
+                level_note = f"使用 Pi 原生默认 · 来源：{entry.billing_source}"
             else:
                 level_note = f"非思考模型 · 来源：{entry.billing_source}"
             title_line = (
@@ -1361,7 +1439,7 @@ def build_picker_page(
                 level_note,
                 f"上下文 {ctx_short} · 输出 {out_detail} · {'/'.join(entry.inputs)}",
             ])
-            level_aliases = THINKING_SEARCH_ALIASES.get(level, (level,) if level else ())
+            level_aliases = entry.thinking_search_terms(level)
             search_tokens = " ".join(filter(None, [
                 entry.key,
                 entry.model_id,
@@ -1383,12 +1461,7 @@ def build_picker_page(
                 )
             )
     else:
-        active_models = []
-        for entry in catalog.models:
-            active = thinking_by_model.get(entry.key, entry.default_thinking)
-            if entry.thinking_levels and active not in entry.thinking_levels:
-                active = clamp_thinking_level(entry.thinking_levels, active)
-            active_models.append((entry, active))
+        active_models = [(entry, active_level(entry)) for entry in catalog.models]
         name_column = (16, ["模型", *(_row_display_name(m) for m in catalog.models)])
         wide_bars = ["思考档位 (←/→)", *(
             _format_thinking_bar(m, level, wide=True, color=False) for m, level in active_models
@@ -1440,10 +1513,12 @@ def build_picker_page(
             ).rstrip()
             out_detail = compact_tokens(entry.max_tokens) if entry.max_tokens else "未知"
             if entry.adjustable:
-                avail = " / ".join(entry.thinking_levels)
+                avail = " / ".join(entry.thinking_label(level) for level in entry.thinking_levels)
                 lvl_line = f"思考档位：{avail}  {style_dim('←/→ 调节', color=use_color)}"
             elif entry.thinking_levels:
-                lvl_line = f"固定思考档位：{entry.thinking_levels[0]}"
+                lvl_line = f"固定思考档位：{entry.thinking_label(entry.thinking_levels[0])}"
+            elif entry.reasoning:
+                lvl_line = "使用 Pi 原生默认"
             else:
                 lvl_line = "非思考模型（不传递 --thinking）"
             title_line = (
@@ -1457,7 +1532,7 @@ def build_picker_page(
             ])
             level_tokens: list[str] = []
             for lvl in entry.thinking_levels:
-                level_tokens.extend(THINKING_SEARCH_ALIASES.get(lvl, (lvl,)))
+                level_tokens.extend(entry.thinking_search_terms(lvl))
             search_tokens = " ".join(filter(None, [
                 entry.key,
                 entry.model_id,
@@ -1468,7 +1543,7 @@ def build_picker_page(
                 ctx_short,
                 *level_tokens,
             ]))
-            plain = f"{entry.display_name} ({active})" if active else entry.display_name
+            plain = f"{entry.display_name} ({entry.thinking_label(active)})" if active else entry.display_name
             rows.append(
                 PickerRow(
                     key=f"model:{entry.key}",
@@ -1547,15 +1622,15 @@ class _PiPickerSession:
             new_defaults[entry.key] = entry.default_thinking
             existing = self.ui_state["thinking"].get(entry.key)
             if entry.key in stepped and existing:
-                self.ui_state["thinking"][entry.key] = clamp_thinking_level(entry.thinking_levels, existing)
+                self.ui_state["thinking"][entry.key] = entry.clamp_thinking(existing)
             elif lock:
-                self.ui_state["thinking"][entry.key] = clamp_thinking_level(entry.thinking_levels, lock)
+                self.ui_state["thinking"][entry.key] = entry.clamp_thinking(lock)
             elif not existing:
                 self.ui_state["thinking"][entry.key] = entry.default_thinking
             elif entry.default_thinking != prev_defaults.get(entry.key):
                 self.ui_state["thinking"][entry.key] = entry.default_thinking
             elif existing not in entry.thinking_levels:
-                self.ui_state["thinking"][entry.key] = clamp_thinking_level(entry.thinking_levels, existing)
+                self.ui_state["thinking"][entry.key] = entry.clamp_thinking(existing)
         self.ui_state["settings_defaults"] = new_defaults
 
     def _get_catalog(self, *, force_reload: bool = False) -> PiCatalog:
@@ -1952,7 +2027,7 @@ def run_interactive_picker(
                 )
             cur_cat = text_state["catalog"]
             tokens = lowered.split()
-            if should_auto_flat(cur_cat, lowered) or (len(tokens) == 1 and tokens[0] in THINKING_ALIASES):
+            if should_auto_flat(cur_cat, lowered) or (len(tokens) == 1 and tokens[0] in AUTO_FLAT_TOKENS):
                 matches: list[tuple[PiModel, str]] = []
                 for entry in cur_cat.models:
                     entry_haystack = _model_identity_haystack(entry)
@@ -1961,9 +2036,9 @@ def run_interactive_picker(
                     for lvl in levels:
                         ok = True
                         for tok in tokens:
-                            want_lvl = canonical_thinking(tok)
-                            if want_lvl and tok not in name_words:
-                                if lvl != want_lvl:
+                            want_lvl = entry.normalize_thinking(tok)
+                            if tok in AUTO_FLAT_TOKENS and tok not in name_words:
+                                if not want_lvl or lvl != want_lvl:
                                     ok = False
                                     break
                             elif tok not in entry_haystack:
@@ -1978,11 +2053,11 @@ def run_interactive_picker(
                     variant_rows = tuple(
                         PickerRow(
                             key=f"variant:{entry.key}:{lvl}",
-                            wide_summary=f"{entry.display_name} ({lvl})" if lvl else entry.display_name,
-                            narrow_summary=f"{entry.display_name} ({lvl})" if lvl else entry.display_name,
+                            wide_summary=f"{entry.display_name} ({entry.thinking_label(lvl)})" if lvl else entry.display_name,
+                            narrow_summary=f"{entry.display_name} ({entry.thinking_label(lvl)})" if lvl else entry.display_name,
                             details="",
                             search_text=f"{entry.key} {entry.display_name} {lvl}",
-                            plain_label=f"{entry.display_name} ({lvl})" if lvl else entry.display_name,
+                            plain_label=f"{entry.display_name} ({entry.thinking_label(lvl)})" if lvl else entry.display_name,
                         )
                         for entry, lvl in matches
                     )
@@ -2046,11 +2121,7 @@ def run_interactive_picker(
             raise ValueError(f"所选模型无效: {selected_key}")
         # Explicit variant selection (e.g. flat view or text "grok xh") overrides lock when different.
         if chosen_thinking:
-            locked_clamped = (
-                clamp_thinking_level(chosen.thinking_levels, canonical_lock)
-                if canonical_lock and chosen.thinking_levels
-                else ""
-            )
+            locked_clamped = chosen.clamp_thinking(canonical_lock) if canonical_lock else ""
             if not canonical_lock or chosen_thinking != locked_clamped:
                 stepped_keys.add(chosen.key)
                 final_ui["thinking"][chosen.key] = chosen_thinking
@@ -2060,16 +2131,12 @@ def run_interactive_picker(
         if chosen is None:
             raise ValueError(f"所选模型无效: {model_key}")
         raw_level = final_ui["thinking"].get(chosen.key, chosen.default_thinking)
-        chosen_thinking = clamp_thinking_level(chosen.thinking_levels, raw_level) if chosen.thinking_levels else ""
+        chosen_thinking = chosen.clamp_thinking(raw_level)
     else:
         chosen = final_catalog.resolve_identifier(selected_key)
         if chosen is None:
             raise ValueError(f"无法识别所选模型: {selected_key}")
-        chosen_thinking = (
-            clamp_thinking_level(chosen.thinking_levels, final_ui["thinking"].get(chosen.key, chosen.default_thinking))
-            if chosen.thinking_levels
-            else ""
-        )
+        chosen_thinking = chosen.clamp_thinking(final_ui["thinking"].get(chosen.key, chosen.default_thinking))
 
     return chosen, chosen_thinking, dict(final_ui["thinking"]), stepped_keys, final_catalog
 
@@ -2182,7 +2249,7 @@ def launch(
         cli_agent_dir=parsed.agent_dir,
         environment=base_env,
     )
-    thinking_badge = f" ({chosen_thinking})" if chosen_thinking else ""
+    thinking_badge = f" ({chosen.thinking_label(chosen_thinking)})" if chosen_thinking else ""
     ctx_badge = compact_tokens(chosen.context_window)
     print(
         f"启动 {chosen.display_name}{thinking_badge} · {ctx_badge} · {chosen.billing_source}",

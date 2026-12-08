@@ -6,8 +6,8 @@
 
 - **无模式筛选与隐藏元数据匹配**：搜索框始终保持可见，直接输入文字实时筛选；除可见列外，同时支持按隐藏元数据（提供方、`model_id`、计费来源、完整或缩写思考档位如 `gcp`、`aiproxy`、`medium`、`xhigh`、`codex`）匹配，宽屏与窄屏均可检索。
 - **主行导航与原地调档**：`↑`/`↓`（以及 `Ctrl+J`/`Ctrl+K`、`Ctrl+N`/`Ctrl+P`、`Tab`/`Shift+Tab`）切换模型；**无论搜索框是否为空**，`←`/`→`（以及 `Shift+←`/`Shift+→`、`Ctrl+H`/`Ctrl+L`、`Option+h`/`Option+l`、`Option+,`/`Option+.`）均原地调节当前模型的思考档位，到达最小或最大支持档位时夹紧不回绕（零多余重绘）。如需移动搜索框内光标，可使用 `Option+←`/`Option+→` 或 `Ctrl+B`/`Ctrl+F`。
-- **按模型 / 全部档位双视图**：默认按模型单行展示各模型在 `models.json` `thinkingLevelMap` 中实际支持的思考档位（如 `low · [HIGH] · max`，窄宽分屏下自动围绕当前档位开窗且不截断标签），快捷键提示固定显示在底部栏不被预览截断。多词模型名筛选（如 `claude opus`、`gpt sol`、`qwen max`）保持在按模型视图与记忆档位；仅当查询包含匹配模型实际支持的档位关键字（如 `deepseek max`、`opus high`、`kimi off`、`grok xh`）时自动展开为全部档位列表。按 `Ctrl+T` 手动切换视图，`Ctrl+R` 重载本机 `models.json` / `settings.json`（保留当前行位置并同步未手动改动模型的配置默认值）。
-- **确认与分层回退**：按 `Enter` 立即以空格分隔的 `--provider <p> --model <id> --thinking <lvl>` 启动（非思考模型省略 `--thinking`）；按 `Esc` 逐层回退（非空筛选先清空 → 处于全部档位视图时折叠回按模型视图 → 空搜索框且按模型视图下取消启动，退出码 130）；`Ctrl+C` 随时直接取消。
+- **按模型 / 全部档位双视图**：默认按模型单行展示各模型在 `models.json` `thinkingLevelMap` 中实际支持的思考档位（如 `low · [HIGH] · max`，窄宽分屏下自动围绕当前档位开窗且不截断标签），快捷键提示固定显示在底部栏不被预览截断。多词模型名筛选（如 `claude opus`、`gpt sol`、`qwen max`）保持在按模型视图与记忆档位；仅当查询包含匹配模型实际支持的档位关键字（如 `deepseek max`、`opus high`、`grok xh`）时自动展开为全部档位列表。按 `Ctrl+T` 手动切换视图，`Ctrl+R` 重载本机 `models.json` / `settings.json`（保留当前行位置并同步未手动改动模型的配置默认值）。
+- 按 **Enter** 以 `--provider <p> --model <id>` 启动 Pi。选中具体档位时，启动器追加 `--thinking <lvl>`。标有「原生默认」的模型和非思考模型都省略此参数。按 **Esc** 依次清空筛选、折叠全部档位、取消启动，取消时退出码为 130。按 **Ctrl+C** 可直接取消。
 
 ## 安装与启用
 
@@ -31,6 +31,12 @@ pi() { command "$HOME/.local/bin/aipane-pi-launch" "$@"; }
 ```
 
 ## 目录来源与三方偏好协调
+
+菜单按 `thinkingLevelMap` 中声明的上游值列出档位。例如，同一模型把 `minimal` 和 `low` 都映射到 `low` 时，两个视图只列出 `low`。过去记住的 `minimal`、会话中记录的档位和单次 `--thinking minimal` 都会选中这一档。如果上游值在 Pi 中没有同名的可用档位，菜单保留一个能发出该值的 Pi 档位。
+
+Pi 把缺省映射交给提供方。对于自定义模型，菜单只补充能由已有声明确定的档位。例如，OpenAI 的 effort 接口会原样传递省略映射的标准档位，所以 `{"minimal": "low"}` 也可用 `low` 启动。只有 `reasoning: true`、没有具体档位声明的模型，以及 OpenAI 兼容配置关闭了所有思考控制字段的模型，都显示「原生默认」。
+
+如果 Pi 只向提供方发送开启或关闭，菜单显示 `off` 和 `on`。模型明确把所有可选正档归为同一个上游值，同时支持关闭时，也使用这两个名称。选中 `on` 会传入能启用思考的 Pi 原生档位。可以用 `模型名 on` 搜索，已保存的档位和单次 `--thinking` 参数仍然有效。当适配器还会发送不同的思考预算时，菜单保留可区分的档位。
 
 1. **模型目录**：按 `--agent-dir` → `PI_CODING_AGENT_DIR` → `~/.pi/agent` 读取 `models.json` 与 `settings.json`。当 `settings.json` 配置了 `enabledModels` 时按其顺序过滤和排列，否则展示 `models.json` 中的全部非禁用模型。若存在 `~/.claude/model-routing.json`（或 `AIPANE_PI_BILLING_METADATA`），会额外补充各模型的计费/额度来源标签；缺失时优雅回退为提供方名称。
 2. **安全边界**：启动器会硬性过滤并拒绝任何包含 `antigravity` 的提供方或模型 ID，绝不通过 Pi 调用 Antigravity 凭证。

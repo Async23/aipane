@@ -14,7 +14,11 @@ import tempfile
 import time
 from pathlib import Path
 
-from model_picker import ModelSelection, select_model_and_effort
+from model_picker import (
+    EFFORT_ENV, NATIVE_EFFORT_LEVELS, SETTINGS_EFFORT_LEVELS, ModelSelection, canonical_effort,
+    cli_requests_ultracode, configured_effort_env, model_effort_levels, model_settings, select_model_and_effort,
+)
+from cliproxy_efforts import picker_routes
 
 
 HOME = Path.home()
@@ -382,29 +386,63 @@ def default_effort_args(model: str, route: dict, args: list[str], extra: dict) -
     selected = per_model.get(model) if isinstance(per_model, dict) else None
     if "effortLevel" in extra or (isinstance(selected, dict) and "effortLevel" in selected):
         return []
-    if not isinstance(level, str):
-        raise ValueError(f"{model} 的 default_effort 必须是 --effort 接受的档位名称")
-    return ["--effort", level]
+    level = canonical_effort(level)
+    if level in NATIVE_EFFORT_LEVELS and level in model_effort_levels(route):
+        return ["--effort", level]
+    return []
 
 
 def picked_launch_argv(
     args: list[str],
     args_without_effort: list[str],
-    model: str,
     selection: ModelSelection,
+    settings: dict,
+    overlay: dict,
+    cli_effort: str | None,
 ) -> list[str]:
-    """Build native Claude argv from an interactive picker selection without duplicate --effort."""
-    if selection.explicit_effort:
-        argv = [*args_without_effort, "--model", model]
-        if selection.effort:
-            argv.extend(["--effort", selection.effort])
-        return argv
-    if selection.effort_source == "cli":
-        return [*args, "--model", model]
+    """Project the chosen effort onto the native settings and command line."""
+    model, chosen, source = selection.model, selection.effort, selection.effort_source
+    overlay_model = model_settings(overlay, model)
+    for scope in (overlay_model, overlay):
+        if not isinstance(scope, dict) or "effortLevel" not in scope:
+            continue
+        level = canonical_effort(scope.get("effortLevel"))
+        if chosen and level in selection.levels and level in SETTINGS_EFFORT_LEVELS:
+            scope["effortLevel"] = level
+        else:
+            del scope["effortLevel"]
+    # --settings outranks settings.json. Within each file the model key wins.
+    native_setting = None
+    for scope in (overlay_model, overlay, model_settings(settings, model), settings):
+        value = scope.get("effortLevel")
+        if value in SETTINGS_EFFORT_LEVELS:
+            native_setting = value
+            break
+
+    # Native Claude also reads the user's settings.json. Omitting an overlay
+    # field cannot clear it. Its documented "auto" environment value can.
+    resume_keeps_setting = source == "resume" and native_setting in selection.levels
+    env_value = None
+    if source == "env":
+        env_value = chosen or "auto"
+    elif source == "fixed" or (chosen is None and native_setting is not None and not resume_keeps_setting):
+        env_value = "auto"
+    elif configured_effort_env(settings, overlay) is not None:
+        env_value = ""
+    if env_value is not None:
+        overlay["env"][EFFORT_ENV] = os.environ[EFFORT_ENV] = env_value
+
     argv = [*args_without_effort, "--model", model]
-    if selection.effort_source in ("route", "remembered") and selection.effort:
-        argv.extend(["--effort", selection.effort])
-    return argv
+    if cli_requests_ultracode(cli_effort) and "xhigh" in selection.levels and not selection.explicit_effort:
+        argument = "ultracode"
+    elif chosen is None or source == "env" or (source in ("extra", "settings") and chosen == native_setting):
+        return argv
+    else:
+        argument = chosen
+    cli_args = args[:args.index("--")] if "--" in args else args
+    if not selection.explicit_effort and f"--effort={argument}" in cli_args:
+        return [f"--effort={argument}", *argv]
+    return ["--effort", argument, *argv]
 
 
 def run_with_private_settings(argv: list[str], overlay: dict) -> int:
@@ -475,7 +513,7 @@ def main() -> int:
         rem_efforts, rem_bases = remembered_efforts(picker_state, metadata["models"])
         selection = select_model_and_effort(
             options,
-            metadata["models"],
+            picker_routes(metadata, settings, extra),
             default,
             settings=settings,
             extra=extra,
@@ -489,13 +527,13 @@ def main() -> int:
     if model not in metadata.get("models", {}):
         raise ValueError(f"模型 {model!r} 没有配置窗口，请先在 {MODEL_METADATA} 中配置")
     route = metadata["models"][model]
+    overlay = make_overlay(settings, metadata, extra, model)
     if selection is not None:
-        argv = picked_launch_argv(args, args_without_effort, model, selection)
+        argv = picked_launch_argv(args, args_without_effort, selection, settings, overlay, cli_effort)
     else:
         argv = [*args, "--model", model]
         if not is_resume:
             argv.extend(default_effort_args(model, route, args, extra))
-    overlay = make_overlay(settings, metadata, extra, model)
     vertex = route.get("provider") == "vertex"
     if vertex:
         # The SDK and status line can inspect the environment before settings load.
