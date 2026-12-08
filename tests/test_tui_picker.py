@@ -14,6 +14,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import unittest
@@ -26,6 +27,7 @@ import tui_picker
 
 STATIC_HARNESS = """
 import json, sys
+from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import tui_picker
 
@@ -40,8 +42,17 @@ page = tui_picker.PickerPage(
     subtitle_narrow="Choose (v1)",
     ghost="Filter items",
 )
+bindings = None
+if len(sys.argv) > 4:
+    records = Path(sys.argv[4])
+    records.write_text(tui_picker.format_records(page), encoding="utf-8")
+    bindings = tui_picker.DynamicBindings(
+        helper_command=("sh", "-c", 'cat "$1"', "render", str(records)),
+        state_file=records, allow_step=False, allow_view_toggle=False, allow_refresh=False,
+        render_on_resize=True,
+    )
 try:
-    selected = tui_picker.select(page)
+    selected = tui_picker.select(page, bindings=bindings)
     print("SELECTED=" + selected, flush=True)
 except KeyboardInterrupt:
     print("CANCELLED", flush=True)
@@ -691,6 +702,56 @@ class TuiPickerPTYTests(unittest.TestCase):
         p.wait_for("Choose (v1)")
         p.send(b"\r")
         p.finish("SELECTED=beta")
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
+    def test_tmux_resize_redraws_one_picker_and_restores_the_callers_screen(self):
+        with tempfile.TemporaryDirectory(prefix="picker-tmux-", dir="/tmp") as tmp:
+            socket = str(Path(tmp) / "tmux.sock")
+            server = ["tmux", "-S", socket, "-f", "/dev/null"]
+
+            def tmux(*args):
+                return subprocess.check_output([*server, *args], text=True).rstrip("\n")
+
+            def screen_with(pane, value):
+                deadline = time.monotonic() + 5
+                while True:
+                    screen = tmux("capture-pane", "-pt", pane)
+                    if value in screen:
+                        return screen
+                    if time.monotonic() >= deadline:
+                        self.fail(f"Missing {value!r} in tmux pane:\n{screen}")
+                    time.sleep(.03)
+
+            try:
+                for outer_alt in (False, True):
+                    with self.subTest(outer_alt=outer_alt):
+                        session = f"picker-{int(outer_alt)}"
+                        outer = r"printf '\033[?1049h\033[H'; " if outer_alt else ""
+                        pane = tmux(
+                            "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", session,
+                            "-x", "159", "-y", "38", "/bin/sh", "-c",
+                            outer + 'echo SHELL-BEFORE; "$@"; echo PICKER-EXIT-$?; read -r _',
+                            "picker-test", sys.executable, "-c", STATIC_HARNESS,
+                            str(ROOT / "lib"), json.dumps(SAMPLE_ROWS), "2", str(Path(tmp) / "records"),
+                        )
+                        screen_with(pane, "beta-detail")
+                        self.assertEqual(tmux("display-message", "-pt", pane, "#{alternate_on}"), "1")
+                        tmux("send-keys", "-t", pane, "-l", "Gamma")
+                        screen_with(pane, "gamma-detail")
+                        tmux("resize-window", "-t", session, "-x", "60")
+                        screen_with(pane, "Choose (v1)")
+                        tmux("resize-window", "-t", session, "-x", "159")
+                        wide = screen_with(pane, "Choose an entry (v1)")
+                        self.assertEqual(wide.count("搜索 ›"), 1)
+                        self.assertIn("搜索 › Gamma", wide)
+                        self.assertIn("gamma-detail", wide)
+                        tmux("send-keys", "-t", pane, "C-c")
+                        restored = screen_with(pane, "PICKER-EXIT-130")
+                        self.assertIn("SHELL-BEFORE", restored)
+                        self.assertNotIn("搜索 ›", restored)
+                        self.assertEqual(tmux("display-message", "-pt", pane, "#{alternate_on}"), str(int(outer_alt)))
+            finally:
+                subprocess.run([*server, "kill-server"], stderr=subprocess.DEVNULL)
 
     def test_dynamic_unconditional_arrows_shift_arrows_and_alt_arrows(self):
         p = self.spawn_dynamic()

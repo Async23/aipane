@@ -1024,6 +1024,21 @@ class PickerServer:
             self.socket_path.unlink(missing_ok=True)
 
 
+def _on_tmux_main_screen(env: Mapping[str, str]) -> bool:
+    pane = env.get("TMUX_PANE")
+    if not pane or not env.get("TMUX"):
+        return False
+    try:
+        tty = os.ttyname(sys.stderr.fileno())
+        screen = subprocess.check_output(
+            ["tmux", "display-message", "-p", "-t", pane, "#{alternate_on} #{pane_tty}"],
+            stderr=subprocess.DEVNULL, text=True, env=env, timeout=1,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return screen.rstrip("\n") == f"0 {tty}"
+
+
 def select_with_fzf(
     page: PickerPage,
     *,
@@ -1146,13 +1161,23 @@ def select_with_fzf(
 
     pad_width = max(SEARCH_PAD_WIDTH, columns + 40)
     env = {key: value for key, value in os.environ.items() if not key.startswith("FZF_")}
-    result = subprocess.run(
-        command,
-        input=format_records(page, search_pad_width=pad_width, color=use_color),
-        stdout=subprocess.PIPE,
-        text=True,
-        env=env,
-    )
+    # tmux reflows its main screen on resize, including old inline picker rows.
+    alternate_screen = bindings is not None and bindings.render_on_resize and _on_tmux_main_screen(env)
+    if alternate_screen:
+        sys.stderr.write("\x1b[?1049h\x1b[H")
+        sys.stderr.flush()
+    try:
+        result = subprocess.run(
+            command,
+            input=format_records(page, search_pad_width=pad_width, color=use_color),
+            stdout=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+    finally:
+        if alternate_screen:
+            sys.stderr.write("\x1b[?1049l")
+            sys.stderr.flush()
     if result.returncode in (1, 130, -2):
         raise KeyboardInterrupt
     if result.returncode != 0:
