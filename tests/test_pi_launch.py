@@ -420,6 +420,9 @@ class PiCatalogUnitTests(unittest.TestCase):
                         # 7-level bar never clips mid-bracket (complete [MAX] pill always intact).
                         seven_row = next(r for r in page.rows if r.key.endswith("seven-level"))
                         self.assertIn("[MAX]", tui_picker.strip_ansi(seven_row.wide_summary))
+                        self.assertIn("OpenAI Codex 订阅", seven_row.wide_summary)
+                        if cols >= 80:
+                            self.assertIn("MiniMax M Plan（中国区）", page.rows[-1].wide_summary)
 
             for wide_footer in (
                 pi_launch.FOOTER_MODEL_EMPTY_WIDE,
@@ -443,6 +446,31 @@ class PiCatalogUnitTests(unittest.TestCase):
             )
             opus = cat_nobill.by_key()["aiproxy/openrouter/claude-opus-5.5"]
             self.assertEqual(pi_launch._row_display_name(opus), "Claude Opus 5.5 · OpenRouter")
+
+    def test_full_model_variant_and_billing_labels_use_available_cells(self):
+        name = "Claude 企业研究工作区 Extended Preview"
+        source = "OpenRouter 企业订阅额度（亚太工作区）"
+        entry = pi_launch.PiModel("demo", "preview", name, 1_000_000, 1000, True, ("text",),
+                                  pi_launch.THINKING_ORDER, "max", source, "Demo")
+        catalog = pi_launch.PiCatalog((entry,), {})
+        for cols in (44, 76, 78, 158):
+            for view in ("model", "flat"):
+                with self.subTest(columns=cols, view=view):
+                    page = pi_launch.build_picker_page(catalog, view=view, default_key=entry.key,
+                                                       thinking_by_model={entry.key: "max"}, columns=cols)
+                    row = page.rows[page.default_index - 1]
+                    summary = tui_picker.strip_ansi(row.narrow_summary if cols < 78 else row.wide_summary)
+                    self.assertLessEqual(tui_picker.cell_width(summary), cols - 8)
+                    self.assertIn("默认", summary)
+                    self.assertIn("(max)" if view == "flat" else "[MAX]", summary)
+                    if cols in (76, 158):
+                        self.assertIn(name, summary)
+                    if cols == 158:
+                        self.assertIn(source, summary)
+                        if view == "model":
+                            self.assertIn("off · min · low · med · high · xh · [MAX]", summary)
+                    elif cols < 78:
+                        self.assertNotIn("OpenRouter", summary)
 
     def test_should_auto_flat_distinguishes_model_names_from_thinking_tokens(self):
         models = json.loads(json.dumps(SAMPLE_MODELS))

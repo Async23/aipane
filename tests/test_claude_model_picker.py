@@ -336,6 +336,39 @@ class InteractivePickerTests(unittest.TestCase):
         picker.send(b"\r")
         picker.finish("SELECTED=kimi-pro")
 
+    def test_resize_reflows_filtered_models_and_keeps_highlight_and_effort(self):
+        label = "Northern Lights Observatory Reference Edition Model"
+        options = [
+            {"model": "other", "label": "Other"},
+            {"model": "sample-one", "label": "First sample"},
+            {"model": "sample-two", "label": label},
+        ]
+        models = {opt["model"]: {"context_tokens": 500_000, "billing_source": "Local catalog"} for opt in options}
+        for no_socket in ("0", "1"):
+            with self.subTest(no_socket=no_socket):
+                picker = self.picker(
+                    columns=79, default="other", options=options, models=models, effort_mode=True,
+                    extra_env={"AIPANE_PICKER_NO_SOCKET": no_socket, "NO_COLOR": "1"},
+                )
+                picker.send(b"sample")
+                picker.wait_for("2/3")
+                picker.send(b"\x1b[B")
+                picker.wait_for("sample-two")
+                picker.send(b"\x1b[C")
+                picker.wait_for("[LOW]")
+                picker.resize(158, 30)
+                picker.wait_for(label)
+                picker.wait_for("2/3")
+                picker.send(b"\x1b[C")
+                picker.wait_for("[MED]")
+                picker.wait_for(label)
+                picker.resize(79, 30)
+                picker.wait_for("用量来源")
+                picker.wait_for("Ctrl+C 取消")
+                picker.send(b"\r")
+                result = picker.finish_result()
+                self.assertEqual((result["model"], result["effort"]), ("sample-two", "medium"))
+
     def test_global_fzf_options_cannot_auto_accept_or_replace_choices(self):
         picker = self.picker(extra_env={"FZF_DEFAULT_OPTS": "--filter=wrong --bind=start:accept",
                                        "FZF_DEFAULT_OPTS_FILE": "/does/not/exist"})
@@ -603,6 +636,33 @@ class TextPickerTests(unittest.TestCase):
                 page = session.build_page("model")
                 self.assertIn("MiniMax M Plan（中国区）", page.rows[1].wide_summary)
                 self.assertIn("压缩 512K", page.rows[1].details)
+
+    def test_full_model_effort_source_and_context_use_available_cells(self):
+        name = "Claude 企业研究工作区 Extended Preview"
+        source = "OpenRouter 企业订阅额度（亚太工作区）"
+        models = {"preview": {"billing_source": source, "context_tokens": 1_234_567,
+                              "default_effort": "research", "effort_levels": ["low", "research"]}}
+        entries = model_picker._build_entries([{"model": "preview", "label": name}], models)
+        for cols in (44, 76, 78, 158):
+            for view in ("model", "flat"):
+                with self.subTest(columns=cols, view=view):
+                    session = model_picker.ClaudePickerSession(entries, "preview", columns=cols,
+                                                               color=False, default_badge="上次使用")
+                    page = session.build_page(view)
+                    row = page.rows[page.default_index - 1]
+                    summary = row.narrow_summary if cols < 78 else row.wide_summary
+                    self.assertLessEqual(model_picker.cell_width(summary), cols - 8)
+                    self.assertIn("[RESEARCH]", summary)
+                    self.assertIn("1.23457M", summary)
+                    if cols in (76, 158):
+                        self.assertIn(name, summary)
+                    if cols == 158:
+                        self.assertIn(source, summary)
+                        self.assertIn("上次使用", summary)
+                        if view == "model":
+                            self.assertIn("默认 · low · [RESEARCH]", summary)
+                    elif cols < 78:
+                        self.assertNotIn("OpenRouter", summary)
 
     def test_symlink_import_finds_shared_tui_picker(self):
         import tempfile

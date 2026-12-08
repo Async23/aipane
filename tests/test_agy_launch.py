@@ -17,6 +17,7 @@ import tempfile
 import termios
 import time
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -238,7 +239,8 @@ class AgyCatalogUnitTests(unittest.TestCase):
         self.assertFalse(agy_launch._should_auto_flat(plan_cat, "opus max"))
         self.assertTrue(agy_launch._should_auto_flat(gcp_cat, "opus max"))
 
-    def test_layout_width_budgets_ansi_styling_and_flat_default_fallback(self):
+    @patch("shutil.get_terminal_size", return_value=os.terminal_size((78, 24)))
+    def test_layout_width_budgets_ansi_styling_and_flat_default_fallback(self, terminal_size):
         now = 10_000.0
         snap = agy_catalog.normalize_quota_payload(
             {
@@ -348,6 +350,38 @@ class AgyCatalogUnitTests(unittest.TestCase):
             self.assertNotIn("←/→", hints["flat_active_hint_wide"])
             self.assertNotIn("←/→", hints["flat_empty_hint_narrow"])
             self.assertNotIn("←/→", hints["flat_active_hint_narrow"])
+
+    def test_full_family_variant_and_plan_quota_use_available_cells(self):
+        family = "Gemini 企业研究工作区 Extended Preview"
+        variants = [(level, f"{family} ({level.title()})") for level in ("low", "medium", "high", "xhigh", "max")]
+        now = time.time()
+        snapshot = {"observed_at": now, "buckets": {
+            "gemini-5h": {"reset_at": now - 1}, "gemini-weekly": {"reset_at": now - 1},
+        }}
+        for route, quota in (("plan", snapshot), ("plan", None), ("gcp", snapshot)):
+            catalog = agy_catalog.build_catalog(variants, route=route)
+            for cols in (44, 76, 78, 158):
+                for view in ("family", "flat"):
+                    with self.subTest(route=route, quota=bool(quota), columns=cols, view=view):
+                        with patch("shutil.get_terminal_size", return_value=os.terminal_size((cols, 24))):
+                            page = agy_launch.build_picker_page(
+                                catalog, view=view, route_cfg=agy_launch.RouteConfig(name=route, label=route),
+                                efforts={f"{route}:{family}": "max"}, default_slug="max", quota_snapshot=quota,
+                                has_multiple_routes=True, scheme="dark", color=False,
+                            )
+                        row = page.rows[page.default_index - 1]
+                        summary = row.narrow_summary if cols < 78 else row.wide_summary
+                        self.assertLessEqual(tui_picker.cell_width(summary), cols - 8)
+                        self.assertIn("默认", summary)
+                        self.assertIn("(Max)" if view == "flat" else "[MAX]", summary)
+                        if cols in (76, 158):
+                            self.assertIn(family, summary)
+                        if cols == 158 and view == "family":
+                            self.assertIn("low · med · high · xh · [MAX]", summary)
+                        if cols == 158 and route == "plan" and quota:
+                            self.assertIn("Gemini 5h待刷新/周待刷新", summary)
+                        elif cols < 78 or route != "plan" or not quota:
+                            self.assertNotIn("待刷新", summary)
 
 
 class AgyLauncherEndToEndTests(unittest.TestCase):
@@ -586,8 +620,8 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
         proc, master = self.spawn_pty([], TERM="dumb")
         self.read_until(proc, master, b"q ")
         os.write(master, b"r\n")
-        self.read_until(proc, master, b"Gemini 4 Neon")
-        self.read_until(proc, master, b"q ")
+        refreshed = self.read_until(proc, master, b"q ")
+        self.assertIn(b"Gemini 4 Neon", refreshed)
         os.write(master, b"neon low\n")
         out = self.read_until(proc, master, b"NATIVE=")
         self.assertEqual(proc.wait(timeout=3), 0)
