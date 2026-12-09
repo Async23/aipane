@@ -84,7 +84,7 @@ Add `Cmd` key chords, per-pane input broadcast, multi-line wrapped window tabs w
 | `killmcp [options]` | Clean up stale detached/orphaned MCP helper processes |
 | `killrod [options]` | Force-clean matching Rod/Leakless browser processes and Playwright `chrome-headless-shell` processes |
 | Optional Ghostty + tmux workstation | Cmd↔tmux key bridge, per-pane broadcast, multi-line window list, `Cmd+Opt+P` session picker (not loaded by `init.zsh`) |
-| `skills/` (`aipane-*`) | 9 Chinese Agent Skills covering session lookup (`aipane-sessions`) and 8 standalone workflow skills (residue audit, cold critique, first-principles, README governance, writing, Obsidian CLI, skill craft, ER diagram) |
+| `skills/` (`aipane-*`) | 10 Chinese Agent Skills covering workstation companions (`aipane-sessions`, `aipane-agent-upgrade`) and 8 standalone workflow skills (residue audit, cold critique, first-principles, README governance, writing, Obsidian CLI, skill craft, ER diagram) |
 
 > [!WARNING]
 > By default, several `ai` launchers (`c`, `x`, `g`, `k`) pass unattended flags (`--dangerously-skip-permissions`, `--yolo`, `--always-approve`, `--auto`), and `kill*` commands terminate matching processes. To keep standard interactive approval prompts enabled, add the safe-mode overrides under [Optional Configuration](#optional-configuration) before `source ~/.aipane/init.zsh`, and run `killmcp --dry-run` / `killrod --dry-run` first when in doubt.
@@ -234,7 +234,7 @@ If Ghostty is already running, reload config with **Cmd+Shift+,** (`reload_confi
 | `bin/tmux-window-jump` | repeated-digit exact-index window selector |
 | `bin/tmux-layout-cycle` | curated 3-way layout cycler with column-major grid for 4+ panes (`prefix Space`) |
 | `bin/tmux-pane-sync` | per-pane `synchronize-panes` broadcast & numeric `sync-pick` controller |
-| `bin/tmux-status-autohide` | optional per-session statusline auto-hide state machine (`@aipane-status-auto-hide`) |
+| `bin/tmux-status-autohide` | global persisted statusline toggle & optional auto-hide state machine (`@aipane-status-auto-hide`) |
 | `bin/tmux-window-wrap` | renderer CLI |
 | `bin/aipane-activity` | Agent Activity CLI |
 | `bin/aipane-sessions` | zero-index local session lookup, search, and export CLI (`list` / `find` / `read` / `yank`) |
@@ -290,7 +290,7 @@ Cleanup actions are logged to `~/logs/aipane-cleanup.log`. Age defaults can be o
 
 ## Agent Skills
 
-`skills/` ships 9 Chinese Agent Skills under the unified `aipane-*` namespace. Except for `aipane-sessions` (which wraps the local `aipane-sessions` CLI), the other 8 workflow skills have no dependency on the zsh/tmux/Ghostty workstation and can be installed standalone:
+`skills/` ships 10 Chinese Agent Skills under the unified `aipane-*` namespace. Except for the 2 workstation companion skills (`aipane-sessions` and `aipane-agent-upgrade`), the other 8 workflow skills have no dependency on the zsh/tmux/Ghostty workstation and can be installed standalone:
 
 ```bash
 # Install all skills via the skills CLI

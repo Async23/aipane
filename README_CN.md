@@ -84,7 +84,7 @@ ai cxp --layout main-left         # 一键切分三窗格：Claude Code + Codex 
 | `killmcp [options]` | 清理过期、已分离或孤立的 MCP 辅助进程 |
 | `killrod [options]` | 强制清理匹配的 Rod/Leakless 浏览器进程和 Playwright `chrome-headless-shell` 进程 |
 | 可选 Ghostty + tmux 工作台 | Cmd↔tmux 键位桥、pane 级广播、窗口标签多行、`Cmd+Opt+P` 会话拾取器（**不会**被 `init.zsh` 加载） |
-| `skills/`（`aipane-*`） | 9 个中文 Agent Skills：含 1 个工作台会话检索技能（`aipane-sessions`）与 8 个可独立复用的通用工作流技能（代码残留审计、零前情冷审、第一性原理、README 治理、公开长文改写、Obsidian CLI、Skill 编写评审、精简 ER 图） |
+| `skills/`（`aipane-*`） | 10 个中文 Agent Skills：含 2 个工作台配套技能（`aipane-sessions`、`aipane-agent-upgrade`）与 8 个可独立复用的通用工作流技能（代码残留审计、零前情冷审、第一性原理、README 治理、公开长文改写、Obsidian CLI、Skill 编写评审、精简 ER 图） |
 
 > [!WARNING]
 > 默认配置下，部分 `ai` 启动器（`c`、`x`、`g`、`k`）会附加免确认参数（`--dangerously-skip-permissions`、`--yolo`、`--always-approve`、`--auto`），清理命令会终止匹配进程。若希望保留各工具默认的交互式权限确认，请在 `source ~/.aipane/init.zsh` 前粘贴下方 [可选配置](#可选配置) 中的安全模式覆盖项；不确定清理范围时先执行 `killmcp --dry-run` / `killrod --dry-run`。
@@ -226,7 +226,7 @@ source-file ~/.aipane/conf/tmux-window-wrap.conf
 | `bin/tmux-window-jump` | 同数字连按、精确 index 的窗口选择器 |
 | `bin/tmux-layout-cycle` | 3 态布局循环与 4+ 窗格列优先网格切换器（`prefix Space`） |
 | `bin/tmux-pane-sync` | pane 级 `synchronize-panes` 子集广播与无弹窗数字直选控制器 |
-| `bin/tmux-status-autohide` | 可选的按 session 状态栏自动隐藏状态机（`@aipane-status-auto-hide`） |
+| `bin/tmux-status-autohide` | 全局持久化的状态栏开关与可选自动隐藏状态机（`@aipane-status-auto-hide`） |
 | `bin/tmux-window-wrap` | 渲染 CLI |
 | `bin/aipane-activity` | Agent Activity CLI |
 | `bin/aipane-sessions` | 零索引跨 Agent 本地会话检索与导出 CLI（`list` / `find` / `read` / `yank`） |
@@ -282,7 +282,7 @@ killrod --dry-run
 
 ## Agent Skills
 
-`skills/` 提供 9 个统一以 `aipane-*` 命名的中文 Agent Skills。除 `aipane-sessions` 依赖本机 `aipane-sessions` CLI 外，其余 8 个通用工作流技能均不依赖终端工作台，可按需独立安装：
+`skills/` 提供 10 个统一以 `aipane-*` 命名的中文 Agent Skills。除 2 个工作台配套技能（`aipane-sessions`、`aipane-agent-upgrade`）外，其余 8 个通用工作流技能均不依赖终端工作台，可按需独立安装：
 
 ```bash
 # 通过 skills CLI 安装全部技能
