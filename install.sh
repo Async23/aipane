@@ -10,6 +10,7 @@ aipane-doctor
 aipane-sessions
 aipane-cleanup
 aipane-activity
+aipane-identity
 ai-restart
 aipane-dsh-tui-pill
 tmux-window-wrap

@@ -2038,11 +2038,134 @@ class AgentActivity:
             )
             if marker_changed or waiting_changed or repeated_busy:
                 self._wake_best_effort()
-            return ActivityReportResult(
+            result = ActivityReportResult(
                 state=decision.state,
                 accepted=True,
                 changed=changed,
             )
+        if result.accepted and isinstance(adapter, TmuxActivityAdapter):
+            self._sync_identity_from_report(
+                pane,
+                normalized,
+                owner=owner,
+                event_name=str(event_name) if isinstance(event_name, str) else "",
+            )
+        return result
+
+    def _sync_identity_from_report(
+        self,
+        pane: PaneActivity,
+        payload: Mapping[str, object],
+        *,
+        owner: str = "",
+        event_name: str = "",
+    ) -> None:
+        """Best-effort push of harness/model/effort on accepted lifecycle hooks."""
+        if event_name == "SessionEnd":
+            try:
+                import agent_identity
+
+                agent_identity.clear_pane_identity(
+                    pane.pane_id,
+                    environment=self.environment,
+                    socket_name=getattr(self.adapter, "socket_name", None),
+                )
+            except Exception:
+                return
+            return
+        try:
+            import agent_identity
+
+            cmd = pane.current_command
+            harness = agent_identity.canonical_harness(owner) if owner else ""
+            if not harness:
+                if cmd == "agy":
+                    harness = "antigravity"
+                elif _is_codex_command(cmd):
+                    harness = "codex"
+                elif _agent_commands_compatible("claude", cmd):
+                    harness = "claude"
+                elif is_grok_command(cmd):
+                    harness = "grok"
+                elif is_kimi_command(cmd):
+                    harness = "kimi"
+                elif "dsh_runtime" in payload or cmd in {"dsh", "dsh-tui"}:
+                    harness = "dsh"
+                elif is_mcode_command(cmd) or _is_mcode_record(pane.record):
+                    harness = "mcode"
+            if not harness or harness == "antigravity":
+                # agy publishes directly in bin/aipane-agy from its runtime JSON.
+                return
+
+            home = Path(self.environment.get("HOME", str(Path.home()))).expanduser()
+            mid = disp = eff = src = ""
+            sid = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
+
+            if harness == "claude":
+                tpath = str(payload.get("transcript_path") or "").strip()
+                mid, disp, eff, src = agent_identity.extract_claude_identity(
+                    payload=payload,
+                    transcript_path=tpath,
+                    home=home,
+                )
+            elif harness == "codex":
+                tpath = str(payload.get("transcript_path") or "").strip()
+                chome = self.environment.get("CODEX_HOME") or str(home / ".codex")
+                mid, disp, eff, src = agent_identity.extract_codex_identity(
+                    payload=payload,
+                    rollout_path=tpath,
+                    codex_home=chome,
+                )
+            elif harness == "grok":
+                cwd = str(payload.get("cwd") or "").strip()
+                spath = ""
+                if sid and cwd:
+                    import urllib.parse
+
+                    ghome = Path(self.environment.get("GROK_HOME") or (home / ".grok")).expanduser()
+                    cand = ghome / "sessions" / urllib.parse.quote(cwd, safe="") / sid / "summary.json"
+                    if cand.is_file():
+                        spath = str(cand)
+                mid, disp, eff, src = agent_identity.extract_grok_identity(summary_path=spath)
+            elif harness == "kimi":
+                mid, disp, eff, src = agent_identity.extract_kimi_identity(payload=payload)
+            elif harness == "dsh":
+                ref = payload.get("dsh_runtime")
+                rt_obj = None
+                if isinstance(ref, Mapping) and isinstance(ref.get("path"), str):
+                    try:
+                        rt_obj = json.loads(Path(ref["path"]).read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        rt_obj = None
+                mid, disp, eff, src = agent_identity.extract_dsh_identity(
+                    runtime_record=rt_obj,
+                    session_id=sid,
+                )
+            elif harness == "mcode":
+                data_dir = Path(
+                    self.environment.get("MINIMAX_DATA_DIR")
+                    or self.environment.get("MAVIS_DATA_DIR")
+                    or (home / ".minimax")
+                ).expanduser()
+                db_path = data_dir / "v2" / "sqlite" / "runtime-state.sqlite"
+                mid, disp, eff, src = agent_identity.extract_mcode_identity(
+                    db_path=db_path,
+                    session_id=sid,
+                )
+
+            agent_identity.publish_pane_identity(
+                pane.pane_id,
+                harness=harness,
+                model_id=mid,
+                display_name=disp,
+                effort=eff,
+                source=src,
+                session_id=sid,
+                environment=self.environment,
+                socket_name=getattr(self.adapter, "socket_name", None),
+            )
+        except Exception:
+            pass
 
     def inspect(self, target: str) -> ActivityInspection:
         """Read effective state without repairing or otherwise mutating tmux."""
@@ -2365,6 +2488,7 @@ class AgentActivity:
 
         adapter = self.adapter
         initial = adapter.read(target)
+        cleared = False
         with pane_activity_lock(
             adapter.lock_identity,
             initial.pane_id,
@@ -2373,10 +2497,22 @@ class AgentActivity:
             pane = adapter.read(initial.pane_id)
             if not self._same_live_identity(initial, pane):
                 return False
-            return self._apply_changes(
+            cleared = self._apply_changes(
                 pane,
                 [(option, None) for option in ACTIVITY_OPTIONS],
             )
+        if isinstance(adapter, TmuxActivityAdapter):
+            try:
+                import agent_identity
+
+                agent_identity.clear_pane_identity(
+                    initial.pane_id,
+                    environment=self.environment,
+                    socket_name=getattr(adapter, "socket_name", None),
+                )
+            except Exception:
+                pass
+        return cleared
 
     @staticmethod
     def _can_wait(pane: PaneActivity) -> bool:

@@ -24,8 +24,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+import agent_identity
 import codex_sessions
-from agent_activity_contract import ACTIVITY_RECORD_OPTION
+from agent_activity_contract import (
+    ACTIVITY_RECORD_OPTION,
+    IDENTITY_OPTIONS,
+    PANE_IDENTITY_CHIP_OPTION,
+    PANE_IDENTITY_OWNER_OPTION,
+    PANE_IDENTITY_RECORD_OPTION,
+)
 
 FIELD_SEP = "\x1f"
 UUID_RE = re.compile(
@@ -140,6 +147,9 @@ class RawPane:
     pane_top: int = 0
     pane_left: int = 0
     activity: str = ""
+    ident_owner: str = ""
+    ident_chip: str = ""
+    ident_record: str = ""
 
     @property
     def coord(self) -> str:
@@ -181,6 +191,12 @@ class LivePaneSession:
     pane_top: int = 0
     pane_left: int = 0
     activity: str = ""
+    model_id: str = ""
+    model_display: str = ""
+    model_short: str = ""
+    effort: str = ""
+    identity_chip: str = ""
+    identity_source: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -209,6 +225,18 @@ class LivePaneSession:
             out["storage_root"] = self.storage_root
         if self.activity:
             out["activity"] = self.activity
+        if self.model_id:
+            out["model_id"] = self.model_id
+        if self.model_display:
+            out["model_display"] = self.model_display
+        if self.model_short:
+            out["model_short"] = self.model_short
+        if self.effort:
+            out["effort"] = self.effort
+        if self.identity_chip:
+            out["identity_chip"] = self.identity_chip
+        if self.identity_source:
+            out["identity_source"] = self.identity_source
         return out
 
 
@@ -421,6 +449,9 @@ def _pane_format() -> str:
             "#{pane_top}",
             "#{pane_left}",
             "#{E:@aipane-pane-state}",
+            f"#{{{PANE_IDENTITY_OWNER_OPTION}}}",
+            f"#{{{PANE_IDENTITY_CHIP_OPTION}}}",
+            f"#{{{PANE_IDENTITY_RECORD_OPTION}}}",
             # Keep #{pane_current_path} last: on tmux 3.8+, slow FUSE/cloud-mount
             # cwd lookups exceeding FORMAT_TIME_LIMIT (100ms) truncate trailing tokens.
             "#{pane_current_path}",
@@ -436,9 +467,21 @@ def _safe_int(raw: str, default: int = 0) -> int:
 
 
 def _parse_raw_pane(line: str) -> RawPane | None:
-    fields = line.split(FIELD_SEP, 19)
+    fields = line.split(FIELD_SEP, 22)
     activity = ""
-    if len(fields) in {19, 20} and fields[0]:
+    ident_owner = ""
+    ident_chip = ""
+    ident_record = ""
+    if len(fields) == 23 and fields[0]:
+        pane_top = _safe_int(fields[16])
+        pane_left = _safe_int(fields[17])
+        if fields[18] in {"busy", "waiting"}:
+            activity = fields[18]
+        ident_owner = fields[19]
+        ident_chip = fields[20]
+        ident_record = fields[21]
+        cwd = fields[22]
+    elif len(fields) in {19, 20} and fields[0]:
         pane_top = _safe_int(fields[16])
         pane_left = _safe_int(fields[17])
         if len(fields) == 20 and fields[18] in {"busy", "waiting"}:
@@ -471,6 +514,9 @@ def _parse_raw_pane(line: str) -> RawPane | None:
         pane_top=pane_top,
         pane_left=pane_left,
         activity=activity,
+        ident_owner=ident_owner,
+        ident_chip=ident_chip,
+        ident_record=ident_record,
     )
 
 
@@ -971,13 +1017,13 @@ def _load_grok_tty_map(
     return tty_map
 
 
-def _kimi_state_title(
+def _kimi_session_dir(
     sid: str,
     environment: Mapping[str, str],
     home: Path,
-) -> str:
+) -> Path | None:
     if not sid:
-        return ""
+        return None
     roots: list[Path] = []
     for env_key in ("KIMI_CODE_HOME", "KIMI_HOME"):
         val = environment.get(env_key)
@@ -1004,11 +1050,151 @@ def _kimi_state_title(
                 continue
             sdir = entry.get("sessionDir")
             if isinstance(sdir, str) and sdir:
-                state = _read_safe_json(Path(sdir).expanduser() / "state.json")
-                if state and isinstance(state.get("title"), str):
-                    return _clean_title(state["title"])
+                return Path(sdir).expanduser()
             break
+    return None
+
+
+def _kimi_state_title(
+    sid: str,
+    environment: Mapping[str, str],
+    home: Path,
+) -> str:
+    sdir = _kimi_session_dir(sid, environment, home)
+    if sdir is None:
+        return ""
+    state = _read_safe_json(sdir / "state.json")
+    if state and isinstance(state.get("title"), str):
+        return _clean_title(state["title"])
     return ""
+
+
+def _claude_transcript_path(
+    sid: str,
+    cwd: str,
+    environment: Mapping[str, str],
+    home: Path,
+) -> str:
+    if not sid:
+        return ""
+    cfg = Path(environment.get("CLAUDE_CONFIG_DIR") or (home / ".claude")).expanduser()
+    projects = cfg / "projects"
+    if not projects.is_dir():
+        return ""
+    if cwd:
+        slug = re.sub(r"[^A-Za-z0-9]", "-", cwd)
+        cand = projects / slug / f"{sid}.jsonl"
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+
+def _grok_summary_path(
+    sid: str,
+    cwd: str,
+    environment: Mapping[str, str],
+    home: Path,
+) -> str:
+    if not sid:
+        return ""
+    grok_home = Path(environment.get("GROK_HOME") or (home / ".grok")).expanduser()
+    sessions = grok_home / "sessions"
+    if cwd:
+        encoded = urllib.parse.quote(cwd, safe="")
+        cand = sessions / encoded / sid / "summary.json"
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+
+def _pi_session_path(
+    sid: str,
+    cwd: str,
+    environment: Mapping[str, str],
+    home: Path,
+) -> str:
+    if not sid:
+        return ""
+    pi_root = Path(environment.get("PI_CODING_AGENT_DIR") or (home / ".pi" / "agent")).expanduser()
+    sessions = pi_root / "sessions"
+    if not sessions.is_dir():
+        return ""
+    if cwd:
+        slug = f"--{cwd.lstrip('/').replace('/', '-')}--"
+        sdir = sessions / slug
+        if sdir.is_dir():
+            matches = sorted(sdir.glob(f"*_{sid}.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if matches:
+                return str(matches[0])
+    return ""
+
+
+def _dsh_session_path(
+    sid: str,
+    cwd: str,
+    dsh_rec: Mapping[str, Any] | None,
+    environment: Mapping[str, str],
+    home: Path,
+) -> str:
+    if not sid:
+        return ""
+    root_str = ""
+    if isinstance(dsh_rec, Mapping) and isinstance(dsh_rec.get("session_root"), str):
+        root_str = dsh_rec["session_root"]
+    if not root_str:
+        root_str = environment.get("DSH_TUI_SESSION_ROOT") or str(
+            Path(environment.get("DSH_HOME") or (home / ".dsh")).expanduser() / "sessions"
+        )
+    sroot = Path(root_str).expanduser()
+    if cwd:
+        slug = f"--{cwd.lstrip('/').replace('/', '-')}--"
+        cand = sroot / slug / sid / "session.v4.jsonl.zstd"
+        if cand.is_file():
+            return str(cand)
+    return ""
+
+
+def _is_primary_cli_argv(args_s: str) -> bool:
+    first = args_s.split(None, 1)[0] if args_s else ""
+    base = Path(first).name.lower() if first else ""
+    if base in {"claude", "codex", "grok", "pi", "kimi", "mcode", "minimax-code"}:
+        return True
+    if base.startswith(("codex-", "grok-", "pi-", "kimi-")) or CLAUDE_VERSION_RE.match(base):
+        return True
+    if base == "node" and any(tok in args_s for tok in ("pi-coding-agent", "@earendil-works/pi", "/pi/", "mcode")):
+        return True
+    return False
+
+
+def _collect_tty_command_args(
+    ttys: set[str],
+    ps_runner: Callable[[list[str]], str] | None = None,
+) -> dict[str, str]:
+    """Return `short_tty -> args` for primary AI CLI processes on requested ttys."""
+    clean_ttys = sorted(t for t in ttys if t)
+    if not clean_ttys:
+        return {}
+    cmd = ["ps", "-t", ",".join(clean_ttys), "-o", "tty=,stat=,args="]
+    try:
+        if ps_runner is not None:
+            raw = ps_runner(cmd)
+        else:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0, check=False)
+            raw = proc.stdout if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    out: dict[str, str] = {}
+    for line in raw.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        tty_raw, stat_s, args_s = parts
+        short_tty = tty_raw.removeprefix("/dev/")
+        if not _is_primary_cli_argv(args_s):
+            continue
+        if short_tty not in out or "+" in stat_s:
+            out[short_tty] = args_s
+    return out
 
 
 def _resolve_pi_node_pids(
@@ -1146,6 +1332,7 @@ def _load_mcode_sqlite_rows(data_root: Path) -> list[dict[str, Any]]:
         "session_kind",
         "parent_session_id",
         "history_relative_dir",
+        "extra_data_json",
     )
     try:
         uri = f"{db_path.resolve().as_uri()}?mode=ro"
@@ -1232,12 +1419,14 @@ def _resolve_single_raw_pane(
     process_exists: Callable[[int], bool],
     mcode_tty_map: Mapping[str, dict[str, str]] | None = None,
     mcode_sqlite_cache: dict[Path, list[dict[str, Any]]] | None = None,
+    tty_args_map: Mapping[str, str] | None = None,
 ) -> LivePaneSession:
     cmd = pane.current_command
     act_rec = _parse_activity_record(pane.activity_record)
     reg_rec = registry.get(pane.pane_id) or {}
     mcode_ttys = mcode_tty_map or {}
     mcode_cache = mcode_sqlite_cache if mcode_sqlite_cache is not None else {}
+    tty_args = (tty_args_map or {}).get(pane.short_tty, "")
 
     agent = ""
     sid = ""
@@ -1246,16 +1435,20 @@ def _resolve_single_raw_pane(
     cwd = pane.cwd
     active_path = ""
     storage_root = ""
+    agy_rt: dict[str, Any] | None = None
+    dsh_rec: dict[str, Any] | None = None
+    mcode_row: dict[str, Any] | None = None
+    mcode_data_root: Path | None = None
 
     # 1. Antigravity CLI
     if cmd == "agy":
         agent = "antigravity"
-        rt = _load_agy_runtime(pane, environment, home, process_exists)
-        if rt:
-            sid = str(rt.get("session_id") or "")
-            title = _clean_title(str(rt.get("title") or ""))
-            if rt.get("cwd"):
-                cwd = str(rt["cwd"])
+        agy_rt = _load_agy_runtime(pane, environment, home, process_exists)
+        if agy_rt:
+            sid = str(agy_rt.get("session_id") or "")
+            title = _clean_title(str(agy_rt.get("title") or ""))
+            if agy_rt.get("cwd"):
+                cwd = str(agy_rt["cwd"])
             if sid:
                 authority = "agy_runtime"
 
@@ -1427,6 +1620,7 @@ def _resolve_single_raw_pane(
         elif tty_info.get("data_root"):
             data_root_str = tty_info["data_root"]
         data_root = Path(data_root_str).expanduser() if data_root_str else _mcode_data_dir(environment, home)
+        mcode_data_root = data_root
 
         if mcode_act and isinstance(mcode_act.get("session_id"), str) and mcode_act["session_id"].strip():
             sid = mcode_act["session_id"].strip()
@@ -1464,6 +1658,7 @@ def _resolve_single_raw_pane(
         if not sid and sqlite_rows:
             matched_row = _resolve_mcode_sqlite_session(sqlite_rows, cwd, pane.pane_title)
             if matched_row:
+                mcode_row = matched_row
                 sid = str(matched_row["session_id"])
                 authority = "mcode_sqlite"
                 title = _clean_title(str(matched_row.get("title") or ""))
@@ -1471,6 +1666,7 @@ def _resolve_single_raw_pane(
         elif sid and sqlite_rows:
             for row in sqlite_rows:
                 if row.get("session_id") == sid:
+                    mcode_row = row
                     title = _clean_title(str(row.get("title") or ""))
                     if not storage_root:
                         storage_root = str(data_root)
@@ -1481,6 +1677,121 @@ def _resolve_single_raw_pane(
 
     if not title and agent != "mcode":
         title = _clean_title(pane.pane_title)
+
+    # Resolve pane identity (harness / model / effort)
+    model_id = ""
+    model_display = ""
+    model_short = ""
+    effort = ""
+    identity_chip = ""
+    identity_source = ""
+
+    if agent:
+        stored = agent_identity.PaneIdentity.from_record_json(pane.ident_record)
+        sid_compatible = not sid or not (stored and stored.session_id) or (stored.session_id == sid)
+        stored_valid = (
+            stored is not None
+            and stored.harness == agent
+            and sid_compatible
+            and stored.matches_pane(
+                pane_id=pane.pane_id,
+                current_command=cmd,
+                socket_path=pane.socket_path,
+                server_pid=pane.server_pid,
+                pane_tty=pane.pane_tty,
+            )
+        )
+        raw_mid = ""
+        raw_disp = ""
+        raw_eff = ""
+        raw_src = ""
+
+        if agent == "antigravity":
+            raw_mid, raw_disp, raw_eff, raw_src = agent_identity.extract_agy_identity(agy_rt)
+        elif agent == "claude":
+            if stored_valid and stored is not None and stored.source == "claude_statusline" and stored.model_id:
+                raw_mid, raw_disp, raw_eff, raw_src = (
+                    stored.model_id,
+                    stored.model_display,
+                    stored.effort,
+                    stored.source,
+                )
+            else:
+                tpath = _claude_transcript_path(sid, cwd, environment, home)
+                raw_mid, raw_disp, raw_eff, raw_src = agent_identity.extract_claude_identity(
+                    transcript_path=tpath,
+                    process_args=tty_args,
+                    home=home,
+                )
+        elif agent == "codex":
+            chome = storage_root or environment.get("CODEX_HOME") or str(home / ".codex")
+            rollout = active_path
+            if not rollout and act_rec and isinstance(act_rec.get("root"), dict):
+                rollout = str(act_rec["root"].get("transcript_path") or "")
+            raw_mid, raw_disp, raw_eff, raw_src = agent_identity.extract_codex_identity(
+                rollout_path=rollout,
+                process_args=tty_args,
+                codex_home=chome,
+            )
+        elif agent == "grok":
+            spath = _grok_summary_path(sid, cwd, environment, home)
+            raw_mid, raw_disp, raw_eff, raw_src = agent_identity.extract_grok_identity(
+                summary_path=spath,
+                process_args=tty_args,
+            )
+        elif agent == "pi":
+            ppath = _pi_session_path(sid, cwd, environment, home)
+            raw_mid, raw_disp, raw_eff, raw_src = agent_identity.extract_pi_identity(
+                session_path=ppath,
+                process_args=tty_args,
+            )
+        elif agent == "dsh":
+            dsh_act_rt: Mapping[str, Any] | None = None
+            if act_rec and isinstance(act_rec.get("dsh_runtime"), dict):
+                ref_p = act_rec["dsh_runtime"].get("path")
+                if isinstance(ref_p, str) and ref_p:
+                    dsh_act_rt = _read_safe_json(Path(ref_p))
+            dpath = _dsh_session_path(sid, cwd, dsh_rec, environment, home)
+            raw_mid, raw_disp, raw_eff, raw_src = agent_identity.extract_dsh_identity(
+                runtime_record=dsh_act_rt or dsh_rec,
+                session_path=dpath,
+                session_id=sid,
+            )
+        elif agent == "kimi":
+            kdir = _kimi_session_dir(sid, environment, home)
+            wpath = str(kdir / "agents" / "main" / "wire.jsonl") if kdir is not None else ""
+            raw_mid, raw_disp, raw_eff, raw_src = agent_identity.extract_kimi_identity(
+                wire_path=wpath,
+            )
+        elif agent == "mcode":
+            extra_json = str(mcode_row.get("extra_data_json") or "") if isinstance(mcode_row, dict) else ""
+            db_file = (mcode_data_root / "v2" / "sqlite" / "runtime-state.sqlite") if mcode_data_root else None
+            raw_mid, raw_disp, raw_eff, raw_src = agent_identity.extract_mcode_identity(
+                extra_data_json=extra_json,
+                db_path=db_file,
+                session_id=sid,
+            )
+
+        if not raw_mid and stored_valid and stored is not None and stored.model_id:
+            raw_mid = stored.model_id
+            raw_disp = raw_disp or stored.model_display
+            raw_eff = raw_eff or stored.effort
+            raw_src = raw_src or stored.source
+        elif (
+            raw_mid
+            and not raw_eff
+            and raw_src not in agent_identity._AUTHORITATIVE_EFFORT_SOURCES
+            and stored_valid
+            and stored is not None
+            and stored.model_id == raw_mid
+        ):
+            raw_eff = stored.effort
+
+        model_id = raw_mid
+        model_short, model_display = agent_identity.format_model_names(agent, raw_mid, raw_disp)
+        effort = agent_identity.normalize_effort(raw_eff)
+        identity_chip = agent_identity.format_chip(agent, model_short)
+        identity_source = raw_src
 
     return LivePaneSession(
         pane_id=pane.pane_id,
@@ -1508,32 +1819,30 @@ def _resolve_single_raw_pane(
         pane_top=pane.pane_top,
         pane_left=pane.pane_left,
         activity=pane.activity,
+        model_id=model_id,
+        model_display=model_display,
+        model_short=model_short,
+        effort=effort,
+        identity_chip=identity_chip,
+        identity_source=identity_source,
     )
 
 
-def list_live_panes(
+def _resolve_raw_panes(
+    raw_panes: list[RawPane],
     *,
-    target: str | None = None,
-    window_id: str | None = None,
     only_agents: bool = False,
-    environment: Mapping[str, str] | None = None,
-    home: Path | None = None,
-    tmux_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+    env: Mapping[str, str],
+    resolved_home: Path,
+    exists_fn: Callable[[int], bool],
     pgrep_runner: Callable[[list[str]], list[int]] | None = None,
     lsof_runner: Callable[[list[str]], str] | None = None,
-    process_exists: Callable[[int], bool] | None = None,
     ps_runner: Callable[[list[str]], str] | None = None,
 ) -> list[LivePaneSession]:
-    """Resolve live tmux panes to their current authoritative AI session IDs."""
-    env = dict(os.environ if environment is None else environment)
-    resolved_home = (home or Path(env.get("HOME", str(Path.home())))).expanduser()
-    exists_fn = process_exists or _default_process_exists
-    current_pane_id = env.get("TMUX_PANE", "")
-
-    raw_panes = list_raw_panes(target=target, window_id=window_id, environment=env, tmux_runner=tmux_runner)
     if not raw_panes:
         return []
 
+    current_pane_id = env.get("TMUX_PANE", "")
     socket_path = raw_panes[0].socket_path
     server_pid = raw_panes[0].server_pid
 
@@ -1561,7 +1870,6 @@ def list_live_panes(
     )
     non_dsh_nodes = [p for p in node_or_dsh if p.pane_id not in dsh_by_pane]
 
-    # Only read registry.jsonl when at least one pane may actually consult it.
     needs_registry = bool(pi_explicit or mcode_explicit or non_dsh_nodes) or any(
         len(codex_tty_map.get(p.short_tty, [])) != 1 for p in codex_panes
     ) or any(
@@ -1593,6 +1901,16 @@ def list_live_panes(
         ps_runner=ps_runner,
     )
     mcode_sqlite_cache: dict[Path, list[dict[str, Any]]] = {}
+    tty_args_map: dict[str, str] = {}
+    if ps_runner is None:
+        argv_ttys = {
+            p.short_tty
+            for p in (*claude_panes, *codex_panes, *grok_panes, *pi_explicit)
+            if p.short_tty
+        }
+        argv_ttys.update(pi_node_ttys)
+        if argv_ttys:
+            tty_args_map = _collect_tty_command_args(argv_ttys)
 
     resolved = [
         _resolve_single_raw_pane(
@@ -1608,6 +1926,7 @@ def list_live_panes(
             pi_node_ttys=pi_node_ttys,
             mcode_tty_map=mcode_tty_map,
             mcode_sqlite_cache=mcode_sqlite_cache,
+            tty_args_map=tty_args_map,
             environment=env,
             home=resolved_home,
             process_exists=exists_fn,
@@ -1617,6 +1936,166 @@ def list_live_panes(
     if only_agents:
         return [item for item in resolved if item.agent]
     return resolved
+
+
+def list_live_panes(
+    *,
+    target: str | None = None,
+    window_id: str | None = None,
+    only_agents: bool = False,
+    environment: Mapping[str, str] | None = None,
+    home: Path | None = None,
+    tmux_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+    pgrep_runner: Callable[[list[str]], list[int]] | None = None,
+    lsof_runner: Callable[[list[str]], str] | None = None,
+    process_exists: Callable[[int], bool] | None = None,
+    ps_runner: Callable[[list[str]], str] | None = None,
+) -> list[LivePaneSession]:
+    """Resolve live tmux panes to their current authoritative AI session IDs."""
+    env = dict(os.environ if environment is None else environment)
+    resolved_home = (home or Path(env.get("HOME", str(Path.home())))).expanduser()
+    exists_fn = process_exists or _default_process_exists
+    raw_panes = list_raw_panes(target=target, window_id=window_id, environment=env, tmux_runner=tmux_runner)
+    return _resolve_raw_panes(
+        raw_panes,
+        only_agents=only_agents,
+        env=env,
+        resolved_home=resolved_home,
+        exists_fn=exists_fn,
+        pgrep_runner=pgrep_runner,
+        lsof_runner=lsof_runner,
+        ps_runner=ps_runner,
+    )
+
+
+def sync_live_pane_identities(
+    *,
+    environment: Mapping[str, str] | None = None,
+    home: Path | None = None,
+    socket_name: str | None = None,
+    tmux_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+) -> bool:
+    """Reconcile `@aipane-ident-*` tmux pane options across all live panes.
+
+    Strict Mode 2026 guard: uses ONE single `list_raw_panes` snapshot and issues
+    ZERO tmux `set-option` writes when no pane's semantic identity changed.
+    """
+    env = dict(os.environ if environment is None else environment)
+    resolved_home = (home or Path(env.get("HOME", str(Path.home())))).expanduser()
+    base_cmd = ["tmux", "-L", socket_name] if socket_name else _tmux_command(env)
+
+    def _run_tmux(args: list[str], *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+        if tmux_runner is not None and input_text is None:
+            return tmux_runner(args)
+        return subprocess.run(
+            args,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+
+    raw_panes = list_raw_panes(
+        environment=env,
+        tmux_runner=(lambda args: _run_tmux(base_cmd + args[len(_tmux_command(env)):])) if socket_name else tmux_runner,
+    )
+    if not raw_panes:
+        return False
+
+    live = _resolve_raw_panes(
+        raw_panes,
+        only_agents=False,
+        env=env,
+        resolved_home=resolved_home,
+        exists_fn=_default_process_exists,
+    )
+    raw_by_id = {p.pane_id: p for p in raw_panes}
+    pane_windows = {p.pane_id: p.window_id for p in live}
+
+    desired_map: dict[str, agent_identity.PaneIdentity] = {}
+    for item in live:
+        if not item.agent:
+            continue
+        raw = raw_by_id.get(item.pane_id)
+        if raw is None:
+            continue
+        built = agent_identity.build_pane_identity(
+            harness=item.agent,
+            owner=item.current_command,
+            model_id=item.model_id,
+            display_name=item.model_display,
+            effort=item.effort,
+            source=item.identity_source,
+            session_id=item.session_id,
+            pane_id=item.pane_id,
+            pane_tty=item.pane_tty,
+            socket_path=raw.socket_path,
+            server_pid=raw.server_pid,
+            process_pid=int(raw.pane_pid) if raw.pane_pid.isdigit() else 0,
+        )
+        if built is not None:
+            desired_map[item.pane_id] = built
+
+    desired_map = agent_identity.disambiguate_chips(desired_map, pane_windows)
+
+    cmds: list[str] = []
+    for raw in raw_panes:
+        desired = desired_map.get(raw.pane_id)
+        if desired is None:
+            if raw.ident_owner or raw.ident_chip or raw.ident_record:
+                for opt in IDENTITY_OPTIONS:
+                    cmds.append(shlex.join(("set-option", "-pq", "-u", "-t", raw.pane_id, opt)))
+            continue
+        existing = agent_identity.PaneIdentity.from_record_json(raw.ident_record)
+        # Preserve live process pid/started_at ONLY for the same session & owner
+        if (
+            existing is not None
+            and existing.harness == desired.harness
+            and existing.owner == desired.owner
+            and (not desired.session_id or not existing.session_id or existing.session_id == desired.session_id)
+            and existing.process_pid
+            and existing.process_started_at
+        ):
+            desired = agent_identity.PaneIdentity(
+                harness=desired.harness,
+                harness_key=desired.harness_key,
+                harness_label=desired.harness_label,
+                owner=desired.owner,
+                chip=desired.chip,
+                model_id=desired.model_id,
+                model_display=desired.model_display,
+                model_short=desired.model_short,
+                effort=desired.effort,
+                source=desired.source,
+                session_id=desired.session_id,
+                pane_id=desired.pane_id,
+                pane_tty=desired.pane_tty,
+                socket_path=desired.socket_path,
+                server_pid=desired.server_pid,
+                process_pid=existing.process_pid,
+                process_started_at=existing.process_started_at,
+                updated_at=desired.updated_at,
+            )
+        if (
+            existing is not None
+            and raw.ident_owner == desired.owner
+            and raw.ident_chip == desired.chip
+            and existing.semantic_key() == desired.semantic_key()
+        ):
+            continue
+        if raw.ident_owner != desired.owner:
+            cmds.append(shlex.join(("set-option", "-pq", "-t", raw.pane_id, PANE_IDENTITY_OWNER_OPTION, desired.owner)))
+        if raw.ident_chip != desired.chip:
+            cmds.append(shlex.join(("set-option", "-pq", "-t", raw.pane_id, PANE_IDENTITY_CHIP_OPTION, desired.chip)))
+        cmds.append(
+            shlex.join(("set-option", "-pq", "-t", raw.pane_id, PANE_IDENTITY_RECORD_OPTION, desired.to_record_json()))
+        )
+
+    if not cmds:
+        return False
+    proc = _run_tmux([*base_cmd, "source-file", "-"], input_text="\n".join(cmds) + "\n")
+    return proc.returncode == 0
 
 
 def resolve_pane_spec(

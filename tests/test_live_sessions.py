@@ -96,8 +96,18 @@ class LiveSessionsUnitTests(unittest.TestCase):
     def test_pane_format_queries_pane_current_path_last(self) -> None:
         fmt = live_mod._pane_format()
         fields = fmt.split(live_mod.FIELD_SEP)
-        self.assertEqual(len(fields), 20)
-        self.assertEqual(fields[-4:-1], ["#{pane_top}", "#{pane_left}", "#{E:@aipane-pane-state}"])
+        self.assertEqual(len(fields), 23)
+        self.assertEqual(
+            fields[-7:-1],
+            [
+                "#{pane_top}",
+                "#{pane_left}",
+                "#{E:@aipane-pane-state}",
+                "#{@aipane-ident-owner}",
+                "#{@aipane-ident-chip}",
+                "#{@aipane-ident-record}",
+            ],
+        )
         self.assertEqual(fields[-1], "#{pane_current_path}")
         # Legacy 17-field lines stay parseable for existing unit mocks.
         raw_legacy = _make_raw_line("%42", cwd="/Users/demo/CloudDrives/BaiduPan/sub dir", in_mode="1")

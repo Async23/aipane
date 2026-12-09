@@ -138,6 +138,19 @@ The session picker displays `? Needs input` and `* Running`. Across sessions,
 it lists waiting panes first, then running panes, then the remaining live
 sessions. Within each group it prefers the current window.
 
+## Pane identity indicators
+
+Beside the activity badge, each live agent pane shows a compact pure-ASCII
+identity chip (`<ai-key>/<model-short>`, e.g. `a/neon`, `c/qwen4`, `c/k3`,
+`g/4.7`, `x/astra`, `d/flash`, `k/k3.1`, `m/m4`) before `#{pane_title}` without
+adding extra colours or square brackets. When the active model is not yet
+confirmed, only the harness key (`a`/`c`/`x`/`g`/`d`/`p`/`k`/`m`) is shown.
+Identity persists while an agent is idle and hides automatically as soon as the
+pane exits to a shell or dies (guarded by `@aipane-ident-owner ==
+#{pane_current_command}`). Full harness name, model display name, raw model ID,
+and reasoning `effort` appear in the `⌘⌥P` (`prefix+Q`) session picker columns
+and preview pane, and are searchable directly in the filter box.
+
 The existing activity probe projects waiting only on changes. It reads
 Antigravity's approval flag and matched `ask_question` hook IDs, Claude's
 foreground session registry, Codex's unanswered Plan-mode calls, dsh's

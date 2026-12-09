@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""CLI for pane-local Agent identity (harness / model / effort) projection."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+LIB_DIR = Path(__file__).resolve().parents[1] / "lib"
+if str(LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(LIB_DIR))
+
+import agent_identity  # noqa: E402
+
+
+def _read_stdin_json() -> dict:
+    if sys.stdin.isatty():
+        return {}
+    try:
+        data = json.load(sys.stdin)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="aipane-identity")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    rep = sub.add_parser("report")
+    rep.add_argument("--harness", required=True)
+    rep.add_argument("--pane", default=os.environ.get("TMUX_PANE", ""))
+    rep.add_argument("--socket-name")
+    rep.add_argument("--model", default="")
+    rep.add_argument("--display", default="")
+    rep.add_argument("--effort", default="")
+    rep.add_argument("--source", default="")
+    rep.add_argument("--session-id", default="")
+    rep.add_argument(
+        "--from-claude-statusline",
+        action="store_true",
+        help="read Claude Code statusLine JSON payload from stdin",
+    )
+
+    clr = sub.add_parser("clear")
+    clr.add_argument("--pane", default=os.environ.get("TMUX_PANE", ""))
+    clr.add_argument("--socket-name")
+
+    ins = sub.add_parser("inspect")
+    ins.add_argument("--pane", default=os.environ.get("TMUX_PANE", ""))
+    ins.add_argument("--socket-name")
+    ins.add_argument("--json", action="store_true")
+
+    args = parser.parse_args()
+    pane = (args.pane or "").strip()
+    if not pane:
+        return 0
+
+    if args.command == "clear":
+        agent_identity.clear_pane_identity(pane, socket_name=args.socket_name)
+        return 0
+
+    if args.command == "inspect":
+        state = agent_identity._read_tmux_pane_identity_state(pane, socket_name=args.socket_name)
+        if state is None:
+            return 1
+        rec = agent_identity.PaneIdentity.from_record_json(state["ident_record"])
+        valid = (
+            rec is not None
+            and state["pane_dead"] != "1"
+            and rec.matches_pane(
+                pane_id=pane,
+                current_command=state["current_command"],
+                socket_path=state["socket_path"],
+                server_pid=state["server_pid"],
+                pane_tty=state["pane_tty"],
+            )
+        )
+        if args.json:
+            out = {
+                "pane_id": pane,
+                "current_command": state["current_command"],
+                "valid": valid,
+                "chip": state["ident_chip"] if valid else "",
+                "identity": rec.to_record_dict() if (valid and rec is not None) else None,
+            }
+            json.dump(out, sys.stdout, ensure_ascii=False, separators=(",", ":"))
+            sys.stdout.write("\n")
+        else:
+            print(state["ident_chip"] if valid else "")
+        return 0
+
+    # report
+    model_id = args.model
+    display = args.display
+    effort = args.effort
+    source = args.source
+    session_id = args.session_id
+
+    if args.from_claude_statusline:
+        payload = _read_stdin_json()
+        home = Path(os.environ.get("HOME", str(Path.home()))).expanduser()
+        mid, disp, eff, src = agent_identity.extract_claude_statusline_payload(payload, home=home)
+        model_id = mid or model_id
+        display = disp or display
+        effort = eff or effort
+        source = src or source
+        if not session_id and isinstance(payload.get("session_id"), str):
+            session_id = payload["session_id"]
+
+    agent_identity.publish_pane_identity(
+        pane,
+        harness=args.harness,
+        model_id=model_id,
+        display_name=display,
+        effort=effort,
+        source=source,
+        session_id=session_id,
+        socket_name=args.socket_name,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except Exception:
+        raise SystemExit(0)

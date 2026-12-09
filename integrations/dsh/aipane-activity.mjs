@@ -55,10 +55,19 @@ export function apply(ctx) {
       }
       const roots = new Set(rootAgents(ctx.agents))
       const entries = [...agents]
-      const snapshot = entries.map(([agent, status]) => ({
-        id: agent.session?.id || agent.id || "", status,
-        ...(roots.has(agent) ? { cwd: agent.session?.header?.cwd || "" } : {}),
-      }))
+      const snapshot = entries.map(([agent, status]) => {
+        const cfg = agent.session?.header?.config || agent.config || {}
+        const model = typeof cfg.model === "string" && cfg.model ? cfg.model : ""
+        const effort = typeof cfg.reasoningEffort === "string" && cfg.reasoningEffort
+          ? cfg.reasoningEffort
+          : (typeof cfg.effort === "string" && cfg.effort ? cfg.effort : "")
+        return {
+          id: agent.session?.id || agent.id || "", status,
+          ...(roots.has(agent) ? { cwd: agent.session?.header?.cwd || "" } : {}),
+          ...(roots.has(agent) && model ? { model } : {}),
+          ...(roots.has(agent) && effort ? { effort } : {}),
+        }
+      })
       const value = {
         version: 1, instance, pid: process.pid, sequence, updated_at: Date.now(),
         pane_id: pane, socket, server_pid: serverPid,

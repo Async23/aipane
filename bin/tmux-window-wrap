@@ -9,6 +9,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import unicodedata
@@ -62,7 +63,27 @@ THEME_PROBE_INTERVAL = 5.0
 THEME_SKIP_PROBE_INTERVAL = 30.0
 _ACTIVITY_CONTROLLERS = {}
 _LAST_PROBE_CONTEXT = {}
+_IDENTITY_SYNC_LOCK = threading.Lock()
 ANIMATION_TICK_ENVIRONMENT = "TMUX_WINDOW_WRAP_ANIMATION_TICK"
+
+
+def _trigger_identity_sync(socket_name):
+    """Best-effort non-blocking pane identity sync; never stalls animation frames."""
+    if not _IDENTITY_SYNC_LOCK.acquire(blocking=False):
+        return
+
+    def _worker():
+        try:
+            import live_sessions
+
+            live_sessions.sync_live_pane_identities(socket_name=socket_name)
+        except Exception:
+            pass
+        finally:
+            _IDENTITY_SYNC_LOCK.release()
+
+    thread = threading.Thread(target=_worker, name="aipane-ident-sync", daemon=True)
+    thread.start()
 REFRESH_CLIENTS_COMMAND = "#{L:refresh-client -S -t #{q:client_name};}"
 ANIMATION_CLIENT_FILTER = (
     "#{&&:#{!=:#{status},off},"
@@ -1574,6 +1595,7 @@ def animate_status(
                         listed_panes=reusable_panes,
                         processes=reused_processes,
                     )
+                    _trigger_identity_sync(socket_name)
                 else:
                     presence_changed = refresh_agent_presence(socket_name)
                 if presence_changed:

@@ -19,6 +19,7 @@ EXPECTED_LINKS = (
     "aipane-sessions",
     "aipane-cleanup",
     "aipane-activity",
+    "aipane-identity",
     "ai-restart",
     "aipane-dsh-tui-pill",
     "tmux-window-wrap",
@@ -74,7 +75,7 @@ class InstallScriptTests(unittest.TestCase):
             # Re-running is idempotent.
             second = self.run_installer(home)
             self.assertEqual(second.returncode, 0, second.stderr)
-            self.assertIn("linked: 0, unchanged: 16", second.stdout)
+            self.assertIn(f"linked: 0, unchanged: {len(EXPECTED_LINKS)}", second.stdout)
 
             doctor = subprocess.run(
                 ["python3", str(DOCTOR_BIN), "--root", str(REPO_ROOT), "--home", str(home)],

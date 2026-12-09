@@ -47,6 +47,7 @@ LIB_DIR = ROOT / "lib"
 if str(LIB_DIR) not in sys.path:
     sys.path.insert(0, str(LIB_DIR))
 
+import agent_identity  # noqa: E402
 import agent_sessions  # noqa: E402
 import live_sessions  # noqa: E402
 import tui_picker  # noqa: E402
@@ -285,6 +286,48 @@ def _disk_state_col(is_ide: bool, *, color: bool) -> str:
     return f"{DIM}○{RESET} " if color else "○ "
 
 
+def _live_column_layout(list_width: int, compact: bool) -> dict[str, int]:
+    """Compute exact cell widths for Live/Active/All picker rows & header."""
+    if compact:
+        if list_width >= 48:
+            where_w, sep_wt, tool_w, sep_tm, model_w, sep_me, effort_w, sep_et = (
+                11, 1, 6, 1, 9, 0, 0, 2,
+            )
+        else:
+            where_w, sep_wt, tool_w, sep_tm, model_w, sep_me, effort_w, sep_et = (
+                11, 1, 6, 0, 0, 0, 0, 2,
+            )
+    elif list_width >= 76:
+        where_w, sep_wt, tool_w, sep_tm, model_w, sep_me, effort_w, sep_et = (
+            18, 2, 6, 2, 11, 1, 6, 2,
+        )
+    elif list_width >= 68:
+        where_w, sep_wt, tool_w, sep_tm, model_w, sep_me, effort_w, sep_et = (
+            17, 1, 6, 1, 10, 1, 6, 2,
+        )
+    elif list_width >= 60:
+        where_w, sep_wt, tool_w, sep_tm, model_w, sep_me, effort_w, sep_et = (
+            15, 1, 6, 1, 10, 1, 6, 2,
+        )
+    else:
+        where_w, sep_wt, tool_w, sep_tm, model_w, sep_me, effort_w, sep_et = (
+            14, 1, 6, 1, 9, 1, 5, 1,
+        )
+    fixed = 2 + where_w + sep_wt + tool_w + sep_tm + model_w + sep_me + effort_w + sep_et
+    title_w = max(8, list_width - fixed)
+    return {
+        "where_w": where_w,
+        "sep_wt": sep_wt,
+        "tool_w": tool_w,
+        "sep_tm": sep_tm,
+        "model_w": model_w,
+        "sep_me": sep_me,
+        "effort_w": effort_w,
+        "sep_et": sep_et,
+        "title_w": title_w,
+    }
+
+
 def format_live_columns(
     item: live_sessions.LivePaneSession,
     *,
@@ -308,9 +351,14 @@ def format_live_columns(
     raw_title = tui_picker.display_text(item.title)
     tail = Path(item.cwd).name if item.cwd else ""
 
+    lay = _live_column_layout(list_width, compact)
+    where_w = lay["where_w"]
+    tool_w = lay["tool_w"]
+    model_w = lay["model_w"]
+    effort_w = lay["effort_w"]
+    title_w = lay["title_w"]
+
     if compact:
-        where_w, tool_w = 11, 6
-        title_w = max(8, list_width - (2 + where_w + 1 + tool_w + 2))
         where_col = tui_picker.cell(_clip_coord_compact(coord_text, where_w), where_w)
         if is_origin_pane:
             if raw_title:
@@ -322,10 +370,7 @@ def format_live_columns(
         else:
             fallback = tail or item.current_command or "untitled"
             title_src = f"{DIM}({fallback}){RESET}" if color else f"({fallback})"
-        sep_wt = " "
     else:
-        where_w, tool_w = 20, 7
-        title_w = max(10, list_width - (2 + where_w + 2 + tool_w + 2))
         coord_w = tui_picker.cell_width(coord_text)
         rem = where_w - coord_w - 1
         self_in_title = False
@@ -351,7 +396,6 @@ def format_live_columns(
         else:
             fallback = tail or item.current_command or "untitled"
             title_src = f"{DIM}({fallback}){RESET}" if color else f"({fallback})"
-        sep_wt = "  "
 
     if color:
         if is_ai:
@@ -362,8 +406,29 @@ def format_live_columns(
     else:
         tool_styled = tag
     tool_col = tui_picker.cell(tool_styled, tool_w)
+
+    parts = [st_col, where_col, " " * lay["sep_wt"], tool_col]
+    if model_w > 0:
+        model_label = tui_picker.display_text(item.model_display or item.model_short or "")
+        if model_label:
+            model_styled = f"{BOLD}{model_label}{RESET}" if color else model_label
+        else:
+            model_styled = f"{DIM}—{RESET}" if color else "—"
+        parts.append(" " * lay["sep_tm"])
+        parts.append(tui_picker.cell(model_styled, model_w))
+    if effort_w > 0:
+        eff_label = tui_picker.display_text(item.effort or "")
+        if eff_label:
+            eff_styled = f"{MAGENTA}{eff_label}{RESET}" if color else eff_label
+        else:
+            eff_styled = f"{DIM}—{RESET}" if color else "—"
+        parts.append(" " * lay["sep_me"])
+        parts.append(tui_picker.cell(eff_styled, effort_w))
+
     title_col = tui_picker.cell(title_src, title_w)
-    return f"{st_col}{where_col}{sep_wt}{tool_col}  {title_col}"
+    parts.append(" " * lay["sep_et"])
+    parts.append(title_col)
+    return "".join(parts)
 
 
 def format_disk_columns(
@@ -373,6 +438,7 @@ def format_disk_columns(
     list_width: int = 68,
     compact: bool = False,
     show_closed_prefix: bool = True,
+    show_identity_cols: bool = False,
     color: bool = True,
 ) -> str:
     """Render fixed-cell-width visible columns for a closed disk or IDE session."""
@@ -383,18 +449,32 @@ def format_disk_columns(
     age = _short_age(str(entry.get("mtime", "")), now_ts)
     st_col = _disk_state_col(is_ide, color=color)
 
-    if compact:
-        where_w, tool_w = 11, 6
+    if show_identity_cols:
+        lay = _live_column_layout(list_width, compact)
+        where_w = lay["where_w"]
+        tool_w = lay["tool_w"]
+        model_w = lay["model_w"]
+        effort_w = lay["effort_w"]
+        title_w = lay["title_w"]
+        sep_wt = " " * lay["sep_wt"]
+    elif compact:
+        lay = None
+        where_w, tool_w, model_w, effort_w = 11, 6, 0, 0
         title_w = max(8, list_width - (2 + where_w + 1 + tool_w + 2))
+        sep_wt = " "
+    else:
+        lay = None
+        where_w, tool_w, model_w, effort_w = 20, 7, 0, 0
+        title_w = max(10, list_width - (2 + where_w + 2 + tool_w + 2))
+        sep_wt = "  "
+
+    if compact:
         where_plain = f"IDE {age}" if is_ide else f"{age} ago"
         where_styled = (
             f"{MAGENTA}IDE{RESET} {DIM}{age}{RESET}" if (is_ide and color)
             else (f"{DIM}{where_plain}{RESET}" if color else where_plain)
         )
-        sep_wt = " "
     else:
-        where_w, tool_w = 20, 7
-        title_w = max(10, list_width - (2 + where_w + 2 + tool_w + 2))
         if is_ide:
             where_styled = (
                 f"{MAGENTA}IDE{RESET} {DIM}· {age} ago{RESET}"
@@ -404,7 +484,6 @@ def format_disk_columns(
         else:
             where_plain = f"closed · {age} ago" if show_closed_prefix else f"{age} ago"
             where_styled = f"{DIM}{where_plain}{RESET}" if color else where_plain
-        sep_wt = "  "
 
     where_col = tui_picker.cell(where_styled, where_w)
     if color:
@@ -421,6 +500,19 @@ def format_disk_columns(
         untitled = f"(untitled · {_short_sid(sid)})"
         title_src = f"{DIM}{untitled}{RESET}" if color else untitled
     title_col = tui_picker.cell(title_src, title_w)
+
+    if lay is not None:
+        dash = f"{DIM}—{RESET}" if color else "—"
+        parts = [st_col, where_col, sep_wt, tool_col]
+        if model_w > 0:
+            parts.append(" " * lay["sep_tm"])
+            parts.append(tui_picker.cell(dash, model_w))
+        if effort_w > 0:
+            parts.append(" " * lay["sep_me"])
+            parts.append(tui_picker.cell(dash, effort_w))
+        parts.append(" " * lay["sep_et"])
+        parts.append(title_col)
+        return "".join(parts)
     return f"{st_col}{where_col}{sep_wt}{tool_col}  {title_col}"
 
 
@@ -438,7 +530,13 @@ def _live_search_tokens(
         f"{item.window_index}.{item.pane_index}",
         item.agent,
         item.agent_alias,
+        agent_identity.harness_label(item.agent),
         item.current_command,
+        item.model_id,
+        item.model_display,
+        item.model_short,
+        item.effort,
+        item.identity_chip,
         item.title,
         item.pane_title,
         item.cwd,
@@ -537,6 +635,7 @@ def format_disk_row(
     compact_width: int = 50,
     primary_compact: bool = False,
     show_closed_prefix: bool = True,
+    show_identity_cols: bool = False,
     pad_width: int = tui_picker.SEARCH_PAD_WIDTH,
     color: bool = True,
 ) -> str:
@@ -554,6 +653,7 @@ def format_disk_row(
             list_width=list_width,
             compact=primary_compact,
             show_closed_prefix=show_closed_prefix,
+            show_identity_cols=show_identity_cols,
             color=color,
         ),
         keep_ansi=color,
@@ -565,6 +665,7 @@ def format_disk_row(
             list_width=compact_width,
             compact=True,
             show_closed_prefix=show_closed_prefix,
+            show_identity_cols=show_identity_cols,
             color=color,
         ),
         keep_ansi=color,
@@ -583,6 +684,25 @@ def format_disk_row(
     ))
 
 
+def _format_live_header_line(where_label: str, width: int, compact: bool) -> str:
+    lay = _live_column_layout(width, compact)
+    parts = [
+        "  ",
+        tui_picker.cell(where_label, lay["where_w"]),
+        " " * lay["sep_wt"],
+        tui_picker.cell("TOOL", lay["tool_w"]),
+    ]
+    if lay["model_w"] > 0:
+        parts.append(" " * lay["sep_tm"])
+        parts.append(tui_picker.cell("MODEL", lay["model_w"]))
+    if lay["effort_w"] > 0:
+        parts.append(" " * lay["sep_me"])
+        parts.append(tui_picker.cell("EFFORT", lay["effort_w"]))
+    parts.append(" " * lay["sep_et"])
+    parts.append(tui_picker.cell("TITLE", lay["title_w"]))
+    return "".join(parts)
+
+
 def format_header_row(
     tab: str = "live",
     *,
@@ -593,31 +713,35 @@ def format_header_row(
 ) -> str:
     if tab == "history":
         wide_where, comp_where = "AGE / SOURCE", "AGE"
-    elif tab == "all":
-        wide_where, comp_where = "PANE / SOURCE", "WHERE"
-    else:
-        wide_where, comp_where = "PANE / WINDOW", "PANE"
-
-    if primary_compact:
-        wide_title_w = max(8, list_width - 22)
-        wide_plain = (
+        if primary_compact:
+            wide_title_w = max(8, list_width - 22)
+            wide_plain = (
+                f"  {tui_picker.cell(comp_where, 11)} "
+                f"{tui_picker.cell('TOOL', 6)}  "
+                f"{tui_picker.cell('TITLE', wide_title_w)}"
+            )
+        else:
+            wide_title_w = max(10, list_width - 33)
+            wide_plain = (
+                f"  {tui_picker.cell(wide_where, 20)}  "
+                f"{tui_picker.cell('TOOL', 7)}  "
+                f"{tui_picker.cell('TITLE', wide_title_w)}"
+            )
+        comp_title_w = max(8, compact_width - 22)
+        comp_plain = (
             f"  {tui_picker.cell(comp_where, 11)} "
             f"{tui_picker.cell('TOOL', 6)}  "
-            f"{tui_picker.cell('TITLE', wide_title_w)}"
+            f"{tui_picker.cell('TITLE', comp_title_w)}"
         )
     else:
-        wide_title_w = max(10, list_width - 33)
-        wide_plain = (
-            f"  {tui_picker.cell(wide_where, 20)}  "
-            f"{tui_picker.cell('TOOL', 7)}  "
-            f"{tui_picker.cell('TITLE', wide_title_w)}"
+        if tab == "all":
+            wide_where, comp_where = "PANE / SOURCE", "WHERE"
+        else:
+            wide_where, comp_where = "PANE / WINDOW", "PANE"
+        wide_plain = _format_live_header_line(
+            comp_where if primary_compact else wide_where, list_width, primary_compact
         )
-    comp_title_w = max(8, compact_width - 22)
-    comp_plain = (
-        f"  {tui_picker.cell(comp_where, 11)} "
-        f"{tui_picker.cell('TOOL', 6)}  "
-        f"{tui_picker.cell('TITLE', comp_title_w)}"
-    )
+        comp_plain = _format_live_header_line(comp_where, compact_width, True)
     wide_disp = f"{DIM}{wide_plain}{RESET}" if color else wide_plain
     comp_disp = f"{DIM}{comp_plain}{RESET}" if color else comp_plain
     return "\t".join(("hdr", "-", "", "", "", wide_disp, comp_disp))
@@ -1352,6 +1476,7 @@ class SessionPickerServer:
 
         if tab in ("history", "all"):
             show_closed = tab != "history"
+            show_ident = tab == "all"
             for entry in disk_snap:
                 sid = str(entry.get("session_id", ""))
                 if not first_meta[0]:
@@ -1364,6 +1489,7 @@ class SessionPickerServer:
                         compact_width=comp_w,
                         primary_compact=is_compact,
                         show_closed_prefix=show_closed,
+                        show_identity_cols=show_ident,
                         pad_width=pad_w,
                         color=self.use_color,
                     )
@@ -1411,6 +1537,19 @@ class SessionPickerServer:
             if p.agent or p.session_id:
                 if p.title:
                     header_parts.append(f"{bold}Title:{reset} {p.title}")
+                if p.agent:
+                    h_label = agent_identity.harness_label(p.agent) or tag
+                    h_key = agent_identity.harness_key(p.agent)
+                    h_chip = f" ({p.identity_chip})" if p.identity_chip else (f" ({h_key})" if h_key else "")
+                    header_parts.append(f"{bold}Harness:{reset} {h_label}{dim}{h_chip}{reset}")
+                    if p.model_display or p.model_id:
+                        m_disp = p.model_display or p.model_id
+                        m_raw = f" ({p.model_id})" if (p.model_id and p.model_id != m_disp) else ""
+                        eff_part = f"  {MAGENTA if use_color else ''}{p.effort}{reset}" if p.effort else ""
+                        src_part = f"  {dim}[{p.identity_source}]{reset}" if p.identity_source else ""
+                        header_parts.append(f"{bold}Model:{reset} {m_disp}{dim}{m_raw}{reset}{eff_part}{src_part}")
+                    elif p.effort:
+                        header_parts.append(f"{bold}Effort:{reset} {MAGENTA if use_color else ''}{p.effort}{reset}")
                 if p.session_id:
                     sid_base = f"SID: {p.session_id}"
                     auth_part = f"  ({p.authority})" if p.authority else ""
