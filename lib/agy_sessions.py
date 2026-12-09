@@ -615,7 +615,8 @@ def recovery_metadata(record: dict) -> dict:
     model = record.get("model") or {}
     return {"agy_home": record["agy_home"], "agy_model": model.get("id", ""),
             "agy_effort": model.get("effort", ""), "agy_mode": record.get("cycle_mode", ""),
-            "agy_agent": record.get("agent_name", ""), "agy_route": record.get("route", "")}
+            **({"agy_agent": record["agent_name"]} if "agent_name" in record else {}),
+            "agy_route": record.get("route", "")}
 
 
 def session_writers(sid: str, home: str, environment=None) -> set[int]:

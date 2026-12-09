@@ -10,13 +10,18 @@ retries transient failures, and only then publishes the new pane binding.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
+from contextlib import contextmanager
 import fcntl
 import json
 import os
+import re
 import shlex
+import signal
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -32,6 +37,8 @@ from agent_activity import (  # noqa: E402
     AgentActivity,
     TmuxActivityAdapter,
 )
+from live_sessions import selected_claude_session
+from agy_sessions import AGY_RECOVERY_FIELDS
 from recovery_plan import (GUARD_FIELDS, TOOL_TAGS, RecoveryPlanError, load_sealed_plan,
                            normalize_plan, ensure_unique_sessions, session_identity)
 from recovery_state import PendingStore, recovery_id
@@ -53,6 +60,9 @@ SHELL_COMMANDS = {
 
 FIELD_SEPARATOR = "\x1f"
 AUTO_RESUME_PREFIX = "AIPANE_AUTO_RESUME=1 "
+AGY_INPUT_OWNER = "@aipane-recovery-input-owner"
+AGY_INPUT_STATE = ("#{pid}/#{pane_id}/#{pane_pid}/#{pane_current_command}/#{pane_in_mode}/"
+                   "#{pane_synchronized}/#{pane_input_off}/#{" + AGY_INPUT_OWNER + "}")
 
 
 class RestoreExecutionError(RuntimeError):
@@ -70,7 +80,7 @@ def positive_float(environment: dict[str, str], name: str, default: float) -> fl
 
 
 def nonnegative_float(
-    environment: dict[str, str], name: str, default: float
+    environment: Mapping[str, str], name: str, default: float
 ) -> float:
     try:
         value = float(environment.get(name, str(default)))
@@ -79,6 +89,13 @@ def nonnegative_float(
     if value < 0:
         raise RestoreExecutionError(f"{name} must not be negative")
     return value
+
+
+def configured_pending_store(environment: Mapping[str, str], state_dir: Path,
+                             server: tuple[str, str] | None = None) -> PendingStore:
+    path = Path(environment.get("AIPANE_RESTORE_PENDING", str(state_dir / "restore-pending.json")))
+    max_age = nonnegative_float(environment, "AI_RESTORE_PENDING_MAX_AGE", 0)
+    return PendingStore(path, max_age, server)
 
 
 def positive_int(environment: dict[str, str], name: str, default: int) -> int:
@@ -331,6 +348,85 @@ class Tmux:
         completed = self.run("capture-pane", "-p", "-t", target)
         return completed.stdout if completed.returncode == 0 else ""
 
+    def agy_prompt_shell_pid(self, target: str, *, input_off: bool = False) -> str:
+        """Return the enclosing shell PID only at the native editor's empty prompt."""
+        # One tmux command queue reads the cursor and screen. History can quote
+        # an entire prompt, so only the active, single-line editor counts.
+        fmt = ("#{pane_current_command} #{pane_in_mode} #{cursor_flag} #{cursor_x} "
+               "#{cursor_y} #{pane_width} #{pane_pid} #{pane_synchronized} #{pane_input_off}")
+        result = self.run("display-message", "-p", "-t", target, fmt, ";",
+                          "capture-pane", "-e", "-p", "-t", target)
+        rows = result.stdout.splitlines()
+        fields = rows.pop(0).split() if rows else []
+        if (result.returncode or len(fields) != 9 or fields[:4] != ["agy", "0", "1", "2"]
+                or fields[7:] != ["0", str(int(input_off))]):
+            return ""
+        if not all(field.isdigit() for field in fields[4:]):
+            return ""
+        y, width = int(fields[4]), int(fields[5])
+        if not 0 < y < len(rows) - 1:
+            return ""
+        sgr = re.compile(r"\x1b\[[0-9;:]*m")
+        border = "─" * width
+        if any(sgr.sub("", rows[i]) != border for i in (y - 1, y + 1)):
+            return ""
+        if any(sgr.sub("", row) == border for row in rows[y + 2:]):
+            return ""
+        prompt = sgr.sub("", rows[y])
+        if prompt == ">":
+            return fields[6]
+        # A copied mode hint in an editable draft has the input's color.
+        # Native hint text has its own color, beginning after the prompt space.
+        hint = prompt.removeprefix("> ")
+        if hint == prompt or not re.search(r" \x1b\[[0-9;:]+m", rows[y]):
+            return ""
+        for known in ("Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+                      "Plan mode: research & plan only (shift+tab to cycle)",
+                      "Accept-edits mode: file edits auto-approved (shift+tab to cycle)"):
+            if hint == known or (hint.endswith("...") and "mode: " in hint and known.startswith(hint[:-3])):
+                return fields[6]
+        return ""
+
+    @contextmanager
+    def hold_agy_input(self, item: dict, shell_pid: str):
+        target = item["pane_id"]
+        owner = uuid.uuid4().hex
+        expected = f"{item['server_pid']}/{target}/{shell_pid}/agy/0/0/0/"
+        acquire = [*self.command, "if-shell", "-F", "-t", target, f"#{{==:{AGY_INPUT_STATE},{expected}}}",
+                   f"set-option -p -t {target} {AGY_INPUT_OWNER} {owner} ; select-pane -d -t {target} ; display-message -p held"]
+        release = [*self.command, "if-shell", "-F", "-t", target, f"#{{==:#{{{AGY_INPUT_OWNER}}},{owner}}}",
+                   f"select-pane -e -t {target} ; set-option -pu -t {target} {AGY_INPUT_OWNER}"]
+        # The guardian owns both tmux operations. EOF from the executor also
+        # releases the pane after SIGKILL. A pre-existing input lock is never adopted.
+        script = (f'if [ "$({shlex.join(acquire)})" != held ]; then exit 1; fi\n'
+                  "trap '' PIPE\nprintf 'held\\n'\nIFS= read -r done\n"
+                  f"exec {shlex.join(release)}")
+        with subprocess.Popen(["/bin/sh", "-c", script], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, text=True, start_new_session=True) as guardian:
+            try:
+                yield owner if guardian.stdout.readline().strip() == "held" else ""
+            finally:
+                guardian.stdin.close()
+
+    def submit_after_agy_exit(self, item: dict, shell_pid: str, owner: str, command: str) -> bool:
+        target = item["pane_id"]
+        shell = self.current_command(target)
+        if not shell or shell.lower() not in SHELL_COMMANDS:
+            return False
+        expected = f"{item['server_pid']}/{target}/{shell_pid}/{shell}/0/0/1/{owner}"
+        condition = f"#{{==:{AGY_INPUT_STATE},{expected}}}"
+        enable = f"select-pane -e -t {target}"
+        # Input stayed disabled while the editor exited. Clear any residual
+        # terminal bytes on the original shell before submitting a command.
+        clear = f"{enable} ; send-keys -t {target} C-c ; select-pane -d -t {target}"
+        cleared = self.run("if-shell", "-F", "-t", target, condition, clear, "display-message -p changed")
+        if cleared.returncode or cleared.stdout.strip():
+            return False
+        send = shlex.join(["send-keys", "-t", target, "-l", "--", command])
+        finished = f"{enable} ; {send} ; send-keys -t {target} Enter ; set-option -pu -t {target} {AGY_INPUT_OWNER}"
+        result = self.run("if-shell", "-F", "-t", target, condition, finished, "display-message -p changed")
+        return result.returncode == 0 and not result.stdout.strip()
+
     def default_shell(self) -> str:
         completed = self.run("show-option", "-gv", "default-shell")
         configured = completed.stdout.strip() if completed.returncode == 0 else ""
@@ -523,22 +619,12 @@ class RestoreExecutor:
             or Path(environment.get("XDG_DATA_HOME", Path.home() / ".local/share"))
             / "aipane"
         )
-        pending_path = Path(
-            environment.get(
-                "AIPANE_RESTORE_PENDING",
-                str(self.state_dir / "restore-pending.json"),
-            )
-        )
-        pending_max_age = nonnegative_float(
-            environment, "AI_RESTORE_PENDING_MAX_AGE", 0
-        )
         self.tmux = Tmux(environment)
-        self.store = PendingStore(pending_path, pending_max_age, None)
+        self.store = configured_pending_store(environment, self.state_dir)
+        self.lock_path = self.store.lock_path
         self.log_path = Path(
             environment.get("AIPANE_RESTORE_LOG", str(self.state_dir / "ai-restore.log"))
         )
-        # Overrides may share a pending file even with different state dirs.
-        self.lock_path = pending_path.parent / "restore-executor.lock"
         self.registry_path = Path(
             environment.get(
                 "AIPANE_REGISTRY",
@@ -703,6 +789,25 @@ class RestoreExecutor:
                 return True
         return False
 
+    def native_claude_matches(self, item: dict[str, Any]) -> bool | None:
+        """Return None when a legacy plan can still use argv or its registry binding."""
+        identity = item.get("guard") or item
+        fmt = "#{pane_id}\t#{socket_path}\t#{pid}\t#{pane_current_command}\t#{pane_tty}\t#{pane_current_path}"
+        result = self.tmux.run("display-message", "-p", "-t", item["target"], fmt)
+        fields = result.stdout.rstrip("\n").split("\t")
+        if result.returncode == 0 and len(fields) == 6:
+            pane, socket, server, command, tty, cwd = fields
+            if identity.get("pane_id") and (pane, socket, server) != (
+                identity["pane_id"], identity.get("socket_path"), identity.get("server_pid")
+            ):
+                return False
+            selected = selected_claude_session(pane, command, tty, cwd, self.environment,
+                                               allow_foreground_child=command.lower() not in SHELL_COMMANDS)
+            if selected is not None:
+                return (selected["session_id"] == item.get("sid")
+                        and Path(selected["cwd"]).resolve() == Path(item["cwd"]).resolve())
+        return False if item.get("binding") == "native" else None
+
     def existing_tool_matches(
         self,
         item: dict[str, Any],
@@ -761,21 +866,107 @@ class RestoreExecutor:
             cwd=item["cwd"], dsh_home=item.get("dsh_home", ""), session_root=item.get("session_root", ""),
         )
 
-    def agy_ready(self, item: dict[str, Any]) -> bool:
-        from agy_sessions import current_session, recovery_metadata
-        identity = self.tmux.pane_identity(item["target"])
-        if not identity:
-            return False
-        tty = self.tmux.run("display-message", "-p", "-t", item["target"], "#{pane_tty}")
+    def agy_session(self, item: dict[str, Any]) -> dict | None:
+        from agy_sessions import current_session
+        target = item.get("pane_id") or item["target"]
+        identity = self.tmux.pane_identity(target)
+        if not identity or (item.get("pane_id") and identity !=
+                            (item["pane_id"], item.get("socket_path"), item.get("server_pid"))):
+            return None
+        tty = self.tmux.run("display-message", "-p", "-t", target, "#{pane_tty}")
         if tty.returncode:
-            return False
+            return None
         current = current_session(pane_id=identity[0], socket_path=identity[1], server_pid=identity[2],
                                   pane_tty=tty.stdout.strip(), environment=self.environment)
-        if not current or current["session_id"] != item.get("sid") or Path(current["cwd"]).resolve() != Path(item["cwd"]).resolve():
-            return False
+        if (not current or current["session_id"] != item.get("sid")
+                or Path(current["cwd"]).resolve() != Path(item["cwd"]).resolve()
+                or not current.get("agy_home")
+                or str(Path(current["agy_home"]).resolve()) != session_identity(item, self.environment).store):
+            return None
+        return current
+
+    @staticmethod
+    def agy_config_matches(item: dict[str, Any], current: dict) -> bool:
+        from agy_sessions import recovery_metadata
         metadata = recovery_metadata(current)
+        agent = item.get("agy_agent")
+        if not agent and "--agent" in item["command"]:
+            # Some legacy records retained the command but not its agent metadata.
+            try:
+                args = shlex.split(item["command"])
+            except ValueError:
+                args = []
+            for index, arg in enumerate(args):
+                if arg == "--":
+                    break
+                if arg == "--agent" and index + 1 < len(args):
+                    agent = args[index + 1]
+                elif arg.startswith("--agent="):
+                    agent = arg.removeprefix("--agent=")
+        if agent is not None and current.get("agent_name") != agent:
+            return False
         return all(not item.get(key) or metadata.get(key) == item[key]
-                   for key in ("agy_home", "agy_model", "agy_effort", "agy_mode", "agy_agent", "agy_route"))
+                   for key in AGY_RECOVERY_FIELDS if key not in {"agy_home", "agy_agent"})
+
+    def agy_ready(self, item: dict[str, Any]) -> bool:
+        current = self.agy_session(item)
+        return bool(current and self.agy_config_matches(item, current))
+
+    @staticmethod
+    def agy_idle_for_retry(current: dict) -> bool:
+        return (current["state"] == "idle" and not current.get("has_background_tasks")
+                and not current.get("approval") and not current.get("waiting_questions")
+                and not (current.get("stop") or {}).get("continuationActive"))
+
+    def recover_running_agy(self, item: dict[str, Any], *, retry: bool) -> tuple[Attempt | None, str]:
+        """Verify the running session, or relaunch an idle one with mismatched settings."""
+        from agy_sessions import process_info, session_writers
+        verify = Attempt(item, self.verify_timeout, None, existing_process=True, sent=False)
+        if not retry:
+            return verify, ""
+        current = self.agy_session(item)
+        if not current or not item.get("sid") or self.agy_config_matches(item, current):
+            return verify, ""
+        if not self.agy_idle_for_retry(current):
+            return None, "Antigravity is busy or waiting for input"
+        target = item["pane_id"]
+        if session_writers(item["sid"], current["agy_home"], self.environment) - {current["pid"]}:
+            return None, "Antigravity conversation is also open in another process"
+        shell_pid = self.tmux.agy_prompt_shell_pid(target)
+        if not shell_pid:
+            return None, "could not confirm an empty Antigravity input prompt"
+        shell = process_info(int(shell_pid))
+        if (not shell or not shell["executable"] or shell["executable"].lower() not in SHELL_COMMANDS
+                or shell["tty"] != current.get("tty") or shell["foreground"]):
+            return None, "Antigravity has no enclosing interactive shell for retry"
+        with self.tmux.hold_agy_input(item, shell_pid) as owner:
+            if not owner:
+                return None, "could not isolate input to the original Antigravity pane"
+            if self.tmux.agy_prompt_shell_pid(target, input_off=True) != shell_pid:
+                return None, "Antigravity input changed before retry"
+            latest = self.agy_session(item)
+            if not latest or any(latest.get(key) != current.get(key) for key in ("pid", "started_at", "generation")):
+                return None, "Antigravity foreground session changed"
+            if self.agy_config_matches(item, latest):
+                return verify, ""
+            if not self.agy_idle_for_retry(latest):
+                return None, "Antigravity is busy or waiting for input"
+            try:
+                os.kill(latest["pid"], signal.SIGTERM)
+            except OSError as error:
+                return None, f"could not stop the recorded Antigravity process: {error}"
+            if not self.wait_for_shell(target):
+                return None, "Antigravity did not return to its shell for retry"
+            returned = process_info(int(shell_pid))
+            if (not returned or not returned["foreground"] or returned["started_at"] != shell["started_at"]
+                    or returned["tty"] != shell["tty"] or returned["executable"] != shell["executable"]):
+                return None, "original shell did not regain control of the pane"
+            if session_writers(item["sid"], latest["agy_home"], self.environment):
+                return None, "Antigravity conversation is already open in another process"
+            command = f"cd -- {shlex.quote(item['cwd'])} && {item['command']}"
+            if not self.tmux.submit_after_agy_exit(item, shell_pid, owner, command):
+                return None, "original shell changed or could not accept the Antigravity retry"
+            return Attempt(item, self.verify_timeout, None, existing_process=False, sent=True), ""
 
     def codex_foreground_loaded(self, target: str, sid: str, codex_home: Path) -> bool:
         if not sid:
@@ -807,15 +998,26 @@ class RestoreExecutor:
             return False
         return self.tmux.pane_identity(item["target"]) == expected
 
-    def launch(self, item: dict[str, Any], *, interrupt_running: bool) -> tuple[Attempt | None, str]:
+    def launch(self, item: dict[str, Any], *, interrupt_running: bool,
+               retry_pending: bool = False) -> tuple[Attempt | None, str]:
         target = item["target"]
         if not all(item.get(key) for key in ("pane_id", "socket_path", "server_pid")):
             return None, "saved recovery has no stable pane identity; archive it and confirm a new restart plan"
         if not self.pane_guard_matches(item):
             return None, "pane identity changed since recovery was planned"
+        if item["tool"] == "agy":
+            target = item["pane_id"]
         current = self.tmux.current_command(target)
         if current is None:
             return None, "pane disappeared"
+        native_claude = (self.native_claude_matches(item)
+                         if item["tool"] == "claude" and current.lower() not in SHELL_COMMANDS else None)
+        if native_claude is False:
+            return None, "Claude no longer confirms the requested session; left running"
+        if native_claude:
+            return Attempt(item, self.verify_timeout, None, existing_process=True, sent=False), ""
+        if item["tool"] == "agy" and command_matches("agy", current):
+            return self.recover_running_agy(item, retry=retry_pending or bool(item.get("attempts")))
         matches_existing = self.existing_tool_matches(item, current)
         if interrupt_running and self.tool_running(item, current):
             if item["tool"] == "dsh" and current == "node":
@@ -902,7 +1104,7 @@ class RestoreExecutor:
             now = time.monotonic()
             for identifier, attempt in tuple(active.items()):
                 item = attempt.item
-                target = item["target"]
+                target = item.get("pane_id", item["target"]) if item["tool"] == "agy" else item["target"]
                 current = self.tmux.current_command(target)
                 if current is None:
                     failures[identifier] = "pane disappeared"
@@ -913,9 +1115,12 @@ class RestoreExecutor:
                     and item["command"].startswith(AUTO_RESUME_PREFIX)
                 )
                 auto_claude = auto_launcher and item["tool"] == "claude"
-                matched_claude = self.claude_resume_matches(item) if auto_claude else False
-                if self.tool_running(item, current) or matched_claude:
-                    if auto_claude and not matched_claude:
+                native_claude = (self.native_claude_matches(item)
+                                 if item["tool"] == "claude" and current.lower() not in SHELL_COMMANDS else None)
+                matched_claude = (native_claude if native_claude is not None else
+                                  auto_claude and self.claude_resume_matches(item))
+                if native_claude is not None or matched_claude or self.tool_running(item, current):
+                    if (auto_claude or native_claude is not None) and not matched_claude:
                         attempt.seen_running = True
                         attempt.running_since = None
                         if now >= deadlines[identifier]:
@@ -1016,6 +1221,8 @@ class RestoreExecutor:
                         )
                         active.pop(identifier)
                         continue
+                    elif item["tool"] == "agy" and attempt.seen_running:
+                        failures[identifier] = "Antigravity did not confirm the requested conversation and settings"
                     elif item["tool"] == "dsh" and attempt.seen_running:
                         failures[identifier] = "dsh TUI did not select the requested session before timeout"
                     elif item["tool"] == "grok" and attempt.seen_running:
@@ -1034,9 +1241,17 @@ class RestoreExecutor:
         if not sid:
             return True
         tag = TOOL_TAGS.get(item["tool"])
-        identity = self.tmux.pane_identity(item["target"])
+        target = item["pane_id"] if item["tool"] == "agy" else item["target"]
+        identity = self.tmux.pane_identity(target)
+        if item["tool"] == "agy" and identity != (item["pane_id"], item["socket_path"], item["server_pid"]):
+            return False
         if not tag or identity is None or not self.bind_command:
             return False
+        if item["tool"] == "claude":
+            if item.get("pane_id") and identity != (item["pane_id"], item.get("socket_path"), item.get("server_pid")):
+                return False
+            if self.native_claude_matches(item) is False:
+                return False
         pane_id, socket_path, server_pid = identity
         environment = self.environment.copy()
         environment["TMUX"] = f"{socket_path},{server_pid},0"
@@ -1067,6 +1282,7 @@ class RestoreExecutor:
         self,
         pending_by_id: dict[str, dict[str, Any]],
         candidates: list[dict[str, Any]],
+        *, retry_pending: bool = False,
     ) -> tuple[int, int, int, list[str]]:
         verified_count = 0
         deferred = 0
@@ -1082,6 +1298,7 @@ class RestoreExecutor:
                 attempt, error = self.launch(
                     item,
                     interrupt_running=round_index > 0,
+                    retry_pending=retry_pending,
                 )
                 if attempt is None:
                     immediate_failures[item["recovery_id"]] = error
@@ -1141,8 +1358,11 @@ class RestoreExecutor:
                     attempt.item["target"] == target and attempt.existing_process
                     for attempt in attempts
                 )
+                retry_agy = (existing and item["tool"] == "agy" and (retry_pending or item.get("attempts"))
+                             and self.agy_session(item) is not None)
                 retryable = (
-                    not existing and identifier not in immediate_failures and current_command is not None
+                    (not existing or retry_agy)
+                    and identifier not in immediate_failures and current_command is not None
                     and (current_command.lower() in SHELL_COMMANDS
                          or self.tool_running(item, current_command))
                 )
@@ -1172,7 +1392,8 @@ class RestoreExecutor:
         self.tmux.notify(report.render())
         return report
 
-    def execute(self, current: list[dict[str, Any]], dump: str) -> ExecutionReport:
+    def execute(self, current: list[dict[str, Any]], dump: str, *,
+                retry_pending: bool = False) -> ExecutionReport:
         current = self.identify_items(current)
         ensure_unique_sessions(current)
         now = time.time()
@@ -1192,6 +1413,7 @@ class RestoreExecutor:
         verified, deferred, blocked, errors = self.execute_candidates(
             pending_by_id,
             list(pending_by_id.values()),
+            retry_pending=retry_pending,
         )
 
         remaining = list(pending_by_id.values())
@@ -1215,7 +1437,7 @@ class RestoreExecutor:
         self.tmux.disable_synchronized_windows([
             item for item in pending if self.pane_guard_matches(item)
         ])
-        return self.execute([], "pending recovery")
+        return self.execute([], "pending recovery", retry_pending=True)
 
     def assert_exact_guards(self, items: list[dict[str, Any]]) -> None:
         self.validate_session_ownership(items)
@@ -1228,6 +1450,8 @@ class RestoreExecutor:
                 raise RestoreExecutionError(
                     f"dsh selected session changed for {item['target']}; refresh the restart plan"
                 )
+            if item["tool"] == "claude" and self.native_claude_matches(item) is False:
+                raise RestoreExecutionError(f"Claude selected session changed in {item['target']}; refresh the restart plan")
             if item["tool"] == "agy" and not self.agy_ready(item):
                 raise RestoreExecutionError(f"Antigravity selected session changed in {item['target']}; refresh the restart plan")
 
@@ -1303,20 +1527,23 @@ class RestoreExecutor:
         for planned in exact_items:
             target = planned["target"]
             item = selected[target]
+            pane = planned["guard"]["pane_id"] if planned.get("binding") == "native" else target
             if not self.tmux.guard_matches(target, planned["guard"]):
                 error = "pane guard changed immediately before respawn"
+            elif planned["tool"] == "claude" and self.native_claude_matches(planned) is False:
+                error = "Claude selected session changed immediately before respawn; refresh the restart plan"
             elif planned["tool"] == "dsh" and not self.dsh_ready(planned):
                 error = "dsh selected session changed immediately before respawn; refresh the restart plan"
             elif planned["tool"] == "agy" and not self.agy_ready(planned):
                 error = "Antigravity selected session changed immediately before respawn; refresh the restart plan"
             else:
-                error = self.tmux.respawn(target, item["cwd"], shell)
+                error = self.tmux.respawn(pane, item["cwd"], shell)
                 if error:
                     error = f"failed to respawn pane: {error}"
-                elif not self.wait_for_shell(target):
+                elif not self.wait_for_shell(pane):
                     error = "respawned shell did not become ready"
                 else:
-                    error = self.tmux.clear_activity(target)
+                    error = self.tmux.clear_activity(pane)
                     if error:
                         error = f"failed to clear replaced Agent Activity: {error}"
             if error:
@@ -1326,7 +1553,7 @@ class RestoreExecutor:
                 self.log(f"pending {target}: {error}")
                 self.store.save(list(pending_by_id.values()))
                 continue
-            identity = self.tmux.pane_identity(target)
+            identity = self.tmux.pane_identity(pane)
             if identity is None:
                 error = "pane disappeared after respawn"
                 item["last_error"] = error
@@ -1435,7 +1662,7 @@ def main() -> int:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             print(
-                "aipane-restore-executor: another recovery executor is already running",
+                "aipane-restore-executor: a recovery or snapshot is already running",
                 file=sys.stderr,
             )
             return 3

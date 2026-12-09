@@ -7,13 +7,15 @@ Mutations run under the recovery engine's file lock.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 from pathlib import Path
 import time
 from typing import Any
 
-from recovery_plan import RecoveryPlanError, TOOL_TAGS, session_identity
+from recovery_plan import RecoveryPlanError, TOOL_TAGS, normalize_plan, session_identity
 from recovery_snapshot import atomic_json
 
 
@@ -36,9 +38,47 @@ def recovery_id(item: dict) -> str:
     return hashlib.sha256(json.dumps(value).encode()).hexdigest()[:16]
 
 
+def pending_agy_intent(by_pane: dict, pane: tuple[str, str, str], binding: dict) -> dict | None:
+    """Return the confirmed target only for the same live pane and conversation."""
+    prior = by_pane.get(pane)
+    if (prior is None or not all(pane) or not prior.get("pane_id")
+            or binding["tool"] != "agy" or prior["tool"] != "agy"
+            or binding["kind"] != "resume" or prior["kind"] != "resume"
+            or not binding.get("sid") or prior.get("sid") != binding["sid"]):
+        return None
+    for key in ("cwd", "agy_home"):
+        expected, observed = Path(prior.get(key, "")), Path(binding.get(key, ""))
+        if not expected.is_absolute() or not observed.is_absolute() or expected.resolve() != observed.resolve():
+            return None
+    return prior
+
+
 class PendingStore:
     def __init__(self, path: Path, max_age: float, server: tuple[str, str] | None):
         self.path, self.max_age, self.server = path, max_age, server
+
+    @property
+    def lock_path(self) -> Path:
+        # Callers with different state directories can share one pending file.
+        return self.path.parent / "restore-executor.lock"
+
+    @contextmanager
+    def read_lock(self):
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.lock_path.open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise RecoveryStateError("recovery is running; keeping the previous snapshot") from error
+            yield
+
+    def revision(self) -> tuple[int, int, int] | None:
+        """Each executor write atomically replaces this file before changing panes."""
+        try:
+            info = self.path.stat()
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino, info.st_ctime_ns
 
     def _read(self) -> dict:
         if not self.path.exists():
@@ -73,6 +113,9 @@ class PendingStore:
         record = dict(item)
         if record["tool"] == "codex":
             record["codex_home"] = session_identity(record).store
+        elif record["tool"] == "agy":
+            # Validate without adding optional fields to older recovery records.
+            normalize_plan([record], source="pending recovery")
         return {**record, "recovery_id": record.get("recovery_id") or recovery_id(record)}
 
     def load(self, now: float) -> list[dict]:
@@ -100,6 +143,11 @@ class PendingStore:
             record.pop("guard", None)
             key = pane_key(record)
             prior = previous.get(key)
+            confirmed = pending_agy_intent(previous, key, record) if preserve_identity else None
+            if confirmed is not None:
+                # An old dump can contain the fallback that caused recovery to stay pending.
+                merged[key] = {**confirmed, "target": record["target"]}
+                continue
             if preserve_identity and prior is None and any(
                 old["target"] == record["target"] for old in previous.values()
             ):
@@ -121,6 +169,7 @@ class PendingStore:
         result = []
         for item in current:
             key = pane_key(item)
+            confirmed = pending_agy_intent(pending, key, item)
             prior = pending.pop(key, None)
             if prior is None:
                 prior = next((old for old in pending.values() if old["target"] == item["target"]), None)
@@ -128,7 +177,9 @@ class PendingStore:
                     pending.pop(pane_key(prior))
                     result.append({**prior, "pending": True})
                     continue
-            if item["restorable"] is not True and item["kind"] == "fresh" and prior and prior["tool"] == item["tool"]:
+            if confirmed is not None:
+                result.append({**confirmed, "target": item["target"], "pending": True})
+            elif item["restorable"] is not True and item["kind"] == "fresh" and prior and prior["tool"] == item["tool"]:
                 result.append({**prior, "pending": True})
             else:
                 same = prior is not None and session_identity(prior) == session_identity(item)

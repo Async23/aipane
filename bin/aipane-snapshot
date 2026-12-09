@@ -20,6 +20,7 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -29,9 +30,13 @@ if str(LIB_DIR) not in sys.path:
     sys.path.insert(0, str(LIB_DIR))
 
 from agent_activity import AgentActivity, ActivityReadError, TmuxActivityAdapter  # noqa: E402
+from agy_sessions import AGY_RECOVERY_FIELDS  # noqa: E402
 from dsh_sessions import last_reported_session  # noqa: E402
-from recovery_plan import BINDING_TOOLS  # noqa: E402
+from live_sessions import is_claude_command, selected_claude_session  # noqa: E402
+from recovery import RestoreExecutionError, configured_pending_store  # noqa: E402
+from recovery_plan import BINDING_TOOLS, RecoveryPlanError  # noqa: E402
 from recovery_snapshot import capture_snapshot, SnapshotError, atomic_json  # noqa: E402
+from recovery_state import pane_key, pending_agy_intent  # noqa: E402
 from codex_sessions import current_session as codex_current_session  # noqa: E402
 
 STATE_DIR = Path(
@@ -43,7 +48,7 @@ OUT = STATE_DIR / "coords-last.json"
 TMUX = shlex.split(os.environ.get("AIPANE_TMUX", "tmux"))
 
 
-def report_error(exc: SnapshotError | OSError) -> None:
+def report_error(exc: Exception) -> None:
     message = f"aipane-snapshot: {exc}"
     print(message, file=sys.stderr)
     try:
@@ -164,15 +169,8 @@ def dsh_recovery_binding(activity: AgentActivity, pane_id: str) -> dict | None:
             **{key: record[key] for key in ("dsh_home", "session_root") if record.get(key)}}
 
 
-def main() -> int:
-    try:
-        server = current_server_identity()
-        if server is None:
-            raise SnapshotError("cannot read the tmux server identity; keeping the previous snapshot")
-        panes = live_panes()
-    except SnapshotError as exc:
-        report_error(exc)
-        return 1
+def live_bindings(server: tuple[str, str], pending: dict) -> dict:
+    panes = live_panes()
     by_pane = latest_by_pane(*server)
     activity = AgentActivity(
         adapter=TmuxActivityAdapter(command=TMUX)
@@ -180,6 +178,20 @@ def main() -> int:
     coords: dict[str, dict] = {}
     for pane_id, coord, cwd in panes:
         inspection = activity.inspect(pane_id)
+        guard = inspection.guard
+        if guard is not None and (guard.socket_path, guard.server_pid, guard.pane_id) != (*server, pane_id):
+            raise SnapshotError("tmux pane identity changed during capture; keeping the previous snapshot")
+        if is_claude_command(inspection.current_command):
+            try:
+                pane = activity.adapter.read(pane_id)
+            except ActivityReadError:
+                pane = None
+            if pane and pane.pane_id == pane_id and (pane.socket_path, pane.server_pid) == server:
+                selected = selected_claude_session(pane_id, pane.current_command, pane.pane_tty, cwd, os.environ)
+                if selected:
+                    coords[coord] = {"sid": selected["session_id"], "tool": "c",
+                                     "cwd": selected["cwd"], "binding": "native"}
+                    continue
         session = inspection.session
         rec = (
             {"sid": session.session_id, "tool": session.tool_key,
@@ -189,6 +201,12 @@ def main() -> int:
             if session is not None
             else None
         )
+        if session is not None and session.tool_key == "a":
+            intent = pending_agy_intent(pending, (*server, pane_id),
+                                        {**rec, "tool": "agy", "kind": "resume", "cwd": session.cwd})
+            if intent is not None:
+                rec = {"sid": session.session_id, "tool": session.tool_key,
+                       **{key: intent[key] for key in AGY_RECOVERY_FIELDS if key in intent}}
         if inspection.current_command in {"codex", "codexx"} or inspection.current_command.startswith("codex-"):
             pane = activity.adapter.read(pane_id)
             current = codex_current_session(pane.pane_tty, (rec or {}).get("sid", ""))
@@ -229,16 +247,30 @@ def main() -> int:
                          **({"codex_home": rec["codex_home"]} if rec.get("codex_home") else {}),
                          **({key: rec[key] for key in ("dsh_home", "session_root") if rec.get(key)}
                             if rec.get("tool") == "d" else {}),
-                         **({key: rec[key] for key in ("agy_home", "agy_model", "agy_effort", "agy_mode", "agy_agent", "agy_route") if rec.get(key)}
+                         **({key: rec[key] for key in AGY_RECOVERY_FIELDS
+                             if rec.get(key) or (key == "agy_agent" and key in rec)}
                             if rec.get("tool") == "a" else {})}
+    return coords
 
+
+def main() -> int:
     try:
-        dump = Path(sys.argv[1]) if len(sys.argv) > 1 else None
-        if dump is not None:
-            capture_snapshot(dump, coords, server or ("", ""))
-        # Retained as a diagnostic projection; restore never reads this file.
-        atomic_json(OUT, coords)
-    except (OSError, SnapshotError) as exc:
+        server = current_server_identity()
+        if server is None:
+            raise SnapshotError("cannot read the tmux server identity; keeping the previous snapshot")
+        store = configured_pending_store(os.environ, STATE_DIR, server)
+        with store.read_lock():
+            revision = store.revision()
+        pending = {pane_key(item): item for item in store.load(time.time()) if item["tool"] == "agy"}
+        coords = live_bindings(server, pending)
+        with store.read_lock():
+            if store.revision() != revision:
+                raise SnapshotError("recovery changed during pane inspection; keeping the previous snapshot")
+            if len(sys.argv) > 1:
+                capture_snapshot(Path(sys.argv[1]), coords, server)
+            # Retained as a diagnostic projection; restore never reads this file.
+            atomic_json(OUT, coords)
+    except (OSError, SnapshotError, RecoveryPlanError, RestoreExecutionError) as exc:
         report_error(exc)
         return 1
     return 0
