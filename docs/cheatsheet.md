@@ -159,7 +159,7 @@ unchanged; numbers beyond the buffer select its final line.
 | Key | Action |
 |-----|--------|
 | `prefix P` | indexed colour palette (`0–255`; `q`/`Esc` closes) |
-| `prefix T` / `Cmd+B` | toggle current session statusline |
+| `prefix T` / `Cmd+B` | toggle tmux statusline across all sessions (persisted across restarts) |
 | `prefix Q` / `Cmd+Opt+P` | interactive session & pane picker popup (`Live`/`Active`/`History`/`All`; `Enter` jump or resume, `^O` inject, `^Y` copy, `^X` close) |
 | `prefix y` / `Cmd+Opt+Y` | copy current pane's AI session ref (`<agent>:<id>`) to clipboard |
 | `prefix Y` / `Cmd+Opt+Shift+Y` | in-place spatial multi-pane AI session copy pick (`1-9`/click/`Space`, `o` others, `a` all, `c` clear, `f` toggle cyan `agent:sid` / magenta raw `sid`, `Enter` copy, `Esc`/`q` cancel) |
@@ -168,4 +168,4 @@ unchanged; numbers beyond the buffer select its final line.
 | right-click pane top bar | pane menu (zoom, copy AI session ref / raw ID without changing focus, split, AI-guarded close) |
 | multi-line window list | `tmux-window-wrap` when labels overflow |
 
-Optional statusline auto-hide: set `set -g @aipane-status-auto-hide on` (and optionally `@aipane-status-auto-hide-ms 3000`) to keep the statusline hidden by default, peek on window switch/create/close/rename/reorder, pause countdown while dragging or right-clicking a status tab, and use `Cmd+B` / `prefix T` to pin visible or hide immediately.
+Optional statusline auto-hide: set `set -g @aipane-status-auto-hide on` (and optionally `@aipane-status-auto-hide-ms 3000`) to keep the statusline hidden by default, peek on window switch/create/close/rename/reorder, pause countdown while dragging or right-clicking a status tab, and use `Cmd+B` / `prefix T` to pin visible or hide immediately across all sessions (persisted across tmux restarts in `~/.local/state/aipane/statusline-state.json`).

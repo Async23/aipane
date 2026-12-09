@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import pty
 import select
@@ -33,18 +34,21 @@ class TmuxStatusAutohideTests(unittest.TestCase):
         self.env = os.environ.copy()
         self.env.pop("TMUX", None)
         self.env.pop("TMUX_PANE", None)
+        self.env.pop("XDG_STATE_HOME", None)
+        self.env.pop("AIPANE_STATUS_STATE_FILE", None)
         self.env["HOME"] = str(self.home)
         self.env["TERM"] = "xterm-256color"
 
         self.child_pid: int | None = None
         self.master_fd: int | None = None
 
-    def tearDown(self) -> None:
+    def stop_client_and_server(self) -> None:
         if self.master_fd is not None:
             try:
                 os.close(self.master_fd)
             except OSError:
                 pass
+            self.master_fd = None
         if self.child_pid is not None:
             try:
                 os.kill(self.child_pid, signal.SIGHUP)
@@ -63,18 +67,26 @@ class TmuxStatusAutohideTests(unittest.TestCase):
                     os.waitpid(self.child_pid, 0)
                 except OSError:
                     pass
+            self.child_pid = None
         subprocess.run(
             ["tmux", "-L", self.socket, "kill-server"],
             check=False,
             capture_output=True,
             env=self.env,
         )
+
+    def tearDown(self) -> None:
+        self.stop_client_and_server()
         for _ in range(20):
             try:
                 self.temp_dir.cleanup()
                 break
             except OSError:
                 time.sleep(0.05)
+
+    @property
+    def state_file(self) -> Path:
+        return self.home / ".local" / "state" / "aipane" / "statusline-state.json"
 
     def tmux(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -115,6 +127,7 @@ class TmuxStatusAutohideTests(unittest.TestCase):
         timeout_ms: int = 500,
         with_wrap: bool = False,
         extra_windows: int = 2,
+        expect_initial_state: str | None = None,
     ) -> str:
         self.tmux(
             "-f", "/dev/null", "new-session", "-d", "-s", "main",
@@ -144,19 +157,31 @@ class TmuxStatusAutohideTests(unittest.TestCase):
             self.wait_until(lambda: bool(self.tmux("list-clients", "-F", "#{client_name}").stdout.strip()))
         )
         if auto_hide:
-            self.assertTrue(
-                self.wait_until(
-                    lambda: self.status_of("main") == "off" and self.state_of(sid).startswith("hidden|"),
-                    timeout=3.0,
+            expected = expect_initial_state or "hidden"
+            if expected == "hidden":
+                self.assertTrue(
+                    self.wait_until(
+                        lambda: self.status_of("main") == "off"
+                        and self.state_of(sid).startswith("hidden|")
+                        and self.global_autohide_mode() == "hidden",
+                        timeout=3.0,
+                    )
                 )
-            )
+            elif expected == "pinned":
+                self.assertTrue(
+                    self.wait_until(
+                        lambda: self.status_of("main") != "off"
+                        and self.state_of(sid).startswith("pinned|")
+                        and self.global_autohide_mode() == "pinned",
+                        timeout=3.0,
+                    )
+                )
         return sid
 
     def status_of(self, target: str) -> str:
         return self.tmux("display-message", "-p", "-t", target, "#{status}").stdout.strip()
 
-    def state_of(self, sid: str) -> str:
-        name = f"AIPANE_STATUS_AUTOHIDE_{sid.lstrip('$')}"
+    def global_env(self, name: str) -> str:
         res = self.tmux("show-environment", "-gh", name, check=False)
         if res.returncode != 0:
             return ""
@@ -164,18 +189,52 @@ class TmuxStatusAutohideTests(unittest.TestCase):
         prefix = f"{name}="
         return line[len(prefix) :] if line.startswith(prefix) else ""
 
-    def test_default_off_preserves_manual_toggle(self) -> None:
-        self.start_attached(auto_hide=False, extra_windows=1)
+    def state_of(self, sid: str) -> str:
+        return self.global_env(f"AIPANE_STATUS_AUTOHIDE_{sid.lstrip('$')}")
+
+    def global_autohide_mode(self) -> str:
+        return self.global_env("AIPANE_STATUS_AUTOHIDE_GLOBAL")
+
+    def test_default_off_global_toggle_and_restart_persistence(self) -> None:
+        self.start_attached(auto_hide=False, with_wrap=True, extra_windows=1)
+        self.tmux(
+            "new-session", "-d", "-s", "other", "-x", "100", "-y", "30", "sleep 120",
+        )
         self.assertEqual(self.status_of("main"), "on")
+        self.assertEqual(self.status_of("other"), "on")
         self.tmux("select-window", "-t", "main:=2")
         time.sleep(0.3)
         self.assertEqual(self.status_of("main"), "on")
 
+        # Cmd+B hides all existing sessions and future sessions, and persists to disk.
         assert self.master_fd is not None
         os.write(self.master_fd, b"\x00T")
-        self.assertTrue(self.wait_until(lambda: self.status_of("main") == "off"))
+        self.assertTrue(
+            self.wait_until(
+                lambda: self.status_of("main") == "off" and self.status_of("other") == "off"
+            )
+        )
+        self.assertEqual(json.loads(self.state_file.read_text(encoding="utf-8")).get("manual"), "off")
+
+        self.tmux("new-session", "-d", "-s", "fresh", "-x", "100", "-y", "30", "sleep 120")
+        self.assertEqual(self.status_of("fresh"), "off")
+
+        # Restart tmux server with workstation + window-wrap configs: stays off.
+        self.stop_client_and_server()
+        self.start_attached(auto_hide=False, with_wrap=True, extra_windows=1)
+        self.assertEqual(self.status_of("main"), "off")
+        self.tmux("new-session", "-d", "-s", "after_restart", "-x", "100", "-y", "30", "sleep 120")
+        self.assertEqual(self.status_of("after_restart"), "off")
+
+        # Cmd+B again restores all sessions and persists "on".
+        assert self.master_fd is not None
         os.write(self.master_fd, b"\x00T")
-        self.assertTrue(self.wait_until(lambda: self.status_of("main") == "on"))
+        self.assertTrue(
+            self.wait_until(
+                lambda: self.status_of("main") != "off" and self.status_of("after_restart") != "off"
+            )
+        )
+        self.assertEqual(json.loads(self.state_file.read_text(encoding="utf-8")).get("manual"), "on")
 
     def test_window_ops_peek_slide_and_auto_hide(self) -> None:
         sid = self.start_attached(auto_hide=True, timeout_ms=550, extra_windows=2)
@@ -262,9 +321,14 @@ class TmuxStatusAutohideTests(unittest.TestCase):
         sid = self.start_attached(auto_hide=True, timeout_ms=450, extra_windows=1)
         assert self.master_fd is not None
 
-        # Hidden + Cmd+B (\x00T) -> Pinned.
+        # Hidden + Cmd+B (\x00T) -> Pinned globally.
         os.write(self.master_fd, b"\x00T")
-        self.assertTrue(self.wait_until(lambda: self.state_of(sid).startswith("pinned|")))
+        self.assertTrue(
+            self.wait_until(
+                lambda: self.state_of(sid).startswith("pinned|")
+                and self.global_autohide_mode() == "pinned"
+            )
+        )
         self.assertNotEqual(self.status_of("main"), "off")
 
         # Window switch while pinned does not start auto-hide.
@@ -277,6 +341,7 @@ class TmuxStatusAutohideTests(unittest.TestCase):
         # Reloading config preserves pinned state.
         self.tmux("source-file", str(TMUX_WS))
         time.sleep(0.2)
+        self.assertEqual(self.global_autohide_mode(), "pinned")
         self.assertTrue(self.state_of(sid).startswith("pinned|"))
         self.assertNotEqual(self.status_of("main"), "off")
 
@@ -284,6 +349,7 @@ class TmuxStatusAutohideTests(unittest.TestCase):
         os.write(self.master_fd, b"\x00T")
         self.assertTrue(self.wait_until(lambda: self.status_of("main") == "off"))
         self.assertTrue(self.state_of(sid).startswith("hidden|"))
+        self.assertEqual(self.global_autohide_mode(), "hidden")
 
         # Peeking + Cmd+B -> Pinned (cancels pending expire timer).
         self.tmux("select-window", "-t", "main:=1")
@@ -294,7 +360,7 @@ class TmuxStatusAutohideTests(unittest.TestCase):
         self.drain()
         self.assertNotEqual(self.status_of("main"), "off")
 
-    def test_multi_session_isolation_and_prune(self) -> None:
+    def test_global_pin_syncs_all_sessions_while_peeks_stay_scoped_and_prune(self) -> None:
         sid1 = self.start_attached(auto_hide=True, timeout_ms=450, extra_windows=1)
         sid2 = self.tmux(
             "new-session", "-d", "-P", "-F", "#{session_id}",
@@ -302,19 +368,184 @@ class TmuxStatusAutohideTests(unittest.TestCase):
         ).stdout.strip()
         self.assertTrue(self.wait_until(lambda: self.status_of("other") == "off"))
 
-        # Pin main, peek other -> independent lifecycles.
-        assert self.master_fd is not None
-        os.write(self.master_fd, b"\x00T")
-        self.assertTrue(self.wait_until(lambda: self.state_of(sid1).startswith("pinned|")))
-
+        # While hidden, peeking in `other` does not show `main`.
         self.tmux("new-window", "-d", "-t", "other", "sleep 120")
         self.assertTrue(self.wait_until(lambda: self.status_of("other") != "off"))
+        self.assertEqual(self.status_of("main"), "off")
         self.assertTrue(self.wait_until(lambda: self.status_of("other") == "off", timeout=2.0))
-        self.assertNotEqual(self.status_of("main"), "off")
 
-        # Killing other prunes its hidden state env var.
+        # Cmd+B pins ALL existing sessions together, and future sessions start pinned too.
+        assert self.master_fd is not None
+        os.write(self.master_fd, b"\x00T")
+        self.assertTrue(
+            self.wait_until(
+                lambda: self.global_autohide_mode() == "pinned"
+                and self.state_of(sid1).startswith("pinned|")
+                and self.state_of(sid2).startswith("pinned|")
+                and self.status_of("main") != "off"
+                and self.status_of("other") != "off"
+            )
+        )
+
+        sid3 = self.tmux(
+            "new-session", "-d", "-P", "-F", "#{session_id}",
+            "-s", "third", "-x", "100", "-y", "30", "sleep 120",
+        ).stdout.strip()
+        self.assertTrue(
+            self.wait_until(
+                lambda: self.state_of(sid3).startswith("pinned|")
+                and self.status_of("third") != "off"
+            )
+        )
+
+        # Killing `other` prunes only its per-session env var, never AIPANE_STATUS_AUTOHIDE_GLOBAL.
         self.tmux("kill-session", "-t", "other")
         self.assertTrue(self.wait_until(lambda: self.state_of(sid2) == "", timeout=2.0))
+        self.assertEqual(self.global_autohide_mode(), "pinned")
+        self.assertNotEqual(self.status_of("main"), "off")
+        self.assertNotEqual(self.status_of("third"), "off")
+
+        # Cmd+B unpins and hides ALL live sessions together, and future sessions start hidden.
+        os.write(self.master_fd, b"\x00T")
+        self.assertTrue(
+            self.wait_until(
+                lambda: self.global_autohide_mode() == "hidden"
+                and self.status_of("main") == "off"
+                and self.status_of("third") == "off"
+                and self.state_of(sid1).startswith("hidden|")
+                and self.state_of(sid3).startswith("hidden|")
+            )
+        )
+
+        sid4 = self.tmux(
+            "new-session", "-d", "-P", "-F", "#{session_id}",
+            "-s", "fourth", "-x", "100", "-y", "30", "sleep 120",
+        ).stdout.strip()
+        self.assertTrue(
+            self.wait_until(
+                lambda: self.state_of(sid4).startswith("hidden|")
+                and self.status_of("fourth") == "off"
+            )
+        )
+
+    def test_autohide_state_persists_across_server_restart_and_mode_isolation(self) -> None:
+        self.start_attached(auto_hide=True, timeout_ms=450, with_wrap=True, extra_windows=1)
+        assert self.master_fd is not None
+
+        # Pin globally -> persisted on disk.
+        os.write(self.master_fd, b"\x00T")
+        self.assertTrue(self.wait_until(lambda: self.global_autohide_mode() == "pinned"))
+        self.assertEqual(
+            json.loads(self.state_file.read_text(encoding="utf-8")).get("auto_hide"),
+            "pinned",
+        )
+
+        # Full tmux server restart using cold-start config (-f) must restore pinned
+        # for both the initial session and later sessions (like tmux-resurrect).
+        self.stop_client_and_server()
+        conf = self.home / "cold.conf"
+        conf.write_text(
+            "set -g @aipane-status-auto-hide 'on'\n"
+            "set -g @aipane-status-auto-hide-ms '450'\n"
+            f"source-file {TMUX_WS}\n"
+            f"source-file {TMUX_WRAP}\n",
+            encoding="utf-8",
+        )
+        self.tmux("-f", str(conf), "new-session", "-d", "-s", "boot1", "-x", "100", "-y", "30", "sleep 120")
+        sid_boot1 = self.tmux("display-message", "-p", "-t", "boot1", "#{session_id}").stdout.strip()
+        self.assertTrue(
+            self.wait_until(
+                lambda: self.global_autohide_mode() == "pinned"
+                and self.state_of(sid_boot1).startswith("pinned|")
+                and self.status_of("boot1") != "off",
+                timeout=3.0,
+            )
+        )
+        sid_boot2 = self.tmux(
+            "new-session", "-d", "-P", "-F", "#{session_id}",
+            "-s", "boot2", "-x", "100", "-y", "30", "sleep 120",
+        ).stdout.strip()
+        self.assertTrue(
+            self.wait_until(
+                lambda: self.state_of(sid_boot2).startswith("pinned|")
+                and self.status_of("boot2") != "off",
+                timeout=3.0,
+            )
+        )
+
+        # Toggle to hidden -> restart -> restores hidden for initial & new sessions.
+        self.tmux("run-shell", "-c", "/", '"$HOME/.local/bin/tmux-status-autohide" toggle #{q:session_id}')
+        self.assertTrue(
+            self.wait_until(
+                lambda: self.global_autohide_mode() == "hidden"
+                and self.status_of("boot1") == "off"
+                and self.status_of("boot2") == "off",
+                timeout=3.0,
+            )
+        )
+        self.assertEqual(
+            json.loads(self.state_file.read_text(encoding="utf-8")).get("auto_hide"),
+            "hidden",
+        )
+
+        self.stop_client_and_server()
+        self.tmux("-f", str(conf), "new-session", "-d", "-s", "boot3", "-x", "100", "-y", "30", "sleep 120")
+        sid_boot3 = self.tmux("display-message", "-p", "-t", "boot3", "#{session_id}").stdout.strip()
+        self.assertTrue(
+            self.wait_until(
+                lambda: self.global_autohide_mode() == "hidden"
+                and self.state_of(sid_boot3).startswith("hidden|")
+                and self.status_of("boot3") == "off",
+                timeout=3.0,
+            )
+        )
+
+        # Switching @aipane-status-auto-hide to off and reloading clears auto-hide
+        # residue and does NOT let auto_hide="hidden" trap manual mode in off.
+        self.tmux("set-option", "-g", "@aipane-status-auto-hide", "off")
+        self.tmux("source-file", str(TMUX_WS))
+        self.assertEqual(self.status_of("boot3"), "on")
+        self.assertEqual(self.global_autohide_mode(), "")
+        self.assertEqual(self.state_of(sid_boot3), "")
+
+    def test_cross_session_peek_cancelled_on_global_pin_and_corrupt_state_fallback(self) -> None:
+        # Corrupt state file must safely fall back to default hidden without failing.
+        self.state_file.parent.mkdir(parents=True, exist_ok=True)
+        self.state_file.write_text("{not valid json", encoding="utf-8")
+
+        sid1 = self.start_attached(auto_hide=True, timeout_ms=450, extra_windows=1)
+        sid2 = self.tmux(
+            "new-session", "-d", "-P", "-F", "#{session_id}",
+            "-s", "other", "-x", "100", "-y", "30", "sleep 120",
+        ).stdout.strip()
+        self.assertTrue(self.wait_until(lambda: self.status_of("other") == "off"))
+
+        # Start peeking in `other`, then immediately pin globally via Cmd+B in `main`.
+        self.tmux("new-window", "-d", "-t", "other", "sleep 120")
+        self.assertTrue(self.wait_until(lambda: self.state_of(sid2).startswith("peeking|")))
+        assert self.master_fd is not None
+        os.write(self.master_fd, b"\x00T")
+        self.assertTrue(
+            self.wait_until(
+                lambda: self.global_autohide_mode() == "pinned"
+                and self.state_of(sid1).startswith("pinned|")
+                and self.state_of(sid2).startswith("pinned|")
+            )
+        )
+        # Wait past the original 450ms expire timer: `other` must stay visible.
+        time.sleep(0.7)
+        self.drain()
+        self.assertNotEqual(self.status_of("main"), "off")
+        self.assertNotEqual(self.status_of("other"), "off")
+
+        # Smooth upgrade reload: legacy server with every live session pinned and no
+        # global env or state file stays pinned after reloading TMUX_WS.
+        self.state_file.unlink(missing_ok=True)
+        self.tmux("set-environment", "-gu", "AIPANE_STATUS_AUTOHIDE_GLOBAL")
+        self.tmux("source-file", str(TMUX_WS))
+        self.assertEqual(self.global_autohide_mode(), "pinned")
+        self.assertNotEqual(self.status_of("main"), "off")
+        self.assertNotEqual(self.status_of("other"), "off")
 
 
 if __name__ == "__main__":

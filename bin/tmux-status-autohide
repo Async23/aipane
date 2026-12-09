@@ -1,23 +1,36 @@
 #!/usr/bin/env python3
-"""Per-session auto-hide state machine for the tmux statusline.
+"""Global tmux statusline toggle with persistence and optional auto-hide.
 
-Enabled when `@aipane-status-auto-hide` is `on` (default `off`).
+Behavior depends on `@aipane-status-auto-hide` (`off` by default):
 
-States (stored per session in hidden global env `AIPANE_STATUS_AUTOHIDE_<snum>`
-as `<state>|<token>|<holds>`):
-  - `hidden`:  statusline off (default when auto-hide is enabled).
-  - `peeking`: statusline visible with a sliding countdown (`@aipane-status-auto-hide-ms`,
-               default 3000 ms) triggered by window navigation/creation/close/rename/reorder.
-  - `hold`:    countdown paused while dragging or right-clicking a status window tab
-               (`holds` tracks active `drag` / `menu` holds). Releasing the last hold
-               returns to `peeking` with a fresh countdown.
-  - `pinned`:  manually pinned visible via `Cmd+B` / `prefix+T`; pressing again
-               unpins and hides immediately.
+- Auto-hide enabled (`on`):
+  `Cmd+B` / `prefix+T` toggles a single global mode (`pinned` <-> `hidden`)
+  across all live and future sessions and persists it to disk so it survives
+  tmux server restarts.
+  - `pinned`: all sessions keep the statusline visible and ignore peek hooks.
+  - `hidden`: sessions default to statusline off, while per-session window
+    operations temporarily enter `peeking` (`@aipane-status-auto-hide-ms`,
+    default 3000 ms) and tab drag / right-click menus pause the countdown in
+    `hold` until released.
+
+- Auto-hide disabled (`off`):
+  `Cmd+B` / `prefix+T` toggles statusline visibility (`on` <-> `off`) across
+  all live and future sessions and persists the manual choice independently
+  of the auto-hide preference.
+
+Runtime state in tmux hidden global environment:
+  - `AIPANE_STATUS_AUTOHIDE_GLOBAL`: `pinned` | `hidden` (auto-hide mode)
+  - `AIPANE_STATUS_AUTOHIDE_<snum>`: `<state>|<token>|<holds>` (per-session)
+  - `AIPANE_STATUS_MANUAL`: `on` | `off` (manual mode)
+
+Persistent state file (JSON, written atomically on explicit `toggle`):
+  `${AIPANE_STATUS_STATE_FILE:-${XDG_STATE_HOME:-~/.local/state}/aipane/statusline-state.json}`
 """
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -33,7 +46,12 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 SESSION_ID_RE = re.compile(r"^\$?[0-9]+$")
+SESSION_ENV_PREFIX = "AIPANE_STATUS_AUTOHIDE_"
+GLOBAL_AUTOHIDE_ENV = "AIPANE_STATUS_AUTOHIDE_GLOBAL"
+GLOBAL_MANUAL_ENV = "AIPANE_STATUS_MANUAL"
 VALID_STATES = {"hidden", "peeking", "hold", "pinned"}
+VALID_AUTOHIDE_MODES = {"hidden", "pinned"}
+VALID_MANUAL_MODES = {"on", "off"}
 VALID_REASONS = {"drag", "menu"}
 DEFAULT_TIMEOUT_MS = 3000
 RESTORE_STATUS_FORMAT = "#{?@tmux-window-wrap-row-2,3,#{?@tmux-window-wrap-row-1,2,on}}"
@@ -72,6 +90,81 @@ def window_wrap_bin() -> Path:
     if override:
         return Path(override)
     return Path.home() / ".local" / "bin" / "tmux-window-wrap"
+
+
+def state_file_path() -> Path:
+    override = os.environ.get("AIPANE_STATUS_STATE_FILE", "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg_state).expanduser() if xdg_state else (Path.home() / ".local" / "state")
+    return base / "aipane" / "statusline-state.json"
+
+
+def _parse_persisted_payload(raw: str) -> dict[str, str]:
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    result: dict[str, str] = {}
+    auto_hide = data.get("auto_hide")
+    if isinstance(auto_hide, str) and auto_hide in VALID_AUTOHIDE_MODES:
+        result["auto_hide"] = auto_hide
+    manual = data.get("manual")
+    if isinstance(manual, str) and manual in VALID_MANUAL_MODES:
+        result["manual"] = manual
+    return result
+
+
+def read_persisted_state() -> dict[str, str]:
+    path = state_file_path()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    return _parse_persisted_payload(raw)
+
+
+def write_persisted_state(key: str, value: str) -> None:
+    path = state_file_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = path.parent / f".{path.name}.lock"
+        with lock_path.open("a+", encoding="utf-8") as lock_handle:
+            if fcntl is not None:
+                fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+            try:
+                try:
+                    existing = _parse_persisted_payload(path.read_text(encoding="utf-8"))
+                except OSError:
+                    existing = {}
+                existing[key] = value
+                payload = json.dumps(existing, indent=2, sort_keys=True) + "\n"
+                fd, tmp_name = tempfile.mkstemp(
+                    dir=str(path.parent),
+                    prefix=f".{path.name}.",
+                    suffix=".tmp",
+                )
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as tmp_handle:
+                        tmp_handle.write(payload)
+                        tmp_handle.flush()
+                    os.replace(tmp_path, path)
+                except BaseException:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        # Never fail a live tmux toggle if the state directory is read-only.
+        pass
 
 
 def run_tmux(*args: str) -> subprocess.CompletedProcess[str]:
@@ -131,7 +224,14 @@ def parse_session_id(raw: str) -> tuple[str, str] | None:
 
 
 def env_name(snum: str) -> str:
-    return f"AIPANE_STATUS_AUTOHIDE_{snum}"
+    return f"{SESSION_ENV_PREFIX}{snum}"
+
+
+def parse_session_env_snum(name: str) -> str | None:
+    if not name.startswith(SESSION_ENV_PREFIX):
+        return None
+    suffix = name[len(SESSION_ENV_PREFIX) :]
+    return suffix if suffix.isdigit() else None
 
 
 def format_state(state: str, token: int, holds: set[str]) -> str:
@@ -150,8 +250,20 @@ def parse_state(raw: str) -> tuple[str, int, set[str]] | None:
     return state, int(token_str), holds
 
 
-def get_session_state(snum: str) -> tuple[str, int, set[str]] | None:
-    name = env_name(snum)
+def get_global_env_map() -> dict[str, str]:
+    completed = run_tmux("show-environment", "-gh")
+    if completed.returncode != 0:
+        return {}
+    result: dict[str, str] = {}
+    for line in completed.stdout.splitlines():
+        if "=" not in line:
+            continue
+        name, value = line.split("=", 1)
+        result[name] = value
+    return result
+
+
+def get_global_env(name: str) -> str | None:
     completed = run_tmux("show-environment", "-gh", name)
     if completed.returncode != 0:
         return None
@@ -159,7 +271,14 @@ def get_session_state(snum: str) -> tuple[str, int, set[str]] | None:
     prefix = f"{name}="
     if not line.startswith(prefix):
         return None
-    return parse_state(line[len(prefix) :])
+    return line[len(prefix) :]
+
+
+def get_session_state(snum: str) -> tuple[str, int, set[str]] | None:
+    raw = get_global_env(env_name(snum))
+    if raw is None:
+        return None
+    return parse_state(raw)
 
 
 def get_session_status(session_id: str) -> str | None:
@@ -192,27 +311,163 @@ def schedule_expire(session_id: str, snum: str, token: int, delay_ms: int) -> No
         )
     )
     tmux_cmd = (
-        f"if-shell -F '#{{==:#{{{name}}},{expected}}}' "
+        f"if-shell -F '#{{&&:#{{!=:#{{{GLOBAL_AUTOHIDE_ENV}}},pinned}},#{{==:#{{{name}}},{expected}}}}}' "
         f"{{ run-shell -b -c / {shlex.quote(expire_shell)} }}"
     )
     run_tmux("run-shell", "-b", "-d", delay_sec, "-C", tmux_cmd)
 
 
-def list_live_sessions() -> list[tuple[str, str]]:
-    completed = run_tmux("list-sessions", "-F", "#{session_id}\t#{session_attached}")
+def list_live_sessions() -> list[tuple[str, str, str]]:
+    completed = run_tmux(
+        "list-sessions",
+        "-F",
+        "#{session_id}\t#{session_attached}\t#{status}",
+    )
     if completed.returncode != 0:
         return []
-    sessions: list[tuple[str, str]] = []
+    sessions: list[tuple[str, str, str]] = []
     for line in completed.stdout.splitlines():
         parts = line.split("\t")
-        if len(parts) == 2 and SESSION_ID_RE.fullmatch(parts[0]):
-            sessions.append((parts[0], parts[1]))
+        if len(parts) == 3 and SESSION_ID_RE.fullmatch(parts[0]):
+            sessions.append((parts[0], parts[1], parts[2]))
     return sessions
+
+
+def resolve_autohide_mode(
+    env_map: dict[str, str] | None = None,
+    sessions: list[tuple[str, str, str]] | None = None,
+) -> str:
+    mem_val = (
+        env_map.get(GLOBAL_AUTOHIDE_ENV)
+        if env_map is not None
+        else get_global_env(GLOBAL_AUTOHIDE_ENV)
+    )
+    if mem_val in VALID_AUTOHIDE_MODES:
+        return mem_val
+
+    persisted = read_persisted_state().get("auto_hide")
+    if persisted in VALID_AUTOHIDE_MODES:
+        return persisted
+
+    # Smooth upgrade migration: if an already-running server had every live
+    # session pinned under the older per-session scheme (before the global var
+    # or state file existed), keep them pinned on reload.
+    if env_map is not None and sessions:
+        parsed_states = []
+        for sid, _attached, _status in sessions:
+            parsed = parse_state(env_map.get(env_name(sid[1:]), ""))
+            if parsed is None:
+                parsed_states = []
+                break
+            parsed_states.append(parsed[0])
+        if parsed_states and all(state == "pinned" for state in parsed_states):
+            return "pinned"
+
+    return "hidden"
+
+
+def apply_autohide_mode_all(
+    mode: str,
+    *,
+    env_map: dict[str, str],
+    sessions: list[tuple[str, str, str]],
+) -> None:
+    cmds: list[list[str]] = []
+    if GLOBAL_MANUAL_ENV in env_map:
+        cmds.append(["set-environment", "-gu", GLOBAL_MANUAL_ENV])
+    cmds.append(["set-environment", "-gh", GLOBAL_AUTOHIDE_ENV, mode])
+    cmds.append(["set-option", "-g", "status", "on" if mode == "pinned" else "off"])
+
+    need_invalidate = False
+    live_snums: set[str] = set()
+    for sid, _attached, cur_status in sessions:
+        snum = sid[1:]
+        live_snums.add(snum)
+        existing = parse_state(env_map.get(env_name(snum), ""))
+        next_token = (existing[1] + 1) if existing is not None else 1
+        if mode == "pinned":
+            cmds.append(
+                [
+                    "set-environment",
+                    "-gh",
+                    env_name(snum),
+                    format_state("pinned", next_token, set()),
+                ]
+            )
+            if cur_status == "off":
+                cmds.append(["set-option", "-F", "-t", sid, "status", RESTORE_STATUS_FORMAT])
+                need_invalidate = True
+        else:
+            cmds.append(
+                [
+                    "set-environment",
+                    "-gh",
+                    env_name(snum),
+                    format_state("hidden", next_token, set()),
+                ]
+            )
+            cmds.append(["set-option", "-t", sid, "status", "off"])
+
+    for name in env_map:
+        snum = parse_session_env_snum(name)
+        if snum is not None and snum not in live_snums:
+            cmds.append(["set-environment", "-gu", name])
+
+    run_tmux_batch(cmds)
+    if need_invalidate:
+        invalidate_window_wrap_async()
+
+
+def apply_manual_mode_all(
+    mode: str,
+    *,
+    env_map: dict[str, str],
+    sessions: list[tuple[str, str, str]],
+    record_env: bool = True,
+) -> None:
+    cmds: list[list[str]] = []
+    if GLOBAL_AUTOHIDE_ENV in env_map:
+        cmds.append(["set-environment", "-gu", GLOBAL_AUTOHIDE_ENV])
+    for name in env_map:
+        if parse_session_env_snum(name) is not None:
+            cmds.append(["set-environment", "-gu", name])
+    if record_env:
+        cmds.append(["set-environment", "-gh", GLOBAL_MANUAL_ENV, mode])
+    cmds.append(["set-option", "-g", "status", mode])
+
+    need_invalidate = False
+    for sid, _attached, cur_status in sessions:
+        if mode == "off":
+            cmds.append(["set-option", "-t", sid, "status", "off"])
+        elif cur_status == "off":
+            cmds.append(["set-option", "-F", "-t", sid, "status", RESTORE_STATUS_FORMAT])
+            need_invalidate = True
+
+    run_tmux_batch(cmds)
+    if need_invalidate:
+        invalidate_window_wrap_async()
 
 
 def cmd_init(target_session: str | None = None) -> int:
     if not is_enabled():
+        if target_session is not None:
+            return 0
+        env_map = get_global_env_map()
+        had_autohide_residue = GLOBAL_AUTOHIDE_ENV in env_map or any(
+            parse_session_env_snum(name) is not None for name in env_map
+        )
+        mem_manual = env_map.get(GLOBAL_MANUAL_ENV)
+        persisted_manual = read_persisted_state().get("manual")
+        target = mem_manual if mem_manual in VALID_MANUAL_MODES else persisted_manual
+        if target is None and not had_autohide_residue:
+            return 0
+        sessions = list_live_sessions()
+        if target is None:
+            apply_manual_mode_all("on", env_map=env_map, sessions=sessions, record_env=False)
+        else:
+            apply_manual_mode_all(target, env_map=env_map, sessions=sessions, record_env=True)
         return 0
+
     if target_session is not None:
         parsed = parse_session_id(target_session)
         if parsed is None:
@@ -221,52 +476,57 @@ def cmd_init(target_session: str | None = None) -> int:
         current_status = get_session_status(target_session)
         if current_status is None:
             return 0
+        mode = resolve_autohide_mode()
         existing = get_session_state(snum)
-        if existing is not None and existing[0] == "pinned":
-            restore_status_if_hidden(target_session, current_status)
-            return 0
         next_token = (existing[1] + 1) if existing is not None else 1
+        if mode == "pinned":
+            cmds: list[list[str]] = [
+                ["set-environment", "-gh", GLOBAL_AUTOHIDE_ENV, "pinned"],
+                ["set-option", "-g", "status", "on"],
+                [
+                    "set-environment",
+                    "-gh",
+                    env_name(snum),
+                    format_state("pinned", next_token, set()),
+                ],
+            ]
+            need_invalidate = False
+            if current_status == "off":
+                cmds.append(
+                    ["set-option", "-F", "-t", target_session, "status", RESTORE_STATUS_FORMAT]
+                )
+                need_invalidate = True
+            run_tmux_batch(cmds)
+            if need_invalidate:
+                invalidate_window_wrap_async()
+            return 0
+
         run_tmux_batch(
             [
-                ["set-environment", "-gh", env_name(snum), format_state("hidden", next_token, set())],
+                ["set-environment", "-gh", GLOBAL_AUTOHIDE_ENV, "hidden"],
+                ["set-option", "-g", "status", "off"],
+                [
+                    "set-environment",
+                    "-gh",
+                    env_name(snum),
+                    format_state("hidden", next_token, set()),
+                ],
                 ["set-option", "-t", target_session, "status", "off"],
             ]
         )
         return 0
 
-    # Global init: keep future sessions hidden by default, preserve pinned sessions.
-    cmds: list[list[str]] = [["set-option", "-g", "status", "off"]]
-    restore_targets: list[str] = []
-    live_snums: set[str] = set()
-    for sid, _attached in list_live_sessions():
-        snum = sid[1:]
-        live_snums.add(snum)
-        existing = get_session_state(snum)
-        if existing is not None and existing[0] == "pinned":
-            restore_targets.append(sid)
-            continue
-        next_token = (existing[1] + 1) if existing is not None else 1
-        cmds.append(["set-environment", "-gh", env_name(snum), format_state("hidden", next_token, set())])
-        cmds.append(["set-option", "-t", sid, "status", "off"])
-
-    env_res = run_tmux("show-environment", "-gh")
-    if env_res.returncode == 0:
-        for line in env_res.stdout.splitlines():
-            if not line.startswith("AIPANE_STATUS_AUTOHIDE_") or "=" not in line:
-                continue
-            name = line.split("=", 1)[0]
-            snum = name.removeprefix("AIPANE_STATUS_AUTOHIDE_")
-            if snum not in live_snums:
-                cmds.append(["set-environment", "-gu", name])
-
-    run_tmux_batch(cmds)
-    for sid in restore_targets:
-        restore_status_if_hidden(sid)
+    env_map = get_global_env_map()
+    sessions = list_live_sessions()
+    mode = resolve_autohide_mode(env_map=env_map, sessions=sessions)
+    apply_autohide_mode_all(mode, env_map=env_map, sessions=sessions)
     return 0
 
 
 def cmd_peek(session_id: str) -> int:
     if not is_enabled():
+        return 0
+    if resolve_autohide_mode() == "pinned":
         return 0
     parsed = parse_session_id(session_id)
     if parsed is None:
@@ -278,7 +538,7 @@ def cmd_peek(session_id: str) -> int:
 
     existing = get_session_state(snum)
     if existing is not None:
-        state, token, holds = existing
+        state, token, _holds = existing
         if state == "pinned":
             return 0
         if state == "hold":
@@ -297,6 +557,8 @@ def cmd_peek(session_id: str) -> int:
 
 def cmd_expire(session_id: str, expected_token_str: str) -> int:
     if not is_enabled():
+        return 0
+    if resolve_autohide_mode() == "pinned":
         return 0
     parsed = parse_session_id(session_id)
     if parsed is None or not expected_token_str.isdigit():
@@ -327,6 +589,8 @@ def cmd_expire(session_id: str, expected_token_str: str) -> int:
 def cmd_hold(reason: str, session_id: str) -> int:
     if not is_enabled():
         return 0
+    if resolve_autohide_mode() == "pinned":
+        return 0
     if reason not in VALID_REASONS:
         return 2
     parsed = parse_session_id(session_id)
@@ -353,6 +617,8 @@ def cmd_hold(reason: str, session_id: str) -> int:
 
 def cmd_release(reason: str, session_id: str) -> int:
     if not is_enabled():
+        return 0
+    if resolve_autohide_mode() == "pinned":
         return 0
     if reason not in VALID_REASONS:
         return 2
@@ -385,72 +651,89 @@ def cmd_release(reason: str, session_id: str) -> int:
     return 0
 
 
-def cmd_toggle(session_id: str) -> int:
-    parsed = parse_session_id(session_id)
-    if parsed is None:
-        return 2
-    session_id, snum = parsed
-    current_status = get_session_status(session_id)
-    if current_status is None:
+def cmd_toggle(session_id: str | None = None) -> int:
+    target_sid: str | None = None
+    target_snum: str | None = None
+    if session_id is not None:
+        parsed = parse_session_id(session_id)
+        if parsed is None:
+            return 2
+        target_sid, target_snum = parsed
+
+    env_map = get_global_env_map()
+    sessions = list_live_sessions()
+    if not sessions:
         return 0
+
+    status_by_sid = {sid: status for sid, _attached, status in sessions}
 
     if not is_enabled():
-        if current_status == "off":
-            restore_status_if_hidden(session_id, current_status)
+        if target_sid is not None and target_sid in status_by_sid:
+            currently_off = status_by_sid[target_sid] == "off"
         else:
-            run_tmux("set-option", "-t", session_id, "status", "off")
+            mem_manual = env_map.get(GLOBAL_MANUAL_ENV)
+            if mem_manual in VALID_MANUAL_MODES:
+                currently_off = mem_manual == "off"
+            else:
+                currently_off = sessions[0][2] == "off"
+        new_mode = "on" if currently_off else "off"
+        write_persisted_state("manual", new_mode)
+        apply_manual_mode_all(new_mode, env_map=env_map, sessions=sessions, record_env=True)
         return 0
 
-    existing = get_session_state(snum)
-    if existing is not None:
-        state, token, _holds = existing
-        next_token = token + 1
+    mem_global = env_map.get(GLOBAL_AUTOHIDE_ENV)
+    if mem_global in VALID_AUTOHIDE_MODES:
+        currently_pinned = mem_global == "pinned"
     else:
-        state = "pinned" if current_status != "off" else "hidden"
-        next_token = 1
+        persisted = read_persisted_state().get("auto_hide")
+        if persisted in VALID_AUTOHIDE_MODES:
+            currently_pinned = persisted == "pinned"
+        elif target_snum is not None:
+            existing = parse_state(env_map.get(env_name(target_snum), ""))
+            if existing is not None:
+                currently_pinned = existing[0] == "pinned"
+            else:
+                currently_pinned = (
+                    target_sid is not None
+                    and target_sid in status_by_sid
+                    and status_by_sid[target_sid] != "off"
+                )
+        else:
+            currently_pinned = all(status != "off" for _sid, _attached, status in sessions)
 
-    if state == "pinned":
-        run_tmux_batch(
-            [
-                ["set-environment", "-gh", env_name(snum), format_state("hidden", next_token, set())],
-                ["set-option", "-t", session_id, "status", "off"],
-            ]
-        )
-        return 0
-
-    # Hidden / Peeking / Hold -> Pinned
-    run_tmux("set-environment", "-gh", env_name(snum), format_state("pinned", next_token, set()))
-    restore_status_if_hidden(session_id, current_status)
+    new_mode = "hidden" if currently_pinned else "pinned"
+    write_persisted_state("auto_hide", new_mode)
+    apply_autohide_mode_all(new_mode, env_map=env_map, sessions=sessions)
     return 0
 
 
 def cmd_prune() -> int:
-    live_sessions = {sid[1:]: attached for sid, attached in list_live_sessions()}
-    env_res = run_tmux("show-environment", "-gh")
-    if env_res.returncode != 0:
+    live_sessions = {sid[1:]: attached for sid, attached, _status in list_live_sessions()}
+    env_map = get_global_env_map()
+    if not env_map:
         return 0
 
     active_drag_snums: set[str] = set()
     autohide_entries: list[tuple[str, str, str]] = []
-    for line in env_res.stdout.splitlines():
-        if "=" not in line:
-            continue
-        name, value = line.split("=", 1)
+    for name, value in env_map.items():
         if name.startswith("AIPANE_STATUS_DRAG_"):
             snum_part = value.split("|", 1)[0]
             if snum_part.isdigit():
                 active_drag_snums.add(snum_part)
-        elif name.startswith("AIPANE_STATUS_AUTOHIDE_"):
-            snum = name.removeprefix("AIPANE_STATUS_AUTOHIDE_")
-            autohide_entries.append((name, snum, value))
+        else:
+            snum = parse_session_env_snum(name)
+            if snum is not None:
+                autohide_entries.append((name, snum, value))
 
+    enabled = is_enabled()
+    pinned_global = enabled and resolve_autohide_mode(env_map=env_map) == "pinned"
     stale_envs: list[list[str]] = []
     release_actions: list[tuple[str, str]] = []
     for name, snum, value in autohide_entries:
         if snum not in live_sessions:
             stale_envs.append(["set-environment", "-gu", name])
             continue
-        if not is_enabled():
+        if not enabled or pinned_global:
             continue
         parsed = parse_state(value)
         if parsed is None:
@@ -488,6 +771,8 @@ def main(argv: list[str]) -> int:
             return cmd_hold(args[0], args[1])
         if action == "release" and len(args) == 2:
             return cmd_release(args[0], args[1])
+        if action == "toggle" and len(args) == 0:
+            return cmd_toggle()
         if action == "toggle" and len(args) == 1:
             return cmd_toggle(args[0])
         if action == "prune" and len(args) == 0:

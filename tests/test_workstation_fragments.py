@@ -3090,7 +3090,10 @@ class DocsPointerTests(unittest.TestCase):
         self.assertIn("| `Cmd+Opt+Shift+Y` | in-place spatial multi-pane AI session copy pick", cheatsheet)
         self.assertIn("| `Cmd+I` | centered popup rename window |", cheatsheet)
         self.assertIn("| `Cmd+B` | toggle tmux statusline |", cheatsheet)
-        self.assertIn("| `prefix T` / `Cmd+B` | toggle current session statusline |", cheatsheet)
+        self.assertIn(
+            "| `prefix T` / `Cmd+B` | toggle tmux statusline across all sessions (persisted across restarts) |",
+            cheatsheet,
+        )
         self.assertIn("| double-click pane top bar | zoom / unzoom that pane |", cheatsheet)
         self.assertIn("| double-click status window label | zoom / unzoom that window's pane |", cheatsheet)
         self.assertIn("| right-click pane top bar | pane menu", cheatsheet)
