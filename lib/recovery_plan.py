@@ -124,6 +124,8 @@ def normalize_plan(
             "command": str(raw["command"]),
             "sid": str(raw.get("sid", "")),
         }
+        if item["tool"] == "claude" and raw.get("binding") == "native":
+            item["binding"] = "native"
         if item["tool"] == "codex":
             try:
                 arguments = shlex.split(item["command"])
@@ -146,7 +148,8 @@ def normalize_plan(
             for key in ("agy_home", "agy_model", "agy_effort", "agy_mode", "agy_agent", "agy_route"):
                 if not isinstance(raw.get(key, ""), str):
                     raise RecoveryPlanError(f"invalid Antigravity recovery field {key}")
-                item[key] = raw.get(key, "")
+                if key != "agy_agent" or key in raw:
+                    item[key] = raw.get(key, "")
         if (
             not item["target"]
             or not item["tool"]

@@ -268,7 +268,7 @@ def _is_codex_cmd(cmd: str) -> bool:
     return low in {"codex", "codexx"} or low.startswith("codex-")
 
 
-def _is_claude_cmd(cmd: str) -> bool:
+def is_claude_command(cmd: str) -> bool:
     low = cmd.lower()
     return low in {"claude", "claude-guard"} or bool(CLAUDE_VERSION_RE.match(cmd))
 
@@ -864,6 +864,57 @@ def _load_claude_sessions(
                 if prev_p is None or item["updated_at"] >= prev_p["updated_at"]:
                     by_pane[pane_part] = item
     return by_target, by_pane
+
+
+def selected_claude_session(
+    pane_id: str, command: str, tty: str, cwd: str, environment: Mapping[str, str],
+    *, allow_foreground_child: bool = False,
+) -> dict[str, Any] | None:
+    """Read the native selection of the foreground Claude process on this pane's TTY."""
+    if (not allow_foreground_child and not is_claude_command(command)) or not tty or not os.path.isabs(cwd):
+        return None
+    try:
+        processes = subprocess.run(
+            ["ps", "-ww", "-t", tty.removeprefix("/dev/"), "-o", "pid=,stat=,lstart=,args="],
+            check=True, capture_output=True, text=True, errors="replace", timeout=2,
+            env={**environment, "LC_ALL": "C", "TZ": "UTC"},
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    home = Path(environment.get("HOME") or Path.home())
+    sessions = Path(environment.get("CLAUDE_CONFIG_DIR") or home / ".claude").expanduser() / "sessions"
+    matches = []
+    for line in processes.splitlines():
+        fields = line.split(None, 7)
+        if len(fields) != 8 or not fields[0].isdigit() or "+" not in fields[1]:
+            continue
+        executable = Path(fields[7].split(None, 1)[0])
+        versioned = (executable.parent.parts[-2:] == ("claude", "versions")
+                     and CLAUDE_VERSION_RE.fullmatch(executable.name) is not None)
+        if executable.name not in {"claude", "claude-guard"} and not versioned:
+            continue
+        pid = int(fields[0])
+        record = _read_safe_json(sessions / f"{pid}.json")
+        if not record or type(record.get("pid")) is not int or record["pid"] != pid:
+            continue
+        started, target = record.get("procStart"), record.get("tmux")
+        sid, native_cwd = record.get("sessionId"), record.get("cwd")
+        # Claude records its process start in C locale, UTC. The pane ID
+        # survives tmux moves and renames. Its live TTY identifies the server.
+        if (not isinstance(started, str) or started.split() != fields[2:7]
+                or not isinstance(target, str) or not target.endswith(f".{pane_id}")
+                or not isinstance(sid, str) or not UUID_RE.fullmatch(sid)
+                or not isinstance(native_cwd, str) or not os.path.isabs(native_cwd)
+                or record.get("kind", "interactive") != "interactive"
+                or (CLAUDE_VERSION_RE.fullmatch(command) and record.get("version") != command)
+                or (versioned and record.get("version") != executable.name)):
+            continue
+        try:
+            if os.path.samefile(native_cwd, cwd):
+                matches.append({"pid": pid, "session_id": sid, "cwd": native_cwd})
+        except (OSError, ValueError):
+            continue
+    return matches[0] if len(matches) == 1 else None
 
 
 def _load_agy_runtime(
@@ -1558,7 +1609,7 @@ def _resolve_single_raw_pane(
                     storage_root = proc_chome
 
     # 3. Claude Code
-    elif _is_claude_cmd(cmd):
+    elif is_claude_command(cmd):
         agent = "claude"
         cl = claude_by_target.get(pane.claude_target) or claude_by_pane.get(pane.pane_id)
         if cl and cl.get("session_id"):
@@ -1848,7 +1899,7 @@ def _resolve_raw_panes(
 
     codex_panes = [p for p in raw_panes if _is_codex_cmd(p.current_command)]
     grok_panes = [p for p in raw_panes if _is_grok_cmd(p.current_command)]
-    claude_panes = [p for p in raw_panes if _is_claude_cmd(p.current_command)]
+    claude_panes = [p for p in raw_panes if is_claude_command(p.current_command)]
     kimi_panes = [p for p in raw_panes if _is_kimi_cmd(p.current_command)]
     pi_explicit = [p for p in raw_panes if _is_pi_cmd(p.current_command)]
     mcode_explicit = [p for p in raw_panes if _is_mcode_cmd(p.current_command)]
