@@ -334,6 +334,25 @@ def vertex_environment(config: dict) -> dict[str, str]:
     return env
 
 
+def custom_provider_config(metadata: dict, provider: str) -> tuple[dict[str, str], dict]:
+    providers = metadata.get("providers")
+    config = providers.get(provider) if isinstance(providers, dict) else None
+    if not isinstance(config, dict):
+        raise ValueError(f"请先在 {MODEL_METADATA} 中配置 providers.{provider}")
+    raw_env = config.get("env", {})
+    if not isinstance(raw_env, dict):
+        raise ValueError(f"providers.{provider}.env 必须是对象")
+    env: dict[str, str] = {}
+    for key, value in raw_env.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            raise ValueError(f"providers.{provider}.env 的键值必须是字符串")
+        env[key] = value
+    raw_defaults = config.get("model_defaults", {})
+    if not isinstance(raw_defaults, dict):
+        raise ValueError(f"providers.{provider}.model_defaults 必须是对象")
+    return env, raw_defaults
+
+
 def make_overlay(settings: dict, metadata: dict, extra: dict, model: str) -> dict:
     models = metadata["models"]
     provider = models[model].get("provider")
@@ -351,6 +370,11 @@ def make_overlay(settings: dict, metadata: dict, extra: dict, model: str) -> dic
             raise ValueError(f"请先在 {MODEL_METADATA} 中配置 vertex.credentials")
         env.update(vertex_environment(config))
         defaults = config.get("model_defaults", {})
+    elif provider is not None:
+        provider_env, defaults = custom_provider_config(metadata, provider)
+        env.update(provider_env)
+        if "vertex" in metadata:
+            env.setdefault("CLAUDE_CODE_USE_VERTEX", "0")
     elif "vertex" in metadata:
         env["CLAUDE_CODE_USE_VERTEX"] = "0"
     env["ANTHROPIC_MODEL"] = model
@@ -367,7 +391,7 @@ def make_overlay(settings: dict, metadata: dict, extra: dict, model: str) -> dic
         allowed = same_provider if alias == "haiku" else compatible
         if requested not in allowed:
             env[family] = model
-        elif alias == "haiku" or provider == "vertex":
+        elif alias == "haiku" or provider is not None:
             env[family] = requested
     overlay["model"] = model
     picker = settings.get("modelPicker", {})
@@ -534,8 +558,10 @@ def main() -> int:
         argv = [*args, "--model", model]
         if not is_resume:
             argv.extend(default_effort_args(model, route, args, extra))
-    vertex = route.get("provider") == "vertex"
-    if vertex:
+    provider = route.get("provider")
+    vertex = provider == "vertex"
+    custom_provider = provider is not None and not vertex
+    if vertex or custom_provider:
         # The SDK and status line can inspect the environment before settings load.
         os.environ.update({k: v for k, v in overlay["env"].items() if isinstance(v, str)})
     elif "vertex" in metadata:
@@ -552,7 +578,7 @@ def main() -> int:
             remember_workspace_trust()
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             print(f"claude-window: 无法记录目录信任（{error}）；继续由 Claude 确认", file=sys.stderr)
-    if extra_arg is not None or vertex:
+    if extra_arg is not None or vertex or custom_provider:
         return run_with_private_settings(argv, overlay)
     os.execv(NATIVE_CLAUDE, ["claude", *argv, "--settings", json.dumps(overlay, ensure_ascii=False)])
     return 0

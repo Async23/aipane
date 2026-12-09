@@ -213,6 +213,78 @@ class ModelLauncherTests(unittest.TestCase):
         self.assertEqual(env["CLAUDE_CODE_SUBAGENT_MODEL"], "grok-fast")
         self.assertEqual([r["model"] for r in native["overlay"]["modelPicker"]["options"]], ["kimi-k3"])
 
+    def configure_ollama(self):
+        model = "mimo-v2.6:9b"
+        routing_path = self.config / "model-routing.json"
+        routing = json.loads(routing_path.read_text())
+        routing["providers"] = {
+            "ollama": {
+                "env": {
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:11434",
+                    "ANTHROPIC_AUTH_TOKEN": "ollama",
+                    "ANTHROPIC_API_KEY": "",
+                    "CLAUDE_CODE_ATTRIBUTION_HEADER": "0",
+                    "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "0",
+                }
+            }
+        }
+        routing["models"][model] = {
+            "provider": "ollama",
+            "context_tokens": 131072,
+            "billing_source": "本地 Ollama（免费）",
+        }
+        routing_path.write_text(json.dumps(routing))
+        settings_path = self.config / "settings.json"
+        settings = json.loads(settings_path.read_text())
+        settings["env"] = {
+            "ANTHROPIC_BASE_URL": "http://127.0.0.1:8317",
+            "ANTHROPIC_AUTH_TOKEN": "gateway-token",
+            "CLAUDE_CODE_SUBAGENT_MODEL": "grok-fast",
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": "kimi-k3",
+        }
+        settings["modelPicker"]["options"].append({"model": model, "label": "MiMo-V2.6 9B (Local)"})
+        settings_path.write_text(json.dumps(settings))
+        return model
+
+    def test_custom_provider_routes_env_and_isolates_auxiliary_models(self):
+        model = self.configure_ollama()
+        _, native = self.pick("3\r")
+        self.assert_model(native, model)
+        overlay = native["overlay"]
+        env = overlay["env"]
+        self.assertEqual(env["ANTHROPIC_MODEL"], model)
+        self.assertEqual(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:11434")
+        self.assertEqual(env["ANTHROPIC_AUTH_TOKEN"], "ollama")
+        self.assertEqual(env["ANTHROPIC_API_KEY"], "")
+        self.assertEqual(env["CLAUDE_CODE_ATTRIBUTION_HEADER"], "0")
+        self.assertEqual(env["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"], "0")
+        self.assertEqual(env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "131072")
+        self.assertEqual(env["CLAUDE_CODE_SUBAGENT_MODEL"], model)
+        self.assertEqual(env["ANTHROPIC_DEFAULT_OPUS_MODEL"], model)
+        self.assertEqual(env["ANTHROPIC_DEFAULT_SONNET_MODEL"], model)
+        self.assertEqual(env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], model)
+        self.assertEqual(env["ANTHROPIC_DEFAULT_FABLE_MODEL"], model)
+        self.assertEqual([row["model"] for row in overlay["modelPicker"]["options"]], [model])
+        self.assertNotIn("gateway-token", json.dumps(native))
+        self.assertFalse(Path(native["args"][-1]).exists())
+
+        proc, master = self.launch(["--model", "kimi-k3"])
+        gw = self.native_data(self.read_until_decided(proc, master))
+        self.assertEqual(proc.wait(timeout=3), 0)
+        self.assertNotIn("ANTHROPIC_BASE_URL", gw["overlay"]["env"])
+        self.assertEqual([r["model"] for r in gw["overlay"]["modelPicker"]["options"]], ["kimi-k3"])
+
+    def test_custom_provider_missing_config_fails_clearly(self):
+        model = self.configure_ollama()
+        routing_path = self.config / "model-routing.json"
+        routing = json.loads(routing_path.read_text())
+        del routing["providers"]
+        routing_path.write_text(json.dumps(routing))
+        proc, master = self.launch(["--model", model])
+        output = self.read_until_decided(proc, master, (b"providers.ollama",))
+        self.assertIn(b"providers.ollama", output)
+        self.assertEqual(proc.wait(timeout=3), 1)
+
     def trust_file(self):
         return self.config / ".claude.json"
 
