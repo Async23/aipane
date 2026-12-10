@@ -16,6 +16,22 @@ case "${CLAUDE_CODE_ENTRYPOINT:-}" in
   claude-desktop|claude-desktop-*) exit 0 ;;
 esac
 
+# Background daemon workers have TMUX_PANE stripped. Never write directly to a
+# tmux pane here (avoids wrong-pane guesses and races with worker status files);
+# instead touch the shared wake file so tmux-window-wrap reconciles immediately.
+if [ -z "${TMUX_PANE:-}" ] && { [ "${CLAUDE_CODE_SESSION_KIND:-}" = "bg" ] || [ -n "${CLAUDE_JOB_DIR:-}" ]; }; then
+  if [ -n "${XDG_STATE_HOME:-}" ] || [ -n "${HOME:-}" ]; then
+    STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/aipane"
+    WAKE_FILE="$STATE_DIR/claude-bg-wake"
+    (
+      mkdir -p "$STATE_DIR" || exit 0
+      TS=$(date +%s 2>/dev/null || :)
+      printf '%s %s\n' "${TS:-0}" "$$" > "$WAKE_FILE"
+    ) >/dev/null 2>&1 || :
+  fi
+  exit 0
+fi
+
 PAYLOAD=$(cat 2>/dev/null)
 PYTHON="${AIPANE_PYTHON:-/opt/homebrew/bin/python3}"
 ACTIVITY="$HOME/.local/bin/aipane-activity"

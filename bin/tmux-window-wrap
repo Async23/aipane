@@ -5,8 +5,10 @@ import inspect
 import json
 import os
 import re
+import select
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -15,6 +17,9 @@ import traceback
 import unicodedata
 import uuid
 from pathlib import Path
+
+_REAL_TIME = time
+_REAL_TIME_SLEEP = time.sleep
 
 
 LIB_DIR = Path(__file__).resolve().parents[1] / "lib"
@@ -61,6 +66,9 @@ POWER_PROBE_INTERVAL = 15.0
 SCREEN_LOCK_PROBE_INTERVAL = 2.0
 THEME_PROBE_INTERVAL = 5.0
 THEME_SKIP_PROBE_INTERVAL = 30.0
+CLAUDE_BG_WAKE_COALESCE_SECONDS = 0.025
+CLAUDE_BG_MAX_WORKER_WATCHES = 64
+CLAUDE_BG_FALLBACK_POLL_INTERVAL = 0.05
 _ACTIVITY_CONTROLLERS = {}
 _LAST_PROBE_CONTEXT = {}
 _IDENTITY_SYNC_LOCK = threading.Lock()
@@ -1458,6 +1466,626 @@ def _snapshot_presence_table(process_snapshot, listed_panes):
     return process_snapshot.presence_table()
 
 
+def claude_bg_wake_path(environment=None, home=None):
+    env = os.environ if environment is None else environment
+    raw_state = (env.get("XDG_STATE_HOME") or "").strip()
+    if raw_state:
+        state_home = Path(raw_state).expanduser()
+    elif home is not None:
+        state_home = Path(home).expanduser() / ".local" / "state"
+    else:
+        raw_home = (env.get("HOME") or "").strip()
+        home_dir = Path(raw_home).expanduser() if raw_home else Path.home()
+        state_home = home_dir / ".local" / "state"
+    return state_home / "aipane" / "claude-bg-wake"
+
+
+class _WatchedPath:
+    __slots__ = ("fd", "path", "kinds", "dev", "ino")
+
+    def __init__(self, fd, path, kinds, dev, ino):
+        self.fd = fd
+        self.path = path
+        self.kinds = kinds
+        self.dev = dev
+        self.ino = ino
+
+
+class ClaudeBgWakeWatcher:
+    """Event-driven kqueue watcher (with portable fallback) for Claude bg state.
+
+    Wakes the resident animator within <100ms when:
+    - `~/.claude/sessions` adds, renames, or deletes session files,
+    - a live non-spare Claude bg worker's `~/.claude/sessions/<pid>.json` changes,
+    - `~/.claude/daemon/attach-journal` changes (or lazily appears under daemon/), or
+    - `${XDG_STATE_HOME:-$HOME/.local/state}/aipane/claude-bg-wake` is updated.
+    """
+
+    _DIRECT_KINDS = frozenset(
+        {"sessions_dir", "attach_journal_dir", "worker", "wake_file"}
+    )
+    _FILE_KINDS = frozenset({"worker", "wake_file"})
+
+    def __init__(
+        self,
+        environment=None,
+        *,
+        home=None,
+        max_worker_watches=CLAUDE_BG_MAX_WORKER_WATCHES,
+        process_exists=None,
+        fallback_poll_interval=CLAUDE_BG_FALLBACK_POLL_INTERVAL,
+        use_kqueue=None,
+    ):
+        import claude_bg
+
+        self._claude_bg = claude_bg
+        self._environment = environment
+        self._home = home
+        env = os.environ if environment is None else environment
+        self.sessions_dir, self.attach_journal_dir = (
+            claude_bg.claude_bg_watch_paths(env, home=home)
+        )
+        self.daemon_dir = self.attach_journal_dir.parent
+        self.config_dir = self.sessions_dir.parent
+        self.wake_path = claude_bg_wake_path(env, home=home)
+        self._max_worker_watches = max(0, int(max_worker_watches))
+        self._process_exists = process_exists
+        self._fallback_poll_interval = max(0.005, float(fallback_poll_interval))
+        self._closed = False
+        self._pending_wake = False
+        self._by_fd = {}
+        self._by_path = {}
+        self._worker_paths = ()
+        self._last_signature = None
+        self._kq = None
+
+        want_kqueue = (
+            hasattr(select, "kqueue") if use_kqueue is None else bool(use_kqueue)
+        )
+        if (
+            want_kqueue
+            and hasattr(select, "kqueue")
+            and hasattr(select, "KQ_FILTER_VNODE")
+        ):
+            try:
+                self._kq = select.kqueue()
+            except OSError:
+                self._kq = None
+
+        self._vnode_fflags = (
+            getattr(select, "KQ_NOTE_WRITE", 0)
+            | getattr(select, "KQ_NOTE_EXTEND", 0)
+            | getattr(select, "KQ_NOTE_ATTRIB", 0)
+            | getattr(select, "KQ_NOTE_RENAME", 0)
+            | getattr(select, "KQ_NOTE_DELETE", 0)
+            | getattr(select, "KQ_NOTE_LINK", 0)
+            | getattr(select, "KQ_NOTE_REVOKE", 0)
+        )
+        self._stale_vnode_flags = (
+            getattr(select, "KQ_NOTE_DELETE", 0)
+            | getattr(select, "KQ_NOTE_RENAME", 0)
+            | getattr(select, "KQ_NOTE_REVOKE", 0)
+        )
+        self._open_flags = (
+            getattr(os, "O_EVTONLY", os.O_RDONLY) | getattr(os, "O_NONBLOCK", 0)
+        )
+        self.refresh_watches()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+    @property
+    def using_kqueue(self):
+        return self._kq is not None and not self._closed
+
+    @property
+    def watched_paths(self):
+        return frozenset(self._by_path.keys())
+
+    @property
+    def watched_fd_count(self):
+        return len(self._by_fd)
+
+    def _is_process_alive(self, pid):
+        if type(pid) is not int or pid <= 0:
+            return False
+        if self._process_exists is not None:
+            return bool(self._process_exists(pid))
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
+
+    def _should_preserve_transient_worker(self, path, spare_job_ids):
+        if path.parent != self.sessions_dir or path.suffix != ".json":
+            return False
+        stem = path.stem
+        if not stem.isdigit():
+            return False
+        pid = int(stem)
+        if not self._is_process_alive(pid):
+            return False
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 262_144:
+                return False
+            raw = path.read_text(encoding="utf-8")
+        except OSError:
+            return False
+        except UnicodeDecodeError:
+            return True
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            return True
+        if not isinstance(doc, dict):
+            return False
+        if (doc.get("kind") or "").strip().lower() != "bg":
+            return False
+        if doc.get("spare") is True:
+            return False
+        doc_pid = doc.get("pid")
+        if type(doc_pid) is not int or doc_pid != pid:
+            return False
+        raw_job_id = doc.get("jobId")
+        job_id = raw_job_id.strip() if isinstance(raw_job_id, str) else ""
+        if not job_id:
+            return False
+        low = job_id.lower()
+        if any(spare == job_id or spare.lower() == low for spare in spare_job_ids):
+            return False
+        return True
+
+    def _discover_worker_paths(self, worker_paths=None):
+        if self._max_worker_watches <= 0:
+            return ()
+        if worker_paths is not None:
+            result = []
+            seen = set()
+            for raw in worker_paths:
+                path = Path(raw)
+                if path in seen or not path.is_file():
+                    continue
+                seen.add(path)
+                result.append(path)
+                if len(result) >= self._max_worker_watches:
+                    break
+            return tuple(result)
+        if not self.sessions_dir.is_dir():
+            return ()
+        env = os.environ if self._environment is None else self._environment
+        try:
+            snapshot = self._claude_bg.load_claude_bg_snapshot(
+                env,
+                home=self._home,
+                process_exists=self._process_exists,
+            )
+        except Exception:
+            snapshot = None
+        workers = (
+            sorted(
+                snapshot.workers_by_job.values(),
+                key=lambda worker: (
+                    -worker.status_updated_at,
+                    -worker.started_at,
+                    worker.pid,
+                ),
+            )
+            if snapshot is not None
+            else []
+        )
+        spare_job_ids = snapshot.spare_job_ids if snapshot is not None else frozenset()
+        result = []
+        seen = set()
+        missing_pids = set()
+        for worker in workers:
+            if len(result) >= self._max_worker_watches:
+                break
+            candidate = self.sessions_dir / f"{worker.pid}.json"
+            if candidate in seen:
+                continue
+            if candidate.is_file():
+                seen.add(candidate)
+                result.append(candidate)
+            else:
+                missing_pids.add(worker.pid)
+        if missing_pids and len(result) < self._max_worker_watches:
+            try:
+                entries = sorted(
+                    os.scandir(self.sessions_dir),
+                    key=lambda item: item.name,
+                )
+            except OSError:
+                entries = ()
+            for entry in entries:
+                if len(result) >= self._max_worker_watches or not missing_pids:
+                    break
+                if not entry.name.endswith(".json"):
+                    continue
+                path = Path(entry.path)
+                if path in seen:
+                    continue
+                try:
+                    info = path.lstat()
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > 262_144:
+                        continue
+                    doc = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, UnicodeDecodeError, ValueError):
+                    continue
+                if not isinstance(doc, dict):
+                    continue
+                pid = doc.get("pid")
+                if type(pid) is int and pid in missing_pids:
+                    seen.add(path)
+                    result.append(path)
+                    missing_pids.discard(pid)
+        # Include live non-spare workers listed in roster.json whose
+        # sessions/<replPid>.json file already exists on disk, even if it is
+        # transiently empty or mid-write on first discovery.
+        if snapshot is not None and len(result) < self._max_worker_watches:
+            live_roster_pids = (
+                getattr(snapshot, "live_roster_worker_pids", None) or {}
+            )
+            interactive_pids = (
+                getattr(snapshot, "interactive_by_pid", None) or {}
+            )
+            for repl_pid in sorted(set(live_roster_pids.values()), reverse=True):
+                if len(result) >= self._max_worker_watches:
+                    break
+                if type(repl_pid) is not int or repl_pid <= 0:
+                    continue
+                if repl_pid in interactive_pids:
+                    continue
+                candidate = self.sessions_dir / f"{repl_pid}.json"
+                if candidate in seen:
+                    continue
+                try:
+                    if not stat.S_ISREG(candidate.stat().st_mode):
+                        continue
+                except OSError:
+                    continue
+                seen.add(candidate)
+                result.append(candidate)
+        # Preserve already-watched live bg worker files across transient
+        # in-place truncates or partial JSON writes so kqueue does not evict
+        # their fd right before the replacement payload lands.
+        for prev_path in self._worker_paths:
+            if len(result) >= self._max_worker_watches:
+                break
+            if prev_path in seen:
+                continue
+            if self._should_preserve_transient_worker(prev_path, spare_job_ids):
+                seen.add(prev_path)
+                result.append(prev_path)
+        return tuple(result)
+
+    def _desired_watches(self, worker_paths):
+        desired = {}
+
+        def add(path, kind):
+            desired.setdefault(path, set()).add(kind)
+
+        if self.sessions_dir.is_dir():
+            add(self.sessions_dir, "sessions_dir")
+            for worker_path in worker_paths:
+                add(worker_path, "worker")
+        elif self.config_dir.is_dir():
+            add(self.config_dir, "config_dir")
+
+        if self.attach_journal_dir.is_dir():
+            add(self.attach_journal_dir, "attach_journal_dir")
+        elif self.daemon_dir.is_dir():
+            add(self.daemon_dir, "daemon_dir")
+        elif self.config_dir.is_dir():
+            add(self.config_dir, "config_dir")
+
+        if self.wake_path.is_file():
+            add(self.wake_path, "wake_file")
+        elif self.wake_path.parent.is_dir():
+            add(self.wake_path.parent, "wake_parent")
+        elif self.wake_path.parent.parent.is_dir():
+            add(self.wake_path.parent.parent, "wake_grandparent")
+
+        return desired
+
+    def _close_entry(self, entry):
+        self._by_fd.pop(entry.fd, None)
+        if self._by_path.get(entry.path) is entry:
+            self._by_path.pop(entry.path, None)
+        try:
+            os.close(entry.fd)
+        except OSError:
+            pass
+
+    def _open_watch(self, path, kinds):
+        if self._kq is None or self._closed:
+            return None
+        expect_file = bool(kinds & self._FILE_KINDS)
+        try:
+            fd = os.open(str(path), self._open_flags)
+        except OSError:
+            return None
+        try:
+            st = os.fstat(fd)
+            valid = (
+                stat.S_ISREG(st.st_mode)
+                if expect_file
+                else stat.S_ISDIR(st.st_mode)
+            )
+            if not valid:
+                os.close(fd)
+                return None
+            ev = select.kevent(
+                fd,
+                filter=select.KQ_FILTER_VNODE,
+                flags=select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                fflags=self._vnode_fflags,
+            )
+            self._kq.control([ev], 0, 0)
+        except OSError:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return None
+        entry = _WatchedPath(fd, path, frozenset(kinds), st.st_dev, st.st_ino)
+        self._by_fd[fd] = entry
+        self._by_path[path] = entry
+        return entry
+
+    @staticmethod
+    def _stat_token(path):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+    def _stat_signature(self):
+        worker_tokens = tuple(
+            (str(path), self._stat_token(path)) for path in self._worker_paths
+        )
+        return (
+            self._stat_token(self.sessions_dir),
+            self._stat_token(self.attach_journal_dir),
+            self._stat_token(self.wake_path),
+            worker_tokens,
+        )
+
+    def refresh_watches(self, worker_paths=None, *, preserve_wake=False):
+        if self._closed:
+            return
+        prev_signature = self._last_signature
+        discovered_workers = self._discover_worker_paths(worker_paths)
+        self._worker_paths = discovered_workers
+        if self._kq is None:
+            new_signature = self._stat_signature()
+            if (
+                preserve_wake
+                and prev_signature is not None
+                and new_signature != prev_signature
+            ):
+                self._pending_wake = True
+            self._last_signature = new_signature
+            return
+
+        had_wake = self.wake_path in self._by_path
+        had_journal = self.attach_journal_dir in self._by_path
+        desired = self._desired_watches(discovered_workers)
+
+        for path, entry in list(self._by_path.items()):
+            target_kinds = desired.get(path)
+            if target_kinds is None:
+                self._close_entry(entry)
+                continue
+            try:
+                st = os.stat(path)
+            except OSError:
+                self._close_entry(entry)
+                continue
+            if (st.st_dev, st.st_ino) != (entry.dev, entry.ino):
+                if preserve_wake and (entry.kinds & self._DIRECT_KINDS):
+                    self._pending_wake = True
+                self._close_entry(entry)
+                continue
+            frozen_kinds = frozenset(target_kinds)
+            if entry.kinds != frozen_kinds:
+                entry.kinds = frozen_kinds
+
+        for path, kinds in desired.items():
+            if path not in self._by_path:
+                self._open_watch(path, kinds)
+
+        if preserve_wake:
+            if (not had_wake and self.wake_path in self._by_path) or (
+                not had_journal and self.attach_journal_dir in self._by_path
+            ):
+                self._pending_wake = True
+
+    def _classify_events(self, events):
+        relevant = False
+        need_refresh = False
+        error_flag = getattr(select, "KQ_EV_ERROR", 0)
+        for ev in events:
+            if error_flag and (ev.flags & error_flag):
+                continue
+            entry = self._by_fd.get(ev.ident)
+            if entry is None:
+                continue
+            if entry.kinds & self._DIRECT_KINDS:
+                relevant = True
+                continue
+            if ev.fflags & self._stale_vnode_flags:
+                need_refresh = True
+            if "daemon_dir" in entry.kinds and self.attach_journal_dir.is_dir():
+                relevant = True
+            if "config_dir" in entry.kinds:
+                if (
+                    (
+                        self.sessions_dir not in self._by_path
+                        and self.sessions_dir.is_dir()
+                    )
+                    or (
+                        self.attach_journal_dir not in self._by_path
+                        and self.attach_journal_dir.is_dir()
+                    )
+                ):
+                    relevant = True
+                elif (
+                    self.daemon_dir not in self._by_path
+                    and self.daemon_dir.is_dir()
+                ):
+                    need_refresh = True
+            if "wake_parent" in entry.kinds and self.wake_path.is_file():
+                relevant = True
+            if "wake_grandparent" in entry.kinds:
+                if self.wake_path.is_file():
+                    relevant = True
+                elif (
+                    self.wake_path.parent not in self._by_path
+                    and self.wake_path.parent.is_dir()
+                ):
+                    need_refresh = True
+        return relevant, need_refresh
+
+    def _coalesce_kqueue(self, deadline, coalesce_seconds):
+        if self._kq is None or self._closed:
+            return
+        now = _REAL_TIME.monotonic()
+        window = min(coalesce_seconds, max(0.0, deadline - now))
+        if window <= 0:
+            try:
+                self._kq.control(None, 64, 0.0)
+            except (InterruptedError, OSError):
+                pass
+            return
+        coalesce_deadline = now + window
+        while not self._closed and self._kq is not None:
+            rem = coalesce_deadline - _REAL_TIME.monotonic()
+            if rem <= 0:
+                break
+            try:
+                more = self._kq.control(None, 64, rem)
+            except InterruptedError:
+                continue
+            except OSError:
+                break
+            if not more:
+                break
+
+    def _wait_fallback(self, timeout, coalesce_seconds):
+        deadline = _REAL_TIME.monotonic() + timeout
+        if self._pending_wake:
+            self._pending_wake = False
+            rem = max(0.0, deadline - _REAL_TIME.monotonic())
+            window = min(coalesce_seconds, rem)
+            if window > 0:
+                _REAL_TIME.sleep(window)
+            self.refresh_watches()
+            return True
+        if self._last_signature is None:
+            self._last_signature = self._stat_signature()
+        while True:
+            current = self._stat_signature()
+            if current != self._last_signature:
+                rem = max(0.0, deadline - _REAL_TIME.monotonic())
+                window = min(coalesce_seconds, rem)
+                if window > 0:
+                    _REAL_TIME.sleep(window)
+                self.refresh_watches()
+                return True
+            remaining = deadline - _REAL_TIME.monotonic()
+            if remaining <= 0:
+                return False
+            _REAL_TIME.sleep(min(remaining, self._fallback_poll_interval))
+
+    def wait(self, timeout, *, coalesce_seconds=CLAUDE_BG_WAKE_COALESCE_SECONDS):
+        timeout = max(0.0, float(timeout))
+        coalesce_seconds = max(0.0, float(coalesce_seconds))
+        if self._closed:
+            if timeout > 0:
+                _REAL_TIME.sleep(timeout)
+            return False
+        if self._kq is None:
+            return self._wait_fallback(timeout, coalesce_seconds)
+
+        deadline = _REAL_TIME.monotonic() + timeout
+        if self._pending_wake:
+            self._pending_wake = False
+            self._coalesce_kqueue(deadline, coalesce_seconds)
+            self.refresh_watches()
+            return True
+
+        first_poll = True
+        while True:
+            if self._closed or self._kq is None:
+                return False
+            remaining = deadline - _REAL_TIME.monotonic()
+            if remaining <= 0 and not first_poll:
+                return False
+            first_poll = False
+            wait_for = max(0.0, remaining)
+            try:
+                events = self._kq.control(None, 64, wait_for)
+            except InterruptedError:
+                if _REAL_TIME.monotonic() >= deadline:
+                    return False
+                continue
+            except OSError:
+                rem = deadline - _REAL_TIME.monotonic()
+                if rem > 0:
+                    _REAL_TIME.sleep(rem)
+                return False
+            if not events:
+                return False
+
+            relevant, need_refresh = self._classify_events(events)
+            if not relevant and need_refresh:
+                had_sessions = self.sessions_dir in self._by_path
+                had_journal = self.attach_journal_dir in self._by_path
+                had_wake = self.wake_path in self._by_path
+                self.refresh_watches()
+                # Re-check targets AFTER registering promoted parent watches so a
+                # child created during refresh_watches() cannot slip past kqueue.
+                if (
+                    (not had_sessions and self.sessions_dir.is_dir())
+                    or (not had_journal and self.attach_journal_dir.is_dir())
+                    or (not had_wake and self.wake_path.is_file())
+                ):
+                    relevant = True
+            if not relevant:
+                if _REAL_TIME.monotonic() >= deadline:
+                    return False
+                continue
+
+            self._coalesce_kqueue(deadline, coalesce_seconds)
+            self.refresh_watches()
+            return True
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        for entry in list(self._by_fd.values()):
+            self._close_entry(entry)
+        self._by_fd.clear()
+        self._by_path.clear()
+        if self._kq is not None:
+            try:
+                self._kq.close()
+            except OSError:
+                pass
+            self._kq = None
+
+
 def animate_status(
     socket_name,
     fps,
@@ -1465,6 +2093,7 @@ def animate_status(
     *,
     battery_fps=None,
     low_power_fps=None,
+    wake_watcher=None,
 ):
     owner = log.context["owner"] if log is not None else uuid.uuid4().hex
     source_path = Path(__file__)
@@ -1506,231 +2135,259 @@ def animate_status(
     next_heartbeat = time.monotonic() + 60.0
     previous_busy = None
     previous_animation = None
-    while True:
-        now = time.monotonic()
-        if now >= next_probe:
-            stage("activity_probe")
-            _LAST_PROBE_CONTEXT.pop(socket_name, None)
-            if log is None:
-                current_owner, busy = animation_probe(socket_name)
-            else:
-                current_owner, busy = animation_probe(socket_name, log=log)
-            if current_owner != owner:
-                if log is not None:
-                    log.emit("ownership_lost", successor=current_owner)
-                return "superseded"
-            version = animator_source_version(source_path)
-            if version is not None and version != source_version:
-                stage("source_reload")
-                try:
-                    # Keep serving if the replacement is still being written.
-                    compile(source_path.read_bytes(), str(source_path), "exec")
+    watcher = None
+    owned_watcher = False
+    if wake_watcher is False:
+        watcher = None
+    elif wake_watcher is not None:
+        watcher = wake_watcher
+    elif time is _REAL_TIME and getattr(time, "sleep", None) is _REAL_TIME_SLEEP:
+        try:
+            watcher = ClaudeBgWakeWatcher()
+            owned_watcher = True
+        except Exception:
+            watcher = None
+    try:
+        while True:
+            now = time.monotonic()
+            if now >= next_probe:
+                stage("activity_probe")
+                _LAST_PROBE_CONTEXT.pop(socket_name, None)
+                if log is None:
+                    current_owner, busy = animation_probe(socket_name)
+                else:
+                    current_owner, busy = animation_probe(socket_name, log=log)
+                if current_owner != owner:
                     if log is not None:
-                        log.emit("source_reloading")
-                    os.execv(sys.executable, [sys.executable, str(source_path), *sys.argv[1:]])
-                except (OSError, SyntaxError) as error:
-                    if log is not None:
-                        log.emit("source_reload_failed", level="error", error=str(error))
-                    source_version = version
-            stage("agent_probe")
-            probe_context = _LAST_PROBE_CONTEXT.pop(socket_name, None)
-            if probe_context is not None and len(probe_context) == 4:
-                (
-                    listed_panes,
-                    process_snapshot,
-                    client_animation_ready,
-                    clients_need_os_theme,
-                ) = probe_context
-            elif probe_context is not None:
-                listed_panes, process_snapshot = probe_context[:2]
-                client_animation_ready = None
-                clients_need_os_theme = None
-            else:
-                listed_panes = None
-                process_snapshot = None
-                client_animation_ready = None
-                clients_need_os_theme = None
-            reusable_panes = (
-                listed_panes
-                if isinstance(listed_panes, tuple)
-                and all(
-                    getattr(item, "agent_marker", None) is not None
-                    for item in listed_panes
-                )
-                else None
-            )
-            presence_key = (
-                tuple(
+                        log.emit("ownership_lost", successor=current_owner)
+                    return "superseded"
+                version = animator_source_version(source_path)
+                if version is not None and version != source_version:
+                    stage("source_reload")
+                    try:
+                        # Keep serving if the replacement is still being written.
+                        compile(source_path.read_bytes(), str(source_path), "exec")
+                        if log is not None:
+                            log.emit("source_reloading")
+                        os.execv(sys.executable, [sys.executable, str(source_path), *sys.argv[1:]])
+                    except (OSError, SyntaxError) as error:
+                        if log is not None:
+                            log.emit("source_reload_failed", level="error", error=str(error))
+                        source_version = version
+                stage("agent_probe")
+                probe_context = _LAST_PROBE_CONTEXT.pop(socket_name, None)
+                if probe_context is not None and len(probe_context) == 4:
                     (
-                        item.pane.pane_id,
-                        item.pane.pane_pid,
-                        item.pane.current_command,
-                    )
-                    for item in reusable_panes
-                )
-                if reusable_panes is not None
-                else None
-            )
-            presence_changed = False
-            panes_changed = (
-                last_presence_key is not None
-                and presence_key is not None
-                and presence_key != last_presence_key
-            )
-            if (
-                presence_key is None
-                or presence_key != last_presence_key
-                or now >= next_presence_probe
-            ):
-                if (
-                    refresh_agent_presence is _DEFAULT_REFRESH_AGENT_PRESENCE
-                    and reusable_panes is not None
-                ):
-                    reused_processes = _snapshot_presence_table(
+                        listed_panes,
                         process_snapshot,
-                        reusable_panes,
-                    )
-                    presence_changed = refresh_agent_presence(
-                        socket_name,
-                        listed_panes=reusable_panes,
-                        processes=reused_processes,
-                    )
-                    _trigger_identity_sync(socket_name)
+                        client_animation_ready,
+                        clients_need_os_theme,
+                    ) = probe_context
+                elif probe_context is not None:
+                    listed_panes, process_snapshot = probe_context[:2]
+                    client_animation_ready = None
+                    clients_need_os_theme = None
                 else:
-                    presence_changed = refresh_agent_presence(socket_name)
-                if presence_changed:
-                    stage("cache_invalidation")
-                    invalidate_cache(socket_name)
-                last_presence_key = presence_key
-                next_presence_probe = time.monotonic() + AGENT_PRESENCE_PROBE_INTERVAL
-            if log is not None and busy != previous_busy:
-                log.emit("activity_changed", busy=busy)
-            previous_busy = busy
-            stage("client_probe")
-            if busy:
-                idle_since = None
-                check_lock = (
-                    animation_has_focused_client
-                    is _DEFAULT_ANIMATION_HAS_FOCUSED_CLIENT
-                    or screen_is_locked is not _DEFAULT_SCREEN_IS_LOCKED
+                    listed_panes = None
+                    process_snapshot = None
+                    client_animation_ready = None
+                    clients_need_os_theme = None
+                reusable_panes = (
+                    listed_panes
+                    if isinstance(listed_panes, tuple)
+                    and all(
+                        getattr(item, "agent_marker", None) is not None
+                        for item in listed_panes
+                    )
+                    else None
                 )
-                if check_lock and now >= next_lock_probe:
-                    cached_locked = screen_is_locked()
-                    next_lock_probe = now + SCREEN_LOCK_PROBE_INTERVAL
-                if cached_locked:
-                    has_client = False
-                elif (
-                    animation_has_focused_client
-                    is _DEFAULT_ANIMATION_HAS_FOCUSED_CLIENT
-                    and client_animation_ready is not None
-                ):
-                    has_client = client_animation_ready
-                else:
-                    has_client = animation_has_focused_client(socket_name)
-                if (
-                    (battery_fps is not None or low_power_fps is not None)
-                    and now >= next_power_probe
-                ):
-                    power_mode = detect_power_mode()
-                    effective_fps, tick_stride = effective_animation_schedule(
-                        fps,
-                        power_mode,
-                        battery_fps=battery_fps,
-                        low_power_fps=low_power_fps,
-                    )
-                    next_power_probe = now + POWER_PROBE_INTERVAL
-                    schedule = (power_mode, effective_fps, tick_stride)
-                    if log is not None and schedule != previous_schedule:
-                        log.emit(
-                            "power_mode_changed",
-                            power_mode=power_mode,
-                            effective_fps=effective_fps,
-                            stride=tick_stride,
+                presence_key = (
+                    tuple(
+                        (
+                            item.pane.pane_id,
+                            item.pane.pane_pid,
+                            item.pane.current_command,
                         )
-                    previous_schedule = schedule
-                animate_frames = has_client and effective_fps > 0
-            else:
-                animate_frames = False
-                next_lock_probe = 0.0
-                cached_locked = False
-                if presence_changed or panes_changed:
-                    idle_since = None
-                elif idle_since is None:
-                    idle_since = now
-            if log is not None and animate_frames != previous_animation:
-                log.emit("animation_changed", active=animate_frames)
-            previous_animation = animate_frames
-            # Lifecycle reports already update and redraw the status directly.
-            # This scan repairs missed reports and starts/stops decoration.
-            probe_interval = (
-                IDLE_ACTIVITY_PROBE_INTERVAL
-                if idle_since is not None
-                and (now - idle_since) >= IDLE_PROBE_BACKOFF_DELAY
-                else ACTIVITY_PROBE_INTERVAL
-            )
-            next_probe = time.monotonic() + probe_interval
-            if not busy:
-                last_tick = None
-                next_tick_at = 0.0
-
-        if now >= next_scheme_probe:
-            if color_scheme is not None and clients_need_os_theme is False:
-                next_scheme_probe = now + THEME_SKIP_PROBE_INTERVAL
-            else:
-                stage("theme_probe")
-                detected_scheme = detect_color_scheme()
-                if detected_scheme != color_scheme:
-                    stage("theme_update")
-                    run_tmux(
-                        socket_name,
-                        "set-option",
-                        "-g",
-                        COLOR_SCHEME_OPTION,
-                        detected_scheme,
+                        for item in reusable_panes
                     )
-                    color_scheme = detected_scheme
-                    stage("cache_invalidation")
-                    invalidate_cache(socket_name)
-                    if log is not None:
-                        log.emit("theme_changed", color_scheme=color_scheme)
-                next_scheme_probe = now + (
-                    THEME_SKIP_PROBE_INTERVAL
+                    if reusable_panes is not None
+                    else None
+                )
+                presence_changed = False
+                panes_changed = (
+                    last_presence_key is not None
+                    and presence_key is not None
+                    and presence_key != last_presence_key
+                )
+                if (
+                    presence_key is None
+                    or presence_key != last_presence_key
+                    or now >= next_presence_probe
+                ):
+                    if (
+                        refresh_agent_presence is _DEFAULT_REFRESH_AGENT_PRESENCE
+                        and reusable_panes is not None
+                    ):
+                        reused_processes = _snapshot_presence_table(
+                            process_snapshot,
+                            reusable_panes,
+                        )
+                        presence_changed = refresh_agent_presence(
+                            socket_name,
+                            listed_panes=reusable_panes,
+                            processes=reused_processes,
+                        )
+                        _trigger_identity_sync(socket_name)
+                    else:
+                        presence_changed = refresh_agent_presence(socket_name)
+                    if presence_changed:
+                        stage("cache_invalidation")
+                        invalidate_cache(socket_name)
+                    last_presence_key = presence_key
+                    next_presence_probe = time.monotonic() + AGENT_PRESENCE_PROBE_INTERVAL
+                if log is not None and busy != previous_busy:
+                    log.emit("activity_changed", busy=busy)
+                previous_busy = busy
+                stage("client_probe")
+                if busy:
+                    idle_since = None
+                    check_lock = (
+                        animation_has_focused_client
+                        is _DEFAULT_ANIMATION_HAS_FOCUSED_CLIENT
+                        or screen_is_locked is not _DEFAULT_SCREEN_IS_LOCKED
+                    )
+                    if check_lock and now >= next_lock_probe:
+                        cached_locked = screen_is_locked()
+                        next_lock_probe = now + SCREEN_LOCK_PROBE_INTERVAL
+                    if cached_locked:
+                        has_client = False
+                    elif (
+                        animation_has_focused_client
+                        is _DEFAULT_ANIMATION_HAS_FOCUSED_CLIENT
+                        and client_animation_ready is not None
+                    ):
+                        has_client = client_animation_ready
+                    else:
+                        has_client = animation_has_focused_client(socket_name)
+                    if (
+                        (battery_fps is not None or low_power_fps is not None)
+                        and now >= next_power_probe
+                    ):
+                        power_mode = detect_power_mode()
+                        effective_fps, tick_stride = effective_animation_schedule(
+                            fps,
+                            power_mode,
+                            battery_fps=battery_fps,
+                            low_power_fps=low_power_fps,
+                        )
+                        next_power_probe = now + POWER_PROBE_INTERVAL
+                        schedule = (power_mode, effective_fps, tick_stride)
+                        if log is not None and schedule != previous_schedule:
+                            log.emit(
+                                "power_mode_changed",
+                                power_mode=power_mode,
+                                effective_fps=effective_fps,
+                                stride=tick_stride,
+                            )
+                        previous_schedule = schedule
+                    animate_frames = has_client and effective_fps > 0
+                else:
+                    animate_frames = False
+                    next_lock_probe = 0.0
+                    cached_locked = False
+                    if presence_changed or panes_changed:
+                        idle_since = None
+                    elif idle_since is None:
+                        idle_since = now
+                if log is not None and animate_frames != previous_animation:
+                    log.emit("animation_changed", active=animate_frames)
+                previous_animation = animate_frames
+                # Lifecycle reports already update and redraw the status directly.
+                # This scan repairs missed reports and starts/stops decoration.
+                probe_interval = (
+                    IDLE_ACTIVITY_PROBE_INTERVAL
                     if idle_since is not None
                     and (now - idle_since) >= IDLE_PROBE_BACKOFF_DELAY
-                    else THEME_PROBE_INTERVAL
+                    else ACTIVITY_PROBE_INTERVAL
                 )
+                next_probe = time.monotonic() + probe_interval
+                if not busy:
+                    last_tick = None
+                    next_tick_at = 0.0
+                if watcher is not None:
+                    refresh = getattr(watcher, "refresh_watches", None)
+                    if refresh is not None:
+                        try:
+                            refresh(preserve_wake=True)
+                        except TypeError:
+                            refresh()
 
-        if animate_frames:
-            frame_now = time.monotonic()
-            if last_tick is None or frame_now >= next_tick_at:
-                tick = next_animation_tick(last_tick, tick_stride)
-                stage("frame_update")
-                # User option updates request a full client redraw in tmux.
-                # Keep the frame in hidden state and redraw only status rows.
-                run_tmux(
-                    socket_name,
-                    "set-environment",
-                    "-gh",
-                    ANIMATION_TICK_ENVIRONMENT,
-                    str(tick),
-                    ";",
-                    "run-shell",
-                    "-C",
-                    REFRESH_ANIMATED_CLIENTS_COMMAND,
-                )
-                last_tick = tick
-                # Schedule from the frame actually rendered. If another
-                # probe stalls briefly, stretch that frame instead of
-                # jumping over intermediate breathing levels to catch up.
-                next_tick_at = time.monotonic() + (1 / effective_fps)
-            wake_at = min(next_probe, next_tick_at, next_scheme_probe)
-        else:
-            wake_at = min(next_probe, next_scheme_probe)
-        stage("waiting")
-        if log is not None and time.monotonic() >= next_heartbeat:
-            log.emit("heartbeat", busy=busy, animating=animate_frames, tick=last_tick)
-            next_heartbeat = time.monotonic() + 60.0
-        time.sleep(max(0.01, wake_at - time.monotonic()))
+            if now >= next_scheme_probe:
+                if color_scheme is not None and clients_need_os_theme is False:
+                    next_scheme_probe = now + THEME_SKIP_PROBE_INTERVAL
+                else:
+                    stage("theme_probe")
+                    detected_scheme = detect_color_scheme()
+                    if detected_scheme != color_scheme:
+                        stage("theme_update")
+                        run_tmux(
+                            socket_name,
+                            "set-option",
+                            "-g",
+                            COLOR_SCHEME_OPTION,
+                            detected_scheme,
+                        )
+                        color_scheme = detected_scheme
+                        stage("cache_invalidation")
+                        invalidate_cache(socket_name)
+                        if log is not None:
+                            log.emit("theme_changed", color_scheme=color_scheme)
+                    next_scheme_probe = now + (
+                        THEME_SKIP_PROBE_INTERVAL
+                        if idle_since is not None
+                        and (now - idle_since) >= IDLE_PROBE_BACKOFF_DELAY
+                        else THEME_PROBE_INTERVAL
+                    )
+
+            if animate_frames:
+                frame_now = time.monotonic()
+                if last_tick is None or frame_now >= next_tick_at:
+                    tick = next_animation_tick(last_tick, tick_stride)
+                    stage("frame_update")
+                    # User option updates request a full client redraw in tmux.
+                    # Keep the frame in hidden state and redraw only status rows.
+                    run_tmux(
+                        socket_name,
+                        "set-environment",
+                        "-gh",
+                        ANIMATION_TICK_ENVIRONMENT,
+                        str(tick),
+                        ";",
+                        "run-shell",
+                        "-C",
+                        REFRESH_ANIMATED_CLIENTS_COMMAND,
+                    )
+                    last_tick = tick
+                    # Schedule from the frame actually rendered. If another
+                    # probe stalls briefly, stretch that frame instead of
+                    # jumping over intermediate breathing levels to catch up.
+                    next_tick_at = time.monotonic() + (1 / effective_fps)
+                wake_at = min(next_probe, next_tick_at, next_scheme_probe)
+            else:
+                wake_at = min(next_probe, next_scheme_probe)
+            stage("waiting")
+            if log is not None and time.monotonic() >= next_heartbeat:
+                log.emit("heartbeat", busy=busy, animating=animate_frames, tick=last_tick)
+                next_heartbeat = time.monotonic() + 60.0
+            sleep_duration = max(0.01, wake_at - time.monotonic())
+            if watcher is not None:
+                if watcher.wait(sleep_duration):
+                    next_probe = 0.0
+            else:
+                time.sleep(sleep_duration)
+    finally:
+        if owned_watcher and watcher is not None:
+            watcher.close()
 
 
 class AnimationSignal(BaseException):

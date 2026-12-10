@@ -42,6 +42,7 @@ from agent_activity_contract import (
     PANE_AGENT_OPTION,
     ActivityError,
 )
+import claude_bg
 from dsh_activity import read_runtime as read_dsh_activity_runtime
 from mcode_hook import mcode_data_dir, parse_mcode_pane_title
 
@@ -482,6 +483,18 @@ class TmuxActivityAdapter:
             return ""
         return completed.stdout.rstrip("\n")
 
+    def capture_pane(self, target: str) -> str:
+        try:
+            completed = self._run(
+                "capture-pane",
+                "-p",
+                "-t",
+                target,
+            )
+        except ActivityReadError:
+            return ""
+        return completed.stdout
+
     def set_option(self, target: str, option: str, value: str) -> None:
         self._run(
             "set-option",
@@ -559,6 +572,7 @@ class InMemoryActivityAdapter:
         self.attached = {
             pane.pane_id: attached for pane in panes
         }
+        self.captured_panes: dict[str, str] = {}
         self.writes: list[tuple[str, str, str | None]] = []
         self.wake_count = 0
 
@@ -590,6 +604,15 @@ class InMemoryActivityAdapter:
             return self.panes[self._pane_id(target)].pane_title
         except ActivityReadError:
             return ""
+
+    def capture_pane(self, target: str) -> str:
+        if target in self.captured_panes:
+            return self.captured_panes[target]
+        try:
+            pane_id = self._pane_id(target)
+        except ActivityReadError:
+            return ""
+        return self.captured_panes.get(pane_id, "")
 
     def set_option(self, target: str, option: str, value: str) -> None:
         pane_id = self._pane_id(target)
@@ -683,6 +706,12 @@ class ProcessSnapshot:
             device = None
         self._tty_devices[pane_tty] = device
         return device
+
+    def is_running(self, pid: int) -> bool:
+        if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+            return False
+        entry = self.entries.get(pid)
+        return entry is not None and not entry.stat.startswith("Z")
 
     def matches_process(
         self,
@@ -1184,6 +1213,28 @@ def process_tty(pid: int) -> str:
     if completed.returncode != 0 or tty in {"", "?", "??", "-"}:
         return ""
     return tty.removeprefix("/dev/")
+
+
+def _process_lstart(pid: int) -> str:
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return ""
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    try:
+        completed = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "lstart="],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if completed.returncode != 0:
+        return ""
+    line = completed.stdout.strip()
+    return line[:24] if len(line) >= 24 else ""
 
 
 def load_claude_session_states(
@@ -1866,6 +1917,7 @@ class AgentActivity:
         ] | None = None,
         process_exists: Callable[[int], bool] | None = None,
         process_tty: Callable[[int], str] | None = None,
+        claude_bg_cli_fallback: Callable[[str], object] | None = None,
     ) -> None:
         self.adapter = adapter
         source_environment = (
@@ -1881,6 +1933,11 @@ class AgentActivity:
         self.process_identity = process_identity or _default_process_identity
         self.process_exists = process_exists or process_is_running
         self.process_tty = process_tty or globals()["process_tty"]
+        self.claude_bg_cli_fallback = (
+            claude_bg_cli_fallback
+            if claude_bg_cli_fallback is not None
+            else self._default_claude_bg_cli_fallback
+        )
         self._repair_candidates: dict[str, tuple[str, ...]] = {}
         self._idle_resolve_cache: dict[
             str, tuple[tuple[object, ...], float, ActivityView, int | None]
@@ -1919,7 +1976,7 @@ class AgentActivity:
                 changed=False,
             )
         with pane_activity_lock(
-            adapter.lock_identity,
+            initial.socket_path or adapter.lock_identity,
             initial.pane_id,
             self.environment,
         ):
@@ -2062,6 +2119,27 @@ class AgentActivity:
     ) -> None:
         """Best-effort push of harness/model/effort on accepted lifecycle hooks."""
         if event_name == "SessionEnd":
+            rec = _record_object(pane.record)
+            bg_meta = (
+                rec.get("claude_bg")
+                if isinstance(rec, Mapping)
+                and isinstance(rec.get("claude_bg"), Mapping)
+                else None
+            )
+            if bg_meta is not None:
+                bound_sid = str(bg_meta.get("session_id") or "").strip()
+                incoming_sid = str(
+                    payload.get("session_id") or payload.get("sessionId") or ""
+                ).strip()
+                fg_pid = bg_meta.get("fg_pid")
+                fg_alive = (
+                    isinstance(fg_pid, int)
+                    and not isinstance(fg_pid, bool)
+                    and fg_pid > 0
+                    and self.process_exists(fg_pid)
+                )
+                if fg_alive or (bound_sid and incoming_sid != bound_sid):
+                    return
             try:
                 import agent_identity
 
@@ -2195,6 +2273,7 @@ class AgentActivity:
         process_snapshot: ProcessSnapshot | None,
         *,
         cached_pid: int | None = None,
+        claude_bg_snapshot: claude_bg.ClaudeBgSnapshot | None = None,
     ) -> tuple[object, ...] | None:
         if process_snapshot is None:
             return None
@@ -2219,6 +2298,67 @@ class AgentActivity:
                 else None
             )
             return ("agy", pane, rt_tok, cached_pid, proc_sig)
+
+        if _agent_commands_compatible("claude", pane.current_command):
+            if claude_bg_snapshot is None:
+                return None
+            record = _record_object(pane.record)
+            fg, attach = self._claude_bg_find_attach(
+                pane,
+                claude_bg_snapshot,
+                process_snapshot=process_snapshot,
+            )
+            if attach is not None and (
+                record is None or not isinstance(record.get("claude_bg"), Mapping)
+            ):
+                # Attached pane without a confirmed binding yet: recheck next tick.
+                return None
+            proc_sig: object = None
+            if record is not None:
+                process = record.get("process")
+                if isinstance(process, Mapping):
+                    pid = process.get("pid")
+                    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+                        if self.process_matches is _default_process_matches:
+                            entry = process_snapshot.entries.get(pid)
+                            proc_sig = (
+                                (entry.ppid, entry.lstart, entry.tdev_pair, entry.stat)
+                                if entry is not None
+                                else None
+                            )
+                        else:
+                            proc_sig = (pid, process.get("started_at"))
+            fg_sig = (
+                (fg.pid, fg.proc_start)
+                if fg is not None
+                else ((attach.pid, attach.proc_start) if attach is not None else None)
+            )
+            attach_sig: object = (
+                (attach.pid, attach.gesture_id, attach.started_at_ms)
+                if attach is not None
+                else ""
+            )
+            workers_sig = (
+                (
+                    tuple(
+                        sorted(
+                            (w.job_id, w.pid, w.status, w.status_updated_at)
+                            for w in claude_bg_snapshot.workers_by_job.values()
+                        )
+                    ),
+                    tuple(sorted(claude_bg_snapshot.live_roster_worker_pids.items())),
+                )
+                if attach is not None
+                else ()
+            )
+            return (
+                "claude",
+                pane,
+                proc_sig,
+                fg_sig,
+                attach_sig,
+                workers_sig,
+            )
 
         if _is_codex_command(pane.current_command):
             record = _record_object(pane.record)
@@ -2307,6 +2447,43 @@ class AgentActivity:
             if pane_id not in live_ids:
                 self._idle_resolve_cache.pop(pane_id, None)
 
+        has_claude_panes = any(
+            _agent_commands_compatible("claude", listed.pane.current_command)
+            for listed in listed_panes
+        )
+        claude_bg_snapshot = (
+            self._load_claude_bg_snapshot(process_snapshot=process_snapshot)
+            if has_claude_panes
+            else None
+        )
+        tty_cache: dict[int, str] = {}
+
+        def _pre_snap_attached(pane: PaneActivity) -> bool:
+            if not _agent_commands_compatible("claude", pane.current_command):
+                return False
+            if claude_bg_snapshot is None or not claude_bg_snapshot.attaches_by_pid:
+                return False
+            if (
+                process_snapshot is not None
+                and self.process_tty is globals()["process_tty"]
+            ):
+                lookup: Callable[[int], str] = lambda pid: process_snapshot.tty_for_pid(
+                    pid, pane.pane_tty
+                )
+            else:
+                def lookup(pid: int) -> str:
+                    if pid not in tty_cache:
+                        tty_cache[pid] = self.process_tty(pid)
+                    return tty_cache[pid]
+            _fg, attach = claude_bg.find_pane_bg_attach(
+                claude_bg_snapshot,
+                pane_id=pane.pane_id,
+                tmux_target=pane.target,
+                pane_tty=pane.pane_tty,
+                process_tty_lookup=lookup,
+            )
+            return attach is not None
+
         candidate_panes = [
             listed
             for listed in listed_panes
@@ -2316,6 +2493,7 @@ class AgentActivity:
                 listed.pane.marker
                 or listed.pane.reporter
                 or listed.pane.record
+                or _pre_snap_attached(listed.pane)
             )
         ]
         if process_snapshot is None and len(candidate_panes) >= 2 and (
@@ -2337,11 +2515,27 @@ class AgentActivity:
                 self._idle_resolve_cache.pop(pane.pane_id, None)
                 if pane.waiting_marker or (marked_busy and self._can_wait(pane)):
                     try:
-                        self._sync_waiting(pane, self._resolve(pane, process_snapshot=process_snapshot))
+                        self._sync_waiting(
+                            pane,
+                            self._resolve(
+                                pane,
+                                process_snapshot=process_snapshot,
+                                claude_bg_snapshot=claude_bg_snapshot,
+                            ),
+                        )
                     except ActivityError as error:
                         errors.append(f"{pane.pane_id}: {error}")
                 continue
-            if not (pane.marker or pane.reporter or pane.record):
+            claude_bg_attached = (
+                _agent_commands_compatible("claude", pane.current_command)
+                and self._claude_bg_find_attach(
+                    pane,
+                    claude_bg_snapshot,
+                    process_snapshot=process_snapshot,
+                )[1]
+                is not None
+            )
+            if not (pane.marker or pane.reporter or pane.record or claude_bg_attached):
                 self._repair_candidates.pop(pane.pane_id, None)
                 self._idle_resolve_cache.pop(pane.pane_id, None)
                 continue
@@ -2356,11 +2550,16 @@ class AgentActivity:
                             pane,
                             process_snapshot,
                             cached_pid=cached_pid,
+                            claude_bg_snapshot=claude_bg_snapshot,
                         )
                         if current_fp is not None and current_fp == cached_fp:
                             view = cached_view
             if view is None:
-                view = self._resolve(pane, process_snapshot=process_snapshot)
+                view = self._resolve(
+                    pane,
+                    process_snapshot=process_snapshot,
+                    claude_bg_snapshot=claude_bg_snapshot,
+                )
                 if (
                     not marked_busy
                     and view.state == "idle"
@@ -2376,6 +2575,7 @@ class AgentActivity:
                         pane,
                         process_snapshot,
                         cached_pid=agy_pid,
+                        claude_bg_snapshot=claude_bg_snapshot,
                     )
                     if fp is not None:
                         self._idle_resolve_cache[pane.pane_id] = (
@@ -2388,6 +2588,84 @@ class AgentActivity:
                         self._idle_resolve_cache.pop(pane.pane_id, None)
                 else:
                     self._idle_resolve_cache.pop(pane.pane_id, None)
+            if view.repairable and view.reason.startswith("claude_bg_"):
+                self._repair_candidates.pop(pane.pane_id, None)
+                self._idle_resolve_cache.pop(pane.pane_id, None)
+                old_rec = _record_object(pane.record)
+                old_bg = (
+                    old_rec.get("claude_bg")
+                    if isinstance(old_rec, Mapping)
+                    and isinstance(old_rec.get("claude_bg"), Mapping)
+                    else None
+                )
+                old_prior = (
+                    old_rec.get("claude_bg_prior")
+                    if isinstance(old_rec, Mapping)
+                    and isinstance(old_rec.get("claude_bg_prior"), Mapping)
+                    else None
+                )
+                old_obs = (
+                    old_rec.get("observed")
+                    if isinstance(old_rec, Mapping)
+                    and isinstance(old_rec.get("observed"), Mapping)
+                    else None
+                )
+                old_was_unconfirmed = (
+                    old_obs is not None
+                    and old_obs.get("reason") == "claude_bg_unconfirmed"
+                )
+                old_bg_id = (
+                    (old_bg.get("job_id"), old_bg.get("session_id"))
+                    if old_bg is not None
+                    else None
+                )
+                try:
+                    repaired = self._repair(pane, view)
+                except ActivityError as error:
+                    repaired = False
+                    errors.append(f"{pane.pane_id}: {error}")
+                if repaired:
+                    changed = True
+                    new_rec = _record_object(view.repair_record)
+                    new_bg = (
+                        new_rec.get("claude_bg")
+                        if isinstance(new_rec, Mapping)
+                        and isinstance(new_rec.get("claude_bg"), Mapping)
+                        else None
+                    )
+                    new_bg_id = (
+                        (new_bg.get("job_id"), new_bg.get("session_id"))
+                        if new_bg is not None
+                        else None
+                    )
+                    should_sync_identity = (
+                        (new_bg is not None and new_bg_id != old_bg_id)
+                        or view.reason == "claude_bg_unconfirmed"
+                        or (
+                            view.reason == "claude_bg_detached"
+                            and (
+                                old_bg is not None
+                                or old_prior is not None
+                                or old_was_unconfirmed
+                            )
+                        )
+                    )
+                    if should_sync_identity and isinstance(
+                        adapter, TmuxActivityAdapter
+                    ):
+                        self._sync_claude_bg_identity(
+                            pane,
+                            new_bg=new_bg,
+                            reason=view.reason,
+                            claude_bg_snapshot=claude_bg_snapshot,
+                            process_snapshot=process_snapshot,
+                        )
+                    if view.state == "busy":
+                        busy = True
+                    continue
+                if view.state == "busy" or marked_busy:
+                    busy = True
+                continue
             try:
                 self._sync_waiting(pane, view)
             except ActivityError as error:
@@ -2490,7 +2768,7 @@ class AgentActivity:
         initial = adapter.read(target)
         cleared = False
         with pane_activity_lock(
-            adapter.lock_identity,
+            initial.socket_path or adapter.lock_identity,
             initial.pane_id,
             self.environment,
         ):
@@ -2531,7 +2809,11 @@ class AgentActivity:
 
         if marker(pane, view) == pane.waiting_marker:
             return
-        with pane_activity_lock(self.adapter.lock_identity, pane.pane_id, self.environment):
+        with pane_activity_lock(
+            pane.socket_path or self.adapter.lock_identity,
+            pane.pane_id,
+            self.environment,
+        ):
             fresh = self.adapter.read(pane.pane_id)
             if self._same_live_identity(fresh, pane):
                 self._apply_changes(fresh, [(ACTIVITY_WAITING_OPTION, marker(fresh, self._resolve(fresh)))])
@@ -2701,7 +2983,7 @@ class AgentActivity:
     def _repair(self, pane: PaneActivity, view: ActivityView) -> bool:
         adapter = self.adapter
         with pane_activity_lock(
-            adapter.lock_identity,
+            pane.socket_path or adapter.lock_identity,
             pane.pane_id,
             self.environment,
         ):
@@ -2713,13 +2995,16 @@ class AgentActivity:
                 fresh_view.state != view.state
                 or fresh_view.reason != view.reason
                 or fresh_view.evidence_turn_id != view.evidence_turn_id
+                or fresh_view.waiting != view.waiting
                 or not fresh_view.repairable
             ):
                 return False
             changes: list[tuple[str, str | None]] = [
                 (ACTIVITY_RECORD_OPTION, fresh_view.repair_record)
             ]
-            if fresh_view.state == "idle":
+            if fresh_view.reason.startswith("claude_bg_"):
+                changes.append((ACTIVITY_REPORTER_OPTION, fresh.current_command))
+            if fresh_view.state != "busy":
                 changes.extend(
                     (
                         (ACTIVITY_WAITING_OPTION, None),
@@ -2727,7 +3012,7 @@ class AgentActivity:
                         (ACTIVITY_UPDATED_AT_OPTION, None),
                     )
                 )
-            elif fresh_view.state == "busy":
+            else:
                 changes.extend(
                     (
                         (
@@ -2750,7 +3035,7 @@ class AgentActivity:
     ) -> bool:
         adapter = self.adapter
         with pane_activity_lock(
-            adapter.lock_identity,
+            pane.socket_path or adapter.lock_identity,
             pane.pane_id,
             self.environment,
         ):
@@ -2907,6 +3192,39 @@ class AgentActivity:
                 accepted=False,
                 wake=False,
             )
+
+        if (
+            existing is not None
+            and _agent_commands_compatible("claude", pane.current_command)
+            and event_name == "SessionEnd"
+            and isinstance(existing.get("claude_bg"), Mapping)
+            and self._is_valid_record_for_pane(existing, pane)
+        ):
+            existing_bg = existing["claude_bg"]
+            bound_sid = str(existing_bg.get("session_id") or "").strip()
+            bound_job = str(existing_bg.get("job_id") or "").strip()
+            raw_incoming_sid = session_id if isinstance(session_id, str) else payload.get("sessionId")
+            incoming_sid = raw_incoming_sid.strip() if isinstance(raw_incoming_sid, str) else ""
+            sid_mismatch = bool(bound_sid) and incoming_sid != bound_sid
+            job_mismatch = False
+            if not bound_sid and bound_job and incoming_sid:
+                hook_job = claude_bg.job_id_from_hook(payload, environment=self.environment)
+                if hook_job and hook_job.lower() != bound_job.lower():
+                    job_mismatch = True
+                elif not incoming_sid.lower().startswith(bound_job.lower()):
+                    job_mismatch = True
+            if sid_mismatch or job_mismatch:
+                existing_state = existing.get("reported")
+                return ActivityReport(
+                    state=(
+                        str(existing_state)
+                        if existing_state in {"busy", "idle"}
+                        else "unknown"
+                    ),
+                    record=pane.record,
+                    accepted=False,
+                    wake=False,
+                )
 
         if (
             existing is not None
@@ -3428,11 +3746,656 @@ class AgentActivity:
             waiting=False,
         )
 
+    def _default_claude_bg_cli_fallback(self, _job_id: str) -> object:
+        claude_bin = self.environment.get("AIPANE_CLAUDE_BIN") or "claude"
+        try:
+            completed = subprocess.run(
+                [claude_bin, "agents", "--json", "--all"],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                env=self.environment,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if completed.returncode != 0 or not completed.stdout.strip():
+            return None
+        return completed.stdout
+
+    def _load_claude_bg_snapshot(
+        self,
+        *,
+        process_snapshot: ProcessSnapshot | None = None,
+    ) -> claude_bg.ClaudeBgSnapshot:
+        process_exists = (
+            process_snapshot.is_running
+            if process_snapshot is not None
+            and self.process_exists is process_is_running
+            else self.process_exists
+        )
+        return claude_bg.load_claude_bg_snapshot(
+            self.environment,
+            process_exists=process_exists,
+            process_tty_lookup=None,
+        )
+
+    def _claude_tty_lookup(
+        self,
+        pane: PaneActivity,
+        *,
+        process_snapshot: ProcessSnapshot | None = None,
+    ) -> Callable[[int], str]:
+        if (
+            process_snapshot is not None
+            and self.process_tty is globals()["process_tty"]
+        ):
+            return lambda pid: process_snapshot.tty_for_pid(pid, pane.pane_tty)
+        return self.process_tty
+
+    def _claude_bg_find_attach(
+        self,
+        pane: PaneActivity,
+        bg_snapshot: claude_bg.ClaudeBgSnapshot | None,
+        *,
+        process_snapshot: ProcessSnapshot | None = None,
+        tty_lookup: Callable[[int], str] | None = None,
+    ) -> tuple[
+        claude_bg.ClaudeInteractiveSession | None,
+        claude_bg.ClaudeAttachEntry | None,
+    ]:
+        if bg_snapshot is None or not bg_snapshot.attaches_by_pid:
+            return (None, None)
+        lookup = (
+            tty_lookup
+            if tty_lookup is not None
+            else self._claude_tty_lookup(pane, process_snapshot=process_snapshot)
+        )
+        return claude_bg.find_pane_bg_attach(
+            bg_snapshot,
+            pane_id=pane.pane_id,
+            tmux_target=pane.target,
+            pane_tty=pane.pane_tty,
+            process_tty_lookup=lookup,
+        )
+
+    @staticmethod
+    def _claude_bg_fg_session(
+        pane: PaneActivity,
+        bg_snapshot: claude_bg.ClaudeBgSnapshot | None,
+        *,
+        tty_lookup: Callable[[int], str] | None = None,
+    ) -> claude_bg.ClaudeInteractiveSession | None:
+        if bg_snapshot is None:
+            return None
+        expected_tty = pane.pane_tty.removeprefix("/dev/") if pane.pane_tty else ""
+
+        def _match_candidates(
+            candidates: tuple[claude_bg.ClaudeInteractiveSession, ...],
+            *,
+            require_tty: bool,
+        ) -> claude_bg.ClaudeInteractiveSession | None:
+            if not expected_tty:
+                return None if require_tty else (candidates[0] if candidates else None)
+            for candidate in candidates:
+                fg_tty = candidate.tty.removeprefix("/dev/") if candidate.tty else ""
+                if not fg_tty and tty_lookup is not None:
+                    try:
+                        fg_tty = (tty_lookup(candidate.pid) or "").removeprefix("/dev/")
+                    except (OSError, subprocess.SubprocessError):
+                        fg_tty = ""
+                if fg_tty and fg_tty == expected_tty:
+                    return candidate
+            return None
+
+        if pane.target:
+            by_target = bg_snapshot.interactive_candidates_by_target.get(pane.target)
+            if by_target is None:
+                single = bg_snapshot.interactive_by_target.get(pane.target)
+                by_target = (single,) if single is not None else ()
+            target_candidates = tuple(
+                c
+                for c in by_target
+                if not pane.pane_id or not c.pane_id or c.pane_id == pane.pane_id
+            )
+            matched = _match_candidates(target_candidates, require_tty=False)
+            if matched is not None:
+                return matched
+
+        if pane.pane_id:
+            by_pane = bg_snapshot.interactive_candidates_by_pane.get(pane.pane_id)
+            if by_pane is None:
+                single = bg_snapshot.interactive_by_pane.get(pane.pane_id)
+                by_pane = (single,) if single is not None else ()
+            matched = _match_candidates(by_pane, require_tty=bool(pane.target))
+            if matched is not None:
+                return matched
+
+        return None
+
+    def _claude_pane_title(self, pane: PaneActivity) -> str:
+        if pane.pane_title:
+            return pane.pane_title
+        reader = getattr(self.adapter, "read_pane_title", None)
+        if callable(reader):
+            try:
+                return str(reader(pane.pane_id) or "")
+            except ActivityReadError:
+                return ""
+        return ""
+
+    def _is_valid_record_for_pane(
+        self,
+        record: Mapping[str, object] | None,
+        pane: PaneActivity,
+        *,
+        process_snapshot: ProcessSnapshot | None = None,
+    ) -> bool:
+        if record is None:
+            return False
+        revision = record.get("revision")
+        owner = record.get("owner")
+        reported_state = record.get("reported")
+        pane_identity = record.get("pane")
+        process = record.get("process")
+        return (
+            isinstance(revision, str)
+            and bool(revision)
+            and owner == pane.current_command
+            and reported_state in {"busy", "idle"}
+            and isinstance(pane_identity, dict)
+            and pane_identity.get("id") == pane.pane_id
+            and (
+                not pane_identity.get("tty")
+                or pane_identity.get("tty") == pane.pane_tty
+            )
+            and (
+                not pane_identity.get("socket")
+                or pane_identity.get("socket") == pane.socket_path
+            )
+            and (
+                not pane_identity.get("server_pid")
+                or str(pane_identity.get("server_pid")) == pane.server_pid
+            )
+            and isinstance(process, dict)
+            and self._same_process(
+                process,
+                pane,
+                process_snapshot=process_snapshot,
+            )
+        )
+
+    def _claude_bg_pid_process(
+        self,
+        pane: PaneActivity,
+        fg_pid: int,
+        fg_proc_start: str,
+        *,
+        valid_record: Mapping[str, object] | None = None,
+        process_snapshot: ProcessSnapshot | None = None,
+    ) -> dict[str, object]:
+        started_at = ""
+        if (
+            process_snapshot is not None
+            and self.process_matches is _default_process_matches
+        ):
+            entry = process_snapshot.entries.get(fg_pid)
+            if entry is not None and entry.lstart:
+                started_at = entry.lstart
+        if not started_at and valid_record is not None:
+            prev_proc = valid_record.get("process")
+            if (
+                isinstance(prev_proc, Mapping)
+                and prev_proc.get("pid") == fg_pid
+                and isinstance(prev_proc.get("started_at"), str)
+                and prev_proc.get("started_at")
+            ):
+                started_at = str(prev_proc["started_at"])
+        if not started_at and self.process_matches is _default_process_matches:
+            started_at = _process_lstart(fg_pid)
+        if not started_at and self.process_identity is not _default_process_identity:
+            ident = self.process_identity(pane)
+            if (
+                isinstance(ident, Mapping)
+                and ident.get("pid") == fg_pid
+                and isinstance(ident.get("started_at"), str)
+                and ident.get("started_at")
+            ):
+                started_at = str(ident["started_at"])
+        if not started_at:
+            started_at = fg_proc_start
+        return {
+            "pid": fg_pid,
+            "started_at": started_at,
+        }
+
+    def _claude_bg_fg_process(
+        self,
+        pane: PaneActivity,
+        binding: claude_bg.ClaudeBgBinding,
+        *,
+        valid_record: Mapping[str, object] | None = None,
+        process_snapshot: ProcessSnapshot | None = None,
+    ) -> dict[str, object]:
+        return self._claude_bg_pid_process(
+            pane,
+            binding.fg_pid,
+            binding.fg_proc_start,
+            valid_record=valid_record,
+            process_snapshot=process_snapshot,
+        )
+
+    def _sync_claude_bg_identity(
+        self,
+        pane: PaneActivity,
+        *,
+        new_bg: Mapping[str, object] | None,
+        reason: str = "",
+        claude_bg_snapshot: claude_bg.ClaudeBgSnapshot | None,
+        process_snapshot: ProcessSnapshot | None = None,
+    ) -> None:
+        if new_bg is not None:
+            self._sync_identity_from_report(
+                pane,
+                {
+                    "session_id": str(new_bg.get("session_id") or ""),
+                    "transcript_path": str(new_bg.get("transcript_path") or ""),
+                    "cwd": str(new_bg.get("cwd") or ""),
+                },
+                owner="claude",
+            )
+            return
+        if reason == "claude_bg_unconfirmed":
+            try:
+                import agent_identity
+
+                socket_name = getattr(self.adapter, "socket_name", None)
+                # Clear first so publish_pane_identity does not preserve the prior
+                # bg job's model_id/effort/session_id when publishing empty fields.
+                agent_identity.clear_pane_identity(
+                    pane.pane_id,
+                    environment=self.environment,
+                    socket_name=socket_name,
+                )
+                agent_identity.publish_pane_identity(
+                    pane.pane_id,
+                    harness="claude",
+                    model_id="",
+                    display_name="",
+                    effort="",
+                    source="claude_bg_unconfirmed",
+                    session_id="",
+                    environment=self.environment,
+                    socket_name=socket_name,
+                )
+            except Exception:
+                pass
+            return
+        if claude_bg_snapshot is None:
+            return
+        fg = self._claude_bg_fg_session(
+            pane,
+            claude_bg_snapshot,
+            tty_lookup=self._claude_tty_lookup(pane, process_snapshot=process_snapshot),
+        )
+        if fg is None or not fg.session_id or not fg.cwd:
+            return
+        encoded = re.sub(r"[^A-Za-z0-9]", "-", fg.cwd)
+        transcript = (
+            claude_bg_snapshot.config_dir
+            / "projects"
+            / encoded
+            / f"{fg.session_id}.jsonl"
+        )
+        if transcript.is_file():
+            self._sync_identity_from_report(
+                pane,
+                {
+                    "session_id": fg.session_id,
+                    "transcript_path": str(transcript),
+                    "cwd": fg.cwd,
+                },
+                owner="claude",
+            )
+
+    def _resolve_claude_bg(
+        self,
+        pane: PaneActivity,
+        record: Mapping[str, object] | None,
+        *,
+        process_snapshot: ProcessSnapshot | None = None,
+        claude_bg_snapshot: claude_bg.ClaudeBgSnapshot | None = None,
+    ) -> ActivityView | None:
+        bg_snapshot = (
+            claude_bg_snapshot
+            if claude_bg_snapshot is not None
+            else self._load_claude_bg_snapshot(process_snapshot=process_snapshot)
+        )
+        rec_observed = (
+            record.get("observed") if isinstance(record, Mapping) else None
+        )
+        has_prev_bg = isinstance(record, Mapping) and (
+            isinstance(record.get("claude_bg"), Mapping)
+            or isinstance(record.get("claude_bg_prior"), Mapping)
+            or (
+                isinstance(rec_observed, Mapping)
+                and rec_observed.get("reason") == "claude_bg_unconfirmed"
+            )
+        )
+        base_tty_lookup = self._claude_tty_lookup(
+            pane, process_snapshot=process_snapshot
+        )
+        seen_ttys: dict[int, str] = {}
+
+        def memoized_tty_lookup(pid: int) -> str:
+            if pid not in seen_ttys:
+                seen_ttys[pid] = base_tty_lookup(pid)
+            return seen_ttys[pid]
+
+        fg, attach = self._claude_bg_find_attach(
+            pane,
+            bg_snapshot,
+            process_snapshot=process_snapshot,
+            tty_lookup=memoized_tty_lookup,
+        )
+        if attach is None and not has_prev_bg:
+            return None
+
+        valid_record = (
+            record
+            if self._is_valid_record_for_pane(
+                record, pane, process_snapshot=process_snapshot
+            )
+            else None
+        )
+        previous_binding = (
+            valid_record.get("claude_bg")
+            if valid_record is not None
+            and isinstance(valid_record.get("claude_bg"), Mapping)
+            else None
+        )
+        previous_prior = (
+            valid_record.get("claude_bg_prior")
+            if valid_record is not None
+            and isinstance(valid_record.get("claude_bg_prior"), Mapping)
+            else None
+        )
+
+        binding: claude_bg.ClaudeBgBinding | None = None
+        if attach is not None:
+            capture_fn = getattr(self.adapter, "capture_pane", None)
+            binding = claude_bg.resolve_pane_bg_binding(
+                bg_snapshot,
+                pane_id=pane.pane_id,
+                tmux_target=pane.target,
+                pane_tty=pane.pane_tty,
+                pane_title=self._claude_pane_title(pane),
+                capture_pane=capture_fn if callable(capture_fn) else None,
+                previous_binding=previous_binding or previous_prior,
+                process_tty_lookup=memoized_tty_lookup,
+            )
+
+        existing_revision = (
+            str(valid_record.get("revision", ""))
+            if valid_record is not None
+            else ""
+        )
+        if binding is not None:
+            prev_worker_pid: int | None = None
+            if (
+                previous_binding is not None
+                and str(previous_binding.get("job_id") or "").lower()
+                == binding.job_id.lower()
+            ):
+                raw_wpid = previous_binding.get("worker_pid")
+                if (
+                    isinstance(raw_wpid, int)
+                    and not isinstance(raw_wpid, bool)
+                    and raw_wpid > 0
+                ):
+                    prev_worker_pid = raw_wpid
+            is_alive = (
+                process_snapshot.is_running
+                if process_snapshot is not None
+                and self.process_exists is process_is_running
+                else self.process_exists
+            )
+            bg_state = claude_bg.resolve_bg_job_state(
+                bg_snapshot,
+                binding.job_id,
+                cli_fallback=self.claude_bg_cli_fallback,
+                expected_worker_pid=prev_worker_pid,
+                process_exists=is_alive,
+            )
+            if bg_state.state not in {"busy", "idle"}:
+                return ActivityView(
+                    state="unknown",
+                    reported=True,
+                    reason=bg_state.reason,
+                    revision=existing_revision,
+                    evidence_turn_id=bg_state.evidence,
+                    waiting=False,
+                )
+
+            fg_process = self._claude_bg_fg_process(
+                pane,
+                binding,
+                valid_record=valid_record,
+                process_snapshot=process_snapshot,
+            )
+            worker_pid = (
+                binding.worker.pid
+                if binding.worker is not None
+                else bg_state.worker_pid
+            )
+            claude_bg_meta: dict[str, object] = {
+                "job_id": binding.job_id,
+                "gesture_id": binding.gesture_id,
+                "fg_pid": binding.fg_pid,
+                "fg_proc_start": binding.fg_proc_start,
+                "session_id": binding.session_id,
+                "worker_pid": worker_pid,
+                "match_source": binding.match_source,
+                "transcript_path": binding.transcript_path,
+                "name": binding.name,
+                "cwd": binding.cwd,
+            }
+            prev_key = (
+                (
+                    previous_binding.get("job_id"),
+                    previous_binding.get("gesture_id"),
+                    previous_binding.get("session_id"),
+                    previous_binding.get("worker_pid"),
+                )
+                if previous_binding is not None
+                else None
+            )
+            new_key = (
+                claude_bg_meta["job_id"],
+                claude_bg_meta["gesture_id"],
+                claude_bg_meta["session_id"],
+                claude_bg_meta["worker_pid"],
+            )
+            desired_busy = bg_state.state == "busy"
+            desired_waiting = desired_busy and bg_state.waiting
+            needs_repair = (
+                valid_record is None
+                or valid_record.get("reported") != bg_state.state
+                or (pane.marker == pane.current_command) != desired_busy
+                or (pane.waiting_marker == pane.current_command) != desired_waiting
+                or prev_key != new_key
+                or previous_prior is not None
+            )
+            repair_record = ""
+            if needs_repair:
+                now_ms = int(time.time_ns() // 1_000_000)
+                repaired: dict[str, object] = {
+                    "version": 1,
+                    "revision": uuid.uuid4().hex,
+                    "generation": uuid.uuid4().hex,
+                    "owner": pane.current_command,
+                    "reported": bg_state.state,
+                    "updated_at": bg_state.updated_at or now_ms,
+                    "pane": {
+                        "id": pane.pane_id,
+                        "tty": pane.pane_tty,
+                        "socket": pane.socket_path,
+                        "server_pid": pane.server_pid,
+                    },
+                    "process": fg_process,
+                    "claude_bg": claude_bg_meta,
+                    "observed": {
+                        "state": bg_state.state,
+                        "reason": bg_state.reason,
+                        "evidence": bg_state.evidence,
+                    },
+                }
+                repair_record = json.dumps(repaired, separators=(",", ":"))
+            return ActivityView(
+                state=bg_state.state,
+                reported=True,
+                reason=bg_state.reason,
+                revision=existing_revision,
+                evidence_turn_id=bg_state.evidence,
+                repair_record=repair_record,
+                waiting=desired_waiting,
+            )
+
+        if attach is not None:
+            # Pane is actively attached to a bg job, but the target job is not yet
+            # confirmed (e.g. duplicate-named workers or modal hiding divider on a
+            # new gesture). Never report "idle" (which would bypass busy protection);
+            # record the unconfirmed gesture once so reconcile neutralizes stale
+            # markers/identity and preserves `claude_bg_prior` across ticks.
+            stale_marker = (
+                pane.marker == pane.current_command
+                or pane.waiting_marker == pane.current_command
+            )
+            valid_observed = (
+                valid_record.get("observed")
+                if valid_record is not None
+                and isinstance(valid_record.get("observed"), Mapping)
+                else None
+            )
+            already_recorded_unconfirmed = (
+                valid_record is not None
+                and previous_binding is None
+                and not stale_marker
+                and isinstance(valid_observed, Mapping)
+                and valid_observed.get("reason") == "claude_bg_unconfirmed"
+                and valid_observed.get("evidence") == attach.gesture_id
+            )
+            repair_record = ""
+            if not already_recorded_unconfirmed:
+                now_ms = int(time.time_ns() // 1_000_000)
+                prior_source = previous_binding or previous_prior
+                prior_meta: dict[str, object] | None = (
+                    {
+                        "job_id": str(prior_source.get("job_id") or ""),
+                        "name": str(prior_source.get("name") or ""),
+                        "gesture_id": str(prior_source.get("gesture_id") or ""),
+                    }
+                    if prior_source is not None
+                    else None
+                )
+                if valid_record is not None:
+                    repaired_unconfirmed: dict[str, object] = dict(valid_record)
+                    repaired_unconfirmed.pop("claude_bg", None)
+                else:
+                    fg_pid = fg.pid if fg is not None else attach.pid
+                    fg_start = (
+                        fg.proc_start
+                        if fg is not None and fg.proc_start
+                        else attach.proc_start
+                    )
+                    repaired_unconfirmed = {
+                        "version": 1,
+                        "owner": pane.current_command,
+                        "pane": {
+                            "id": pane.pane_id,
+                            "tty": pane.pane_tty,
+                            "socket": pane.socket_path,
+                            "server_pid": pane.server_pid,
+                        },
+                        "process": self._claude_bg_pid_process(
+                            pane,
+                            fg_pid,
+                            fg_start,
+                            valid_record=None,
+                            process_snapshot=process_snapshot,
+                        ),
+                    }
+                if prior_meta is not None:
+                    repaired_unconfirmed["claude_bg_prior"] = prior_meta
+                else:
+                    repaired_unconfirmed.pop("claude_bg_prior", None)
+                repaired_unconfirmed["revision"] = uuid.uuid4().hex
+                repaired_unconfirmed["generation"] = uuid.uuid4().hex
+                repaired_unconfirmed["reported"] = "idle"
+                repaired_unconfirmed["updated_at"] = now_ms
+                repaired_unconfirmed["observed"] = {
+                    "state": "unknown",
+                    "reason": "claude_bg_unconfirmed",
+                    "evidence": attach.gesture_id,
+                }
+                repair_record = json.dumps(
+                    repaired_unconfirmed, separators=(",", ":")
+                )
+            return ActivityView(
+                state="unknown",
+                reported=True,
+                reason="claude_bg_unconfirmed",
+                revision=existing_revision,
+                evidence_turn_id=attach.gesture_id,
+                repair_record=repair_record,
+                waiting=False,
+            )
+
+        valid_observed = (
+            valid_record.get("observed")
+            if valid_record is not None
+            and isinstance(valid_record.get("observed"), Mapping)
+            else None
+        )
+        was_unconfirmed = (
+            isinstance(valid_observed, Mapping)
+            and valid_observed.get("reason") == "claude_bg_unconfirmed"
+        )
+        if previous_binding is not None or previous_prior is not None or was_unconfirmed:
+            assert valid_record is not None
+            prior_ref = previous_binding or previous_prior
+            prev_job_id = str(prior_ref.get("job_id") or "") if prior_ref is not None else ""
+            now_ms = int(time.time_ns() // 1_000_000)
+            repaired_detached = dict(valid_record)
+            repaired_detached.pop("claude_bg", None)
+            repaired_detached.pop("claude_bg_prior", None)
+            repaired_detached["revision"] = uuid.uuid4().hex
+            repaired_detached["generation"] = uuid.uuid4().hex
+            repaired_detached["reported"] = "idle"
+            repaired_detached["updated_at"] = now_ms
+            repaired_detached["observed"] = {
+                "state": "idle",
+                "reason": "claude_bg_detached",
+                "evidence": prev_job_id,
+            }
+            return ActivityView(
+                state="idle",
+                reported=True,
+                reason="claude_bg_detached",
+                revision=existing_revision,
+                evidence_turn_id=prev_job_id,
+                repair_record=json.dumps(repaired_detached, separators=(",", ":")),
+                waiting=False,
+            )
+
+        return None
+
     def _resolve(
         self,
         pane: PaneActivity,
         *,
         process_snapshot: ProcessSnapshot | None = None,
+        claude_bg_snapshot: claude_bg.ClaudeBgSnapshot | None = None,
     ) -> ActivityView:
         if pane.current_command == "agy":
             from agy_sessions import current_session
@@ -3455,6 +4418,15 @@ class AgentActivity:
                                              (session.get("approval") or session.get("waiting_questions"))),
                                 reason="agy_runtime" if session else "agy_runtime_unavailable")
         record = _record_object(pane.record)
+        if _agent_commands_compatible("claude", pane.current_command):
+            bg_view = self._resolve_claude_bg(
+                pane,
+                record,
+                process_snapshot=process_snapshot,
+                claude_bg_snapshot=claude_bg_snapshot,
+            )
+            if bg_view is not None:
+                return bg_view
         if record is None:
             busy = bool(pane.marker) and pane.marker == pane.current_command
             reported = busy or pane.reporter == pane.current_command

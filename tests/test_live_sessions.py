@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import pty
+import re
 import shutil
 import signal
 import subprocess
@@ -1199,6 +1200,1133 @@ class LiveSessionsUnitTests(unittest.TestCase):
             finally:
                 os.chdir(prev_cwd)
             self.assertEqual(resolved.storage_root, str(target_profile.resolve()), stored_home)
+
+
+class ClaudeBgLiveSessionsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="aipane-live-cbg-")
+        self.home = Path(self.tmp.name)
+        self.config_dir = self.home / ".claude"
+        self.sock = "/tmp/tmux-cbg-unit/default"
+        self.srv = "5151"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _write_json(self, rel: str, payload: object) -> Path:
+        path = self.config_dir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def _make_23_raw_line(
+        self,
+        pane_id: str,
+        *,
+        session: str = "0",
+        window_id: str = "@51",
+        window_index: str = "1",
+        window_name: str = "work",
+        pane_index: str = "1",
+        pane_active: str = "1",
+        window_active: str = "1",
+        cmd: str = "2.1.341",
+        cwd: str = "/tmp/fg-project",
+        tty: str = "/dev/ttys128",
+        title: str = "Alfheim.local",
+        pane_pid: str = "22636",
+        activity_record: str = "",
+        in_mode: str = "0",
+        pane_top: str = "0",
+        pane_left: str = "0",
+        pane_state: str = "",
+        ident_owner: str = "",
+        ident_chip: str = "",
+        ident_record: str = "",
+    ) -> str:
+        return live_mod.FIELD_SEP.join(
+            (
+                pane_id,
+                session,
+                window_id,
+                window_index,
+                window_name,
+                pane_index,
+                pane_active,
+                window_active,
+                cmd,
+                tty,
+                title,
+                self.sock,
+                self.srv,
+                pane_pid,
+                activity_record,
+                in_mode,
+                pane_top,
+                pane_left,
+                pane_state,
+                ident_owner,
+                ident_chip,
+                ident_record,
+                cwd,
+            )
+        )
+
+    def _write_transcript(self, path: Path, *records: dict[str, object]) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "".join(json.dumps(rec, ensure_ascii=False) + "\n" for rec in records),
+            encoding="utf-8",
+        )
+        return path
+
+    def test_attached_bg_pane_resolves_session_metadata_and_refreshes_identity_on_model_switch(self) -> None:
+        import agent_identity
+
+        fg_sid = "c71025a4-07a4-4ccf-b039-0c5031cbe800"
+        bg_sid = "5058f58b-8abe-40ed-8cf7-f192f278d275"
+        bg_cwd = str(self.home / "bg-workspace")
+        bg_transcript = self.home / "bg-transcripts" / f"{bg_sid}.jsonl"
+        self._write_transcript(
+            bg_transcript,
+            {"type": "assistant", "message": {"model": "claude-sonnet-4-6"}},
+        )
+
+        self._write_json(
+            "sessions/22636.json",
+            {
+                "pid": 22636,
+                "sessionId": fg_sid,
+                "cwd": "/tmp/fg-project",
+                "startedAt": 1796879200000,
+                "procStart": "Thu Dec 10 05:06:32 2026",
+                "version": "2.1.341",
+                "kind": "interactive",
+                "tmux": "0:@51.%197",
+                "name": "Old FG Task",
+                "status": "idle",
+                "statusUpdatedAt": 1796879275364,
+                "parkedJobId": "aaaaaaaa",
+            },
+        )
+        self._write_json(
+            "sessions/26906.json",
+            {
+                "pid": 26906,
+                "sessionId": bg_sid,
+                "cwd": bg_cwd,
+                "startedAt": 1796879336546,
+                "procStart": "Thu Dec 10 05:08:56 2026",
+                "version": "2.1.341",
+                "kind": "bg",
+                "name": "Codex 开局提 PR 原因",
+                "jobId": "5058f58b",
+                "status": "busy",
+                "statusUpdatedAt": 1796879497917,
+            },
+        )
+        self._write_json(
+            "jobs/5058f58b/state.json",
+            {
+                "state": "working",
+                "sessionId": bg_sid,
+                "name": "Codex 开局提 PR 原因",
+                "cwd": bg_cwd,
+                "linkScanPath": str(bg_transcript),
+            },
+        )
+        self._write_json(
+            "daemon/attach-journal/gesture-b.json",
+            {
+                "gestureId": "gesture-b",
+                "surface": "fleet",
+                "startedAtEpochMs": 1796879345090,
+                "pid": 22636,
+                "procStart": "Thu Dec 10 05:06:32 2026",
+            },
+        )
+
+        # Seed a stale foreground statusline identity record from old fg_sid (`c/opus4.6`).
+        stale_fg_ident = agent_identity.build_pane_identity(
+            harness="claude",
+            owner="2.1.341",
+            model_id="claude-opus-4-6",
+            effort="max",
+            source="claude_statusline",
+            session_id=fg_sid,
+            pane_id="%197",
+            pane_tty="/dev/ttys128",
+            socket_path=self.sock,
+            server_pid=self.srv,
+        )
+        assert stale_fg_ident is not None
+
+        raw_line = self._make_23_raw_line(
+            "%197",
+            title="Alfheim.local",
+            ident_owner="2.1.341",
+            ident_chip=stale_fg_ident.chip,
+            ident_record=stale_fg_ident.to_record_json(),
+        )
+
+        def fake_tmux(args: list[str]) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(args, 0, stdout=raw_line + "\n", stderr="")
+
+        capture_calls: list[str] = []
+
+        def fake_capture(pane_id: str) -> str:
+            capture_calls.append(pane_id)
+            return "──────────────── Codex 开局提 PR 原因 ────────\n❯ \n"
+
+        env = {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": str(self.config_dir)}
+        tty_map = {22636: "/dev/ttys128"}
+        panes = live_mod.list_live_panes(
+            environment=env,
+            home=self.home,
+            tmux_runner=fake_tmux,
+            ps_runner=lambda _: "",
+            process_exists=lambda pid: pid in {22636, 26906},
+            capture_pane=fake_capture,
+            process_tty_lookup=lambda pid: tty_map.get(pid, ""),
+        )
+        self.assertEqual(capture_calls, ["%197"])
+        self.assertEqual(len(panes), 1)
+        p = panes[0]
+        self.assertEqual(p.agent, "claude")
+        self.assertEqual(p.session_id, bg_sid)
+        self.assertEqual(p.authority, "claude_bg")
+        self.assertEqual(p.cwd, bg_cwd)
+        self.assertEqual(p.title, "Codex 开局提 PR 原因")
+        self.assertEqual(p.active_path, str(bg_transcript))
+        # Stale foreground `c/opus4.6` must be invalidated and replaced with bg transcript's `c/son4.6`.
+        self.assertEqual(p.model_id, "claude-sonnet-4-6")
+        self.assertEqual(p.identity_chip, "c/son4.6")
+        self.assertEqual(p.identity_source, "claude_transcript")
+
+        # Switching models inside the bg session refreshes the chip even if a prior statusline record exists for bg_sid.
+        with bg_transcript.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "assistant", "message": {"model": "claude-opus-4-6"}}) + "\n")
+        bg_statusline_ident = agent_identity.build_pane_identity(
+            harness="claude",
+            owner="2.1.341",
+            model_id="claude-sonnet-4-6",
+            effort="high",
+            source="claude_statusline",
+            session_id=bg_sid,
+            pane_id="%197",
+            pane_tty="/dev/ttys128",
+            socket_path=self.sock,
+            server_pid=self.srv,
+        )
+        assert bg_statusline_ident is not None
+        raw_line_after_switch = self._make_23_raw_line(
+            "%197",
+            title="Alfheim.local",
+            ident_owner="2.1.341",
+            ident_chip=bg_statusline_ident.chip,
+            ident_record=bg_statusline_ident.to_record_json(),
+        )
+        panes2 = live_mod.list_live_panes(
+            environment=env,
+            home=self.home,
+            tmux_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout=raw_line_after_switch + "\n", stderr=""),
+            ps_runner=lambda _: "",
+            process_exists=lambda pid: pid in {22636, 26906},
+            capture_pane=fake_capture,
+            process_tty_lookup=lambda pid: tty_map.get(pid, ""),
+        )
+        self.assertEqual(panes2[0].model_id, "claude-opus-4-6")
+        self.assertEqual(panes2[0].identity_chip, "c/opus4.6")
+        self.assertEqual(panes2[0].identity_source, "claude_transcript")
+
+    def test_attached_bg_pane_falls_back_to_projects_transcript_when_link_scan_path_absent(self) -> None:
+        fg_sid = "c71025a4-07a4-4ccf-b039-0c5031cbe800"
+        bg_sid = "5058f58b-8abe-40ed-8cf7-f192f278d275"
+        bg_cwd = "/Users/demo/project-x"
+        slug = re.sub(r"[^A-Za-z0-9]", "-", bg_cwd)
+        proj_transcript = self.config_dir / "projects" / slug / f"{bg_sid}.jsonl"
+        self._write_transcript(
+            proj_transcript,
+            {"type": "assistant", "message": {"model": "claude-haiku-4-5"}},
+        )
+
+        self._write_json(
+            "sessions/22636.json",
+            {
+                "pid": 22636,
+                "sessionId": fg_sid,
+                "cwd": "/tmp/fg",
+                "procStart": "Thu Dec 10 05:06:32 2026",
+                "kind": "interactive",
+                "tmux": "0:@51.%197",
+            },
+        )
+        self._write_json(
+            "sessions/26906.json",
+            {
+                "pid": 26906,
+                "sessionId": bg_sid,
+                "cwd": bg_cwd,
+                "kind": "bg",
+                "name": "Projects Fallback Job",
+                "jobId": "5058f58b",
+                "status": "idle",
+            },
+        )
+        self._write_json(
+            "daemon/attach-journal/g1.json",
+            {
+                "gestureId": "g1",
+                "pid": 22636,
+                "procStart": "Thu Dec 10 05:06:32 2026",
+                "startedAtEpochMs": 1796879345090,
+            },
+        )
+        raw_line = self._make_23_raw_line("%197", title="✳ Projects Fallback Job")
+        env = {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": str(self.config_dir)}
+        panes = live_mod.list_live_panes(
+            environment=env,
+            home=self.home,
+            tmux_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout=raw_line + "\n", stderr=""),
+            ps_runner=lambda _: "",
+            process_exists=lambda pid: pid in {22636, 26906},
+            capture_pane=lambda _: "❯ \n",
+            process_tty_lookup=lambda pid: "ttys128" if pid == 22636 else "",
+        )
+        self.assertEqual(panes[0].authority, "claude_bg")
+        self.assertEqual(panes[0].session_id, bg_sid)
+        self.assertEqual(panes[0].active_path, "")
+        self.assertEqual(panes[0].model_id, "claude-haiku-4-5")
+        self.assertEqual(panes[0].identity_chip, "c/hai4.5")
+
+    def test_detached_fleet_pane_ignores_stale_parked_job_id_with_zero_captures(self) -> None:
+        import agent_identity
+
+        fg_sid = "c71025a4-07a4-4ccf-b039-0c5031cbe800"
+        bg_sid = "5058f58b-8abe-40ed-8cf7-f192f278d275"
+        fg_cwd = "/Users/demo/fg-repo"
+        slug = re.sub(r"[^A-Za-z0-9]", "-", fg_cwd)
+        self._write_transcript(
+            self.config_dir / "projects" / slug / f"{fg_sid}.jsonl",
+            {"type": "assistant", "message": {"model": "claude-opus-4-6"}},
+        )
+
+        self._write_json(
+            "sessions/22636.json",
+            {
+                "pid": 22636,
+                "sessionId": fg_sid,
+                "cwd": fg_cwd,
+                "procStart": "Thu Dec 10 05:06:32 2026",
+                "kind": "interactive",
+                "tmux": "0:@51.%197",
+                "parkedJobId": "5058f58b",  # Stale parkedJobId while detached in Fleet!
+            },
+        )
+        self._write_json(
+            "sessions/26906.json",
+            {
+                "pid": 26906,
+                "sessionId": bg_sid,
+                "cwd": "/tmp/bg-project",
+                "kind": "bg",
+                "name": "Codex 开局提 PR 原因",
+                "jobId": "5058f58b",
+                "status": "busy",
+            },
+        )
+        # No attach-journal file -> detached / in Fleet list.
+        stale_bg_ident = agent_identity.build_pane_identity(
+            harness="claude",
+            owner="2.1.341",
+            model_id="claude-sonnet-4-6",
+            source="claude_transcript",
+            session_id=bg_sid,
+            pane_id="%197",
+            pane_tty="/dev/ttys128",
+            socket_path=self.sock,
+            server_pid=self.srv,
+        )
+        assert stale_bg_ident is not None
+        raw_line = self._make_23_raw_line(
+            "%197",
+            title="2 awaiting input · claude agents",
+            ident_owner="2.1.341",
+            ident_chip=stale_bg_ident.chip,
+            ident_record=stale_bg_ident.to_record_json(),
+        )
+        capture_calls: list[str] = []
+        env = {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": str(self.config_dir)}
+        panes = live_mod.list_live_panes(
+            environment=env,
+            home=self.home,
+            tmux_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout=raw_line + "\n", stderr=""),
+            ps_runner=lambda _: "",
+            process_exists=lambda pid: pid in {22636, 26906},
+            capture_pane=lambda pane_id: capture_calls.append(pane_id) or "",
+            process_tty_lookup=lambda pid: "ttys128" if pid == 22636 else "",
+        )
+        self.assertEqual(capture_calls, [])
+        self.assertEqual(panes[0].session_id, fg_sid)
+        self.assertEqual(panes[0].authority, "claude_sessions")
+        self.assertEqual(panes[0].cwd, fg_cwd)
+        self.assertEqual(panes[0].active_path, "")
+        self.assertEqual(panes[0].model_id, "claude-opus-4-6")
+        self.assertEqual(panes[0].identity_chip, "c/opus4.6")
+
+    def test_two_panes_attached_to_same_job_b_ignore_stale_parked_job_a_and_support_same_gesture(self) -> None:
+        job_a_sid = "aaaaaaaa-1111-4111-8111-111111111111"
+        job_b_sid = "5058f58b-8abe-40ed-8cf7-f192f278d275"
+        self._write_json(
+            "daemon/roster.json",
+            {
+                "proto": 1,
+                "workers": {
+                    "ae6bd05f": {"dispatch": {"short": "ae6bd05f", "source": "spare"}},
+                    "5058f58b": {"sessionId": job_b_sid, "dispatch": {"short": "5058f58b", "source": "park"}},
+                },
+            },
+        )
+        self._write_json(
+            "sessions/22636.json",
+            {
+                "pid": 22636,
+                "sessionId": "c71025a4-07a4-4ccf-b039-0c5031cbe800",
+                "cwd": "/tmp/fg1",
+                "procStart": "Thu Dec 10 05:06:32 2026",
+                "kind": "interactive",
+                "tmux": "0:@51.%197",
+                "parkedJobId": "aaaaaaaa",  # Stale Job A!
+            },
+        )
+        self._write_json(
+            "sessions/22637.json",
+            {
+                "pid": 22637,
+                "sessionId": "d82036b5-07a4-4ccf-b039-0c5031cbe801",
+                "cwd": "/tmp/fg2",
+                "procStart": "Thu Dec 10 05:07:10 2026",
+                "kind": "interactive",
+                "tmux": "0:@52.%201",
+            },
+        )
+        self._write_json(
+            "sessions/26901.json",
+            {
+                "pid": 26901,
+                "sessionId": job_a_sid,
+                "cwd": "/tmp/job-a",
+                "kind": "bg",
+                "name": "Job A",
+                "jobId": "aaaaaaaa",
+                "status": "idle",
+            },
+        )
+        self._write_json(
+            "sessions/26906.json",
+            {
+                "pid": 26906,
+                "sessionId": job_b_sid,
+                "cwd": "/tmp/job-b",
+                "kind": "bg",
+                "name": "Job B Shared",
+                "jobId": "5058f58b",
+                "status": "busy",
+            },
+        )
+        self._write_json(
+            "daemon/attach-journal/g1.json",
+            {
+                "gestureId": "g1",
+                "pid": 22636,
+                "procStart": "Thu Dec 10 05:06:32 2026",
+                "startedAtEpochMs": 1796879345090,
+            },
+        )
+        self._write_json(
+            "daemon/attach-journal/g2.json",
+            {
+                "gestureId": "g2",
+                "pid": 22637,
+                "procStart": "Thu Dec 10 05:07:10 2026",
+                "startedAtEpochMs": 1796879346090,
+            },
+        )
+
+        # Pane %201 has a modal dialog hiding divider/footer, relying on `previous_binding` in activity_record.
+        act_rec_201 = json.dumps(
+            {
+                "version": 1,
+                "claude_bg": {
+                    "pane_id": "%201",
+                    "fg_pid": 22637,
+                    "fg_proc_start": "Thu Dec 10 05:07:10 2026",
+                    "gesture_id": "g2",
+                    "job_id": "5058f58b",
+                    "session_id": job_b_sid,
+                },
+            }
+        )
+        tmux_stdout = "\n".join(
+            [
+                self._make_23_raw_line("%197", window_id="@51", pane_pid="22636", tty="/dev/ttys128", title="Alfheim.local"),
+                self._make_23_raw_line(
+                    "%201",
+                    window_id="@52",
+                    window_index="2",
+                    pane_pid="22637",
+                    tty="/dev/ttys129",
+                    title="Alfheim.local",
+                    activity_record=act_rec_201,
+                ),
+            ]
+        )
+
+        captures = {
+            "%197": "────────── Job B Shared ──────────\n❯ \n",
+            "%201": "Approve tool execution? [y/N]\n",
+        }
+        tmux_calls: list[list[str]] = []
+
+        def fake_tmux(args: list[str]) -> subprocess.CompletedProcess[str]:
+            tmux_calls.append(args)
+            if "capture-pane" in args:
+                target = args[args.index("-t") + 1]
+                return subprocess.CompletedProcess(args, 0, stdout=captures.get(target, ""), stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout=tmux_stdout + "\n", stderr="")
+
+        env = {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": str(self.config_dir)}
+        tty_map = {22636: "ttys128", 22637: "ttys129"}
+        panes = live_mod.list_live_panes(
+            environment=env,
+            home=self.home,
+            tmux_runner=fake_tmux,
+            ps_runner=lambda _: "",
+            process_exists=lambda pid: pid in {22636, 22637, 26901, 26906},
+            process_tty_lookup=lambda pid: tty_map.get(pid, ""),
+        )
+        by_id = {p.pane_id: p for p in panes}
+        for pane_id in ("%197", "%201"):
+            self.assertEqual(by_id[pane_id].session_id, job_b_sid)
+            self.assertEqual(by_id[pane_id].authority, "claude_bg")
+            self.assertEqual(by_id[pane_id].title, "Job B Shared")
+            self.assertEqual(by_id[pane_id].cwd, "/tmp/job-b")
+        # Both attached panes triggered lazy capture-pane through tmux_runner.
+        capture_cmds = [c for c in tmux_calls if "capture-pane" in c]
+        self.assertEqual(len(capture_cmds), 2)
+
+    def test_sync_live_pane_identities_writes_bg_chip_and_skips_capture_for_unattached_pane(self) -> None:
+        from unittest import mock
+        import agent_identity
+
+        fg_sid = "c71025a4-07a4-4ccf-b039-0c5031cbe800"
+        bg_sid = "5058f58b-8abe-40ed-8cf7-f192f278d275"
+        bg_transcript = self.home / "bg.jsonl"
+        self._write_transcript(
+            bg_transcript,
+            {"type": "assistant", "message": {"model": "claude-sonnet-4-6"}},
+        )
+        self._write_json(
+            "sessions/22636.json",
+            {
+                "pid": 22636,
+                "sessionId": fg_sid,
+                "cwd": "/tmp/fg",
+                "procStart": "Thu Dec 10 05:06:32 2026",
+                "kind": "interactive",
+                "tmux": "0:@51.%197",
+            },
+        )
+        self._write_json(
+            "sessions/22638.json",
+            {
+                "pid": 22638,
+                "sessionId": "e93047c6-07a4-4ccf-b039-0c5031cbe802",
+                "cwd": "/tmp/fg-unattached",
+                "procStart": "Thu Dec 10 05:06:33 2026",
+                "kind": "interactive",
+                "tmux": "0:@51.%198",
+            },
+        )
+        self._write_json(
+            "sessions/26906.json",
+            {
+                "pid": 26906,
+                "sessionId": bg_sid,
+                "cwd": "/tmp/bg",
+                "kind": "bg",
+                "name": "Sync Chip Job",
+                "jobId": "5058f58b",
+                "status": "busy",
+            },
+        )
+        self._write_json(
+            "jobs/5058f58b/state.json",
+            {"state": "working", "sessionId": bg_sid, "name": "Sync Chip Job", "cwd": "/tmp/bg", "linkScanPath": str(bg_transcript)},
+        )
+        self._write_json(
+            "daemon/attach-journal/g1.json",
+            {"gestureId": "g1", "pid": 22636, "procStart": "Thu Dec 10 05:06:32 2026", "startedAtEpochMs": 1796879345090},
+        )
+
+        stale_fg_ident = agent_identity.build_pane_identity(
+            harness="claude",
+            owner="2.1.341",
+            model_id="claude-opus-4-6",
+            source="claude_statusline",
+            session_id=fg_sid,
+            pane_id="%197",
+            pane_tty="/dev/ttys128",
+            socket_path=self.sock,
+            server_pid=self.srv,
+        )
+        assert stale_fg_ident is not None
+        tmux_stdout = "\n".join(
+            [
+                self._make_23_raw_line(
+                    "%197",
+                    pane_pid="22636",
+                    tty="/dev/ttys128",
+                    ident_owner="2.1.341",
+                    ident_chip=stale_fg_ident.chip,
+                    ident_record=stale_fg_ident.to_record_json(),
+                ),
+                self._make_23_raw_line(
+                    "%198",
+                    pane_index="2",
+                    pane_active="0",
+                    pane_pid="22638",
+                    tty="/dev/ttys129",
+                    title="Normal Interactive",
+                ),
+            ]
+        )
+
+        captured_panes: list[str] = []
+        written_batches: list[str] = []
+
+        def fake_tmux(args: list[str]) -> subprocess.CompletedProcess[str]:
+            if "capture-pane" in args:
+                target = args[args.index("-t") + 1]
+                captured_panes.append(target)
+                return subprocess.CompletedProcess(args, 0, stdout="──── Sync Chip Job ────\n❯ \n", stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout=tmux_stdout + "\n", stderr="")
+
+        def fake_subprocess_run(args, *, input=None, **kwargs):
+            if "source-file" in args:
+                written_batches.append(input or "")
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr="")
+
+        env = {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": str(self.config_dir)}
+        tty_map = {22636: "ttys128", 22638: "ttys129"}
+        with mock.patch.object(live_mod.subprocess, "run", side_effect=fake_subprocess_run):
+            changed = live_mod.sync_live_pane_identities(
+                environment=env,
+                home=self.home,
+                tmux_runner=fake_tmux,
+                process_exists=lambda pid: pid in {22636, 22638, 26906},
+                process_tty_lookup=lambda pid: tty_map.get(pid, ""),
+            )
+        self.assertTrue(changed)
+        # Only attached pane %197 called capture-pane; unattached %198 paid zero captures.
+        self.assertEqual(captured_panes, ["%197"])
+        self.assertEqual(len(written_batches), 1)
+        self.assertIn("c/son4.6", written_batches[0])
+        self.assertIn(bg_sid, written_batches[0])
+
+    def test_direct_claude_attach_without_foreground_session_json_resolves_bg_session_and_chip(self) -> None:
+        bg_sid = "5058f58b-8abe-40ed-8cf7-f192f278d275"
+        bg_cwd = str(self.home / "direct-attach-ws")
+        bg_transcript = self.home / "direct-attach.jsonl"
+        self._write_transcript(
+            bg_transcript,
+            {"type": "assistant", "message": {"model": "claude-sonnet-4-6"}},
+        )
+        # NO foreground sessions/31001.json! Only live bg worker + attach-journal for PID 31001.
+        self._write_json(
+            "sessions/26906.json",
+            {
+                "pid": 26906,
+                "sessionId": bg_sid,
+                "cwd": bg_cwd,
+                "startedAt": 1796879336546,
+                "procStart": "Thu Dec 10 05:08:56 2026",
+                "version": "2.1.341",
+                "kind": "bg",
+                "name": "Direct Attach Job",
+                "jobId": "5058f58b",
+                "status": "busy",
+                "statusUpdatedAt": 1796879497917,
+            },
+        )
+        self._write_json(
+            "jobs/5058f58b/state.json",
+            {
+                "state": "working",
+                "sessionId": bg_sid,
+                "name": "Direct Attach Job",
+                "cwd": bg_cwd,
+                "linkScanPath": str(bg_transcript),
+            },
+        )
+        self._write_json(
+            "daemon/attach-journal/direct-g1.json",
+            {
+                "gestureId": "direct-g1",
+                "surface": "attach",
+                "startedAtEpochMs": 1796879350000,
+                "pid": 31001,
+                "procStart": "Thu Dec 10 05:10:00 2026",
+            },
+        )
+        raw_line = self._make_23_raw_line(
+            "%210",
+            pane_pid="31001",
+            tty="/dev/ttys210",
+            title="Alfheim.local",
+        )
+        env = {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": str(self.config_dir)}
+        panes = live_mod.list_live_panes(
+            environment=env,
+            home=self.home,
+            tmux_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout=raw_line + "\n", stderr=""),
+            ps_runner=lambda _: "",
+            process_exists=lambda pid: pid in {31001, 26906},
+            capture_pane=lambda _: "──────── Direct Attach Job ────────\n❯ \n",
+            process_tty_lookup=lambda pid: "ttys210" if pid == 31001 else "",
+        )
+        self.assertEqual(len(panes), 1)
+        p = panes[0]
+        self.assertEqual(p.agent, "claude")
+        self.assertEqual(p.session_id, bg_sid)
+        self.assertEqual(p.authority, "claude_bg")
+        self.assertEqual(p.cwd, bg_cwd)
+        self.assertEqual(p.title, "Direct Attach Job")
+        self.assertEqual(p.active_path, str(bg_transcript))
+        self.assertEqual(p.model_id, "claude-sonnet-4-6")
+        self.assertEqual(p.identity_chip, "c/son4.6")
+
+    def test_attached_pane_with_ambiguous_duplicate_workers_never_falls_back_to_stale_foreground(self) -> None:
+        import agent_identity
+
+        fg_sid = "c71025a4-07a4-4ccf-b039-0c5031cbe800"
+        self._write_json(
+            "sessions/22636.json",
+            {
+                "pid": 22636,
+                "sessionId": fg_sid,
+                "cwd": "/tmp/stale-fg",
+                "procStart": "Thu Dec 10 05:06:32 2026",
+                "kind": "interactive",
+                "tmux": "0:@51.%197",
+                "parkedJobId": "aaaaaaaa",
+            },
+        )
+        # Two distinct live bg workers sharing the exact same title -> ambiguous divider!
+        self._write_json(
+            "sessions/26901.json",
+            {
+                "pid": 26901,
+                "sessionId": "aaaaaaaa-1111-4111-8111-111111111111",
+                "cwd": "/tmp/dup-a",
+                "kind": "bg",
+                "name": "Duplicate Task",
+                "jobId": "aaaaaaaa",
+                "status": "busy",
+            },
+        )
+        self._write_json(
+            "sessions/26902.json",
+            {
+                "pid": 26902,
+                "sessionId": "bbbbbbbb-2222-4222-8222-222222222222",
+                "cwd": "/tmp/dup-b",
+                "kind": "bg",
+                "name": "Duplicate Task",
+                "jobId": "bbbbbbbb",
+                "status": "busy",
+            },
+        )
+        self._write_json(
+            "daemon/attach-journal/new-g2.json",
+            {
+                "gestureId": "new-g2",
+                "surface": "fleet",
+                "startedAtEpochMs": 1796879400000,
+                "pid": 22636,
+                "procStart": "Thu Dec 10 05:06:32 2026",
+            },
+        )
+        stale_fg_ident = agent_identity.build_pane_identity(
+            harness="claude",
+            owner="2.1.341",
+            model_id="claude-opus-4-6",
+            source="claude_statusline",
+            session_id=fg_sid,
+            pane_id="%197",
+            pane_tty="/dev/ttys128",
+            socket_path=self.sock,
+            server_pid=self.srv,
+        )
+        assert stale_fg_ident is not None
+        raw_line = self._make_23_raw_line(
+            "%197",
+            title="Duplicate Task",
+            ident_owner="2.1.341",
+            ident_chip=stale_fg_ident.chip,
+            ident_record=stale_fg_ident.to_record_json(),
+        )
+        env = {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": str(self.config_dir)}
+        panes = live_mod.list_live_panes(
+            environment=env,
+            home=self.home,
+            tmux_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout=raw_line + "\n", stderr=""),
+            ps_runner=lambda _: "",
+            process_exists=lambda pid: pid in {22636, 26901, 26902},
+            capture_pane=lambda _: "──────── Duplicate Task ────────\n❯ \n",
+            process_tty_lookup=lambda pid: "ttys128" if pid == 22636 else "",
+        )
+        self.assertEqual(len(panes), 1)
+        p = panes[0]
+        self.assertEqual(p.agent, "claude")
+        # Must NOT fall back to old parked foreground session or stale foreground model chip.
+        self.assertEqual(p.session_id, "")
+        self.assertEqual(p.authority, "")
+        self.assertEqual(p.model_id, "")
+        self.assertEqual(p.identity_chip, "c")
+
+    def test_cross_server_pane_id_and_target_collision_strictly_isolated_by_target_and_tty(self) -> None:
+        bg_sid_a = "5058f58b-8abe-40ed-8cf7-f192f278d275"
+        fg_sid_b = "f2f2f2f2-07a4-4ccf-b039-0c5031cbe899"
+        # Server A: 0:@51.%197 on ttys128 attached to bg job A.
+        self._write_json(
+            "sessions/22636.json",
+            {
+                "pid": 22636,
+                "sessionId": "c71025a4-07a4-4ccf-b039-0c5031cbe800",
+                "cwd": "/tmp/srv-a",
+                "procStart": "Thu Dec 10 05:06:32 2026",
+                "kind": "interactive",
+                "tmux": "0:@51.%197",
+                "statusUpdatedAt": 1796879275364,
+            },
+        )
+        # Server B: same pane_id %197, different tmux_target other:@9.%197 and different TTY ttys999.
+        self._write_json(
+            "sessions/33333.json",
+            {
+                "pid": 33333,
+                "sessionId": fg_sid_b,
+                "cwd": "/tmp/srv-b",
+                "procStart": "Thu Dec 10 05:06:40 2026",
+                "kind": "interactive",
+                "tmux": "other:@9.%197",
+                "statusUpdatedAt": 1796879275365,
+            },
+        )
+        self._write_json(
+            "sessions/26906.json",
+            {
+                "pid": 26906,
+                "sessionId": bg_sid_a,
+                "cwd": "/tmp/job-srv-a",
+                "kind": "bg",
+                "name": "Server A Bg Job",
+                "jobId": "5058f58b",
+                "status": "busy",
+            },
+        )
+        self._write_json(
+            "daemon/attach-journal/g-srv-a.json",
+            {
+                "gestureId": "g-srv-a",
+                "pid": 22636,
+                "procStart": "Thu Dec 10 05:06:32 2026",
+                "startedAtEpochMs": 1796879345090,
+            },
+        )
+
+        # Case 1: Querying Server B's pane %197 (other:@9.%197 on ttys999) must NOT match Server A's bg job.
+        raw_srv_b = self._make_23_raw_line(
+            "%197",
+            session="other",
+            window_id="@9",
+            pane_pid="33333",
+            tty="/dev/ttys999",
+            title="Server A Bg Job",
+        )
+        # Case 2: Even same tmux_target 0:@51.%197 on a DIFFERENT server's TTY ttys888 must be rejected by TTY!
+        raw_same_target_diff_tty = self._make_23_raw_line(
+            "%197",
+            session="0",
+            window_id="@51",
+            pane_pid="44444",
+            tty="/dev/ttys888",
+            title="Server A Bg Job",
+        )
+
+        tty_map = {22636: "ttys128", 33333: "ttys999", 44444: "ttys888"}
+        env = {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": str(self.config_dir)}
+        captures: list[str] = []
+
+        panes_b = live_mod.list_live_panes(
+            environment=env,
+            home=self.home,
+            tmux_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout=raw_srv_b + "\n", stderr=""),
+            ps_runner=lambda _: "",
+            process_exists=lambda pid: pid in {22636, 33333, 26906},
+            capture_pane=lambda pid: captures.append(pid) or "──── Server A Bg Job ────\n❯ \n",
+            process_tty_lookup=lambda pid: tty_map.get(pid, ""),
+        )
+        self.assertEqual(captures, [])
+        self.assertEqual(panes_b[0].authority, "claude_sessions")
+        self.assertEqual(panes_b[0].session_id, fg_sid_b)
+
+        panes_diff_tty = live_mod.list_live_panes(
+            environment=env,
+            home=self.home,
+            tmux_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout=raw_same_target_diff_tty + "\n", stderr=""),
+            ps_runner=lambda _: "",
+            process_exists=lambda pid: pid in {22636, 44444, 26906},
+            capture_pane=lambda pid: captures.append(pid) or "──── Server A Bg Job ────\n❯ \n",
+            process_tty_lookup=lambda pid: tty_map.get(pid, ""),
+        )
+        self.assertEqual(captures, [])
+        self.assertEqual(panes_diff_tty[0].authority, "")
+        self.assertEqual(panes_diff_tty[0].session_id, "")
+
+    def test_cross_server_foreground_fallback_respects_tty_and_preserves_older_server_b_session(self) -> None:
+        from unittest import mock
+
+        fg_sid_a = "aaaaaaaa-07a4-4ccf-b039-0c5031cbe801"
+        fg_sid_b = "bbbbbbbb-07a4-4ccf-b039-0c5031cbe802"
+        bg_sid_a = "5058f58b-8abe-40ed-8cf7-f192f278d275"
+
+        # Server A: newer foreground session at 0:@51.%197 (ttys128) + active bg attach.
+        self._write_json(
+            "sessions/22636.json",
+            {
+                "pid": 22636,
+                "sessionId": fg_sid_a,
+                "cwd": "/tmp/server-a-fg",
+                "procStart": "Thu Dec 10 05:06:32 2026",
+                "kind": "interactive",
+                "tmux": "0:@51.%197",
+                "updatedAt": 1796879900000,
+            },
+        )
+        self._write_json(
+            "sessions/26906.json",
+            {
+                "pid": 26906,
+                "sessionId": bg_sid_a,
+                "cwd": "/tmp/server-a-bg",
+                "kind": "bg",
+                "name": "Server A Bg",
+                "jobId": "5058f58b",
+                "status": "busy",
+            },
+        )
+        self._write_json(
+            "daemon/attach-journal/g-srv-a.json",
+            {
+                "gestureId": "g-srv-a",
+                "pid": 22636,
+                "procStart": "Thu Dec 10 05:06:32 2026",
+                "startedAtEpochMs": 1796879910000,
+            },
+        )
+        # Server B: OLDER foreground session at the EXACT SAME target 0:@51.%197 (ttys228).
+        sess_b_path = self._write_json(
+            "sessions/33333.json",
+            {
+                "pid": 33333,
+                "sessionId": fg_sid_b,
+                "cwd": "/tmp/server-b-fg",
+                "procStart": "Thu Dec 10 05:05:00 2026",
+                "kind": "interactive",
+                "tmux": "0:@51.%197",
+                "updatedAt": 1796879100000,
+            },
+        )
+
+        env = {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": str(self.config_dir)}
+        tty_map = {22636: "ttys128", 33333: "ttys228"}
+        raw_srv_b = self._make_23_raw_line(
+            "%197",
+            session="0",
+            window_id="@51",
+            pane_pid="33333",
+            cwd="/tmp/pane-b-default",
+            tty="/dev/ttys228",
+            title="Server B Interactive",
+        )
+
+        # 1. Server B resolves to Server B's OWN older foreground session (never Server A's newer fg or bg).
+        panes_b = live_mod.list_live_panes(
+            environment=env,
+            home=self.home,
+            tmux_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout=raw_srv_b + "\n", stderr=""),
+            ps_runner=lambda _: "",
+            process_exists=lambda pid: pid in {22636, 26906, 33333},
+            capture_pane=lambda _: "──── Server A Bg ────\n❯ \n",
+            process_tty_lookup=lambda pid: tty_map.get(pid, ""),
+        )
+        self.assertEqual(len(panes_b), 1)
+        self.assertEqual(panes_b[0].authority, "claude_sessions")
+        self.assertEqual(panes_b[0].session_id, fg_sid_b)
+        self.assertEqual(panes_b[0].cwd, "/tmp/server-b-fg")
+
+        # 2. Same Server B pane moved to another window/session name (work:@66.%197, same ttys228) still resolves fg_sid_b!
+        raw_srv_b_moved = self._make_23_raw_line(
+            "%197",
+            session="work",
+            window_id="@66",
+            pane_pid="33333",
+            cwd="/tmp/pane-b-default",
+            tty="/dev/ttys228",
+            title="Server B Moved",
+        )
+        panes_b_moved = live_mod.list_live_panes(
+            environment=env,
+            home=self.home,
+            tmux_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout=raw_srv_b_moved + "\n", stderr=""),
+            ps_runner=lambda _: "",
+            process_exists=lambda pid: pid in {22636, 26906, 33333},
+            capture_pane=lambda _: "──── Server A Bg ────\n❯ \n",
+            process_tty_lookup=lambda pid: tty_map.get(pid, ""),
+        )
+        self.assertEqual(panes_b_moved[0].authority, "claude_sessions")
+        self.assertEqual(panes_b_moved[0].session_id, fg_sid_b)
+        self.assertEqual(panes_b_moved[0].cwd, "/tmp/server-b-fg")
+
+        # 3. Default runtime batched `ps` path verifies TTY in a single ps call and isolates Server B cleanly.
+        ps_calls: list[list[str]] = []
+
+        def fake_subprocess_run(args, **kwargs):
+            if args and args[0] == "ps":
+                ps_calls.append(list(args))
+                return subprocess.CompletedProcess(
+                    args,
+                    0,
+                    stdout="22636 ttys128\n33333 ttys228\n",
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(args, 1, stdout="", stderr="")
+
+        with mock.patch.object(live_mod, "_default_process_exists", side_effect=lambda pid: pid in {22636, 26906, 33333}), \
+             mock.patch.object(live_mod.subprocess, "run", side_effect=fake_subprocess_run):
+            panes_batched = live_mod.list_live_panes(
+                environment=env,
+                home=self.home,
+                tmux_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout=raw_srv_b + "\n", stderr=""),
+                ps_runner=lambda _: "",
+                capture_pane=lambda _: "──── Server A Bg ────\n❯ \n",
+            )
+        self.assertEqual(len(ps_calls), 1)
+        self.assertEqual(ps_calls[0][:2], ["ps", "-p"])
+        self.assertEqual(panes_batched[0].authority, "claude_sessions")
+        self.assertEqual(panes_batched[0].session_id, fg_sid_b)
+        self.assertEqual(panes_batched[0].cwd, "/tmp/server-b-fg")
+
+        # 4. If Server B has NO foreground session file of its own, it MUST NOT inherit Server A's foreground session.
+        sess_b_path.unlink()
+        panes_b_empty = live_mod.list_live_panes(
+            environment=env,
+            home=self.home,
+            tmux_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout=raw_srv_b + "\n", stderr=""),
+            ps_runner=lambda _: "",
+            process_exists=lambda pid: pid in {22636, 26906, 33333},
+            capture_pane=lambda _: "──── Server A Bg ────\n❯ \n",
+            process_tty_lookup=lambda pid: tty_map.get(pid, ""),
+        )
+        self.assertEqual(panes_b_empty[0].authority, "")
+        self.assertEqual(panes_b_empty[0].session_id, "")
+        self.assertEqual(panes_b_empty[0].cwd, "/tmp/pane-b-default")
+
+    def test_claude_bg_prior_blocks_stale_pane_title_rebind_on_new_gesture_modal(self) -> None:
+        job_a = "aaaaaaaa"
+        job_b = "5058f58b"
+        sid_a = f"{job_a}-1111-4111-8111-111111111111"
+        sid_b = f"{job_b}-8abe-40ed-8cf7-f192f278d275"
+        self._write_json(
+            "sessions/22636.json",
+            {
+                "pid": 22636,
+                "sessionId": "c71025a4-07a4-4ccf-b039-0c5031cbe800",
+                "cwd": "/tmp/fg",
+                "procStart": "Thu Dec 10 05:06:32 2026",
+                "kind": "interactive",
+                "tmux": "0:@51.%197",
+                "parkedJobId": job_a,
+            },
+        )
+        self._write_json(
+            "sessions/26901.json",
+            {
+                "pid": 26901,
+                "sessionId": sid_a,
+                "cwd": "/tmp/job-a",
+                "kind": "bg",
+                "name": "Task A",
+                "jobId": job_a,
+                "status": "idle",
+            },
+        )
+        self._write_json(
+            "sessions/26906.json",
+            {
+                "pid": 26906,
+                "sessionId": sid_b,
+                "cwd": "/tmp/job-b",
+                "kind": "bg",
+                "name": "Task B",
+                "jobId": job_b,
+                "status": "busy",
+            },
+        )
+        self._write_json(
+            "daemon/attach-journal/g2.json",
+            {
+                "gestureId": "g2",
+                "surface": "fleet",
+                "startedAtEpochMs": 1796879400000,
+                "pid": 22636,
+                "procStart": "Thu Dec 10 05:06:32 2026",
+            },
+        )
+        act_rec = json.dumps(
+            {
+                "version": 1,
+                "claude_bg_prior": {
+                    "job_id": job_a,
+                    "name": "Task A",
+                    "gesture_id": "g1",
+                },
+            }
+        )
+        raw_line = self._make_23_raw_line(
+            "%197",
+            pane_pid="22636",
+            tty="/dev/ttys128",
+            title="✳ Task A",
+            activity_record=act_rec,
+        )
+        env = {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": str(self.config_dir)}
+        panes = live_mod.list_live_panes(
+            environment=env,
+            home=self.home,
+            tmux_runner=lambda args: subprocess.CompletedProcess(args, 0, stdout=raw_line + "\n", stderr=""),
+            ps_runner=lambda _: "",
+            process_exists=lambda pid: pid in {22636, 26901, 26906},
+            capture_pane=lambda _: "Approve tool execution? [y/N]\n",
+            process_tty_lookup=lambda pid: "ttys128" if pid == 22636 else "",
+        )
+        # Must stay unconfirmed (not rebind to stale Job A via pane_title, and not fall back to parked foreground).
+        self.assertEqual(panes[0].session_id, "")
+        self.assertEqual(panes[0].authority, "")
+        self.assertEqual(panes[0].identity_chip, "c")
 
 
 class PickerAndTmuxIntegrationTests(unittest.TestCase):

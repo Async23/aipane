@@ -2901,6 +2901,2302 @@ class AgentActivityTests(unittest.TestCase):
         self.assertEqual(adapter.read("%20").marker, "node")
         self.assertEqual(adapter.read("%20").waiting_marker, "node")
 
+    @staticmethod
+    def _write_claude_bg_fixture(
+        config_dir: Path,
+        *,
+        interactive_sessions: list[dict[str, object]] = (),
+        bg_workers: list[dict[str, object]] = (),
+        attaches: list[tuple[str, dict[str, object]]] = (),
+        jobs: dict[str, dict[str, object]] | None = None,
+        roster: dict[str, object] | None = None,
+    ) -> None:
+        sessions_dir = config_dir / "sessions"
+        journal_dir = config_dir / "daemon" / "attach-journal"
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        journal_dir.mkdir(parents=True, exist_ok=True)
+        for rec in interactive_sessions:
+            (sessions_dir / f"{rec['pid']}.json").write_text(
+                json.dumps(rec), encoding="utf-8"
+            )
+        for rec in bg_workers:
+            (sessions_dir / f"{rec['pid']}.json").write_text(
+                json.dumps(rec), encoding="utf-8"
+            )
+        for filename, rec in attaches:
+            (journal_dir / filename).write_text(json.dumps(rec), encoding="utf-8")
+        if jobs:
+            for job_id, doc in jobs.items():
+                job_dir = config_dir / "jobs" / job_id
+                job_dir.mkdir(parents=True, exist_ok=True)
+                (job_dir / "state.json").write_text(json.dumps(doc), encoding="utf-8")
+        if roster is not None:
+            (config_dir / "daemon" / "roster.json").write_text(
+                json.dumps(roster), encoding="utf-8"
+            )
+
+    def test_claude_bg_never_reported_pane_transitions_busy_waiting_idle_and_dead_worker(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            config_dir = Path(raw_tmp) / ".claude"
+            fg_pid = 22636
+            worker_pid = 26906
+            job_id = "5058f58b"
+            sid = "5058f58b-1111-2222-3333-444444444444"
+            fg_start = "Thu Dec 10 05:06:32 2026"
+            alive_pids = {fg_pid, worker_pid}
+
+            def write_worker(status: str, updated_at: int) -> None:
+                self._write_claude_bg_fixture(
+                    config_dir,
+                    bg_workers=[
+                        {
+                            "pid": worker_pid,
+                            "procStart": fg_start,
+                            "kind": "bg",
+                            "jobId": job_id,
+                            "sessionId": sid,
+                            "version": "2.1.341",
+                            "status": status,
+                            "statusUpdatedAt": updated_at,
+                            "startedAt": 1_700_000_000_000,
+                            "name": "Fix auth bug",
+                            "cwd": "/tmp/repo",
+                        }
+                    ],
+                )
+
+            self._write_claude_bg_fixture(
+                config_dir,
+                interactive_sessions=[
+                    {
+                        "pid": fg_pid,
+                        "procStart": fg_start,
+                        "sessionId": "fg-session-0001",
+                        "tmux": "0:@51.%197",
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_000_000,
+                        "name": "Interactive",
+                        "cwd": "/tmp/repo",
+                    }
+                ],
+                attaches=[
+                    (
+                        "attach-1.json",
+                        {
+                            "pid": fg_pid,
+                            "procStart": fg_start,
+                            "gestureId": "gesture-1",
+                            "startedAtEpochMs": 1_700_000_001_000,
+                            "surface": "fleet",
+                        },
+                    )
+                ],
+                jobs={
+                    job_id: {
+                        "state": "working",
+                        "sessionId": sid,
+                        "name": "Fix auth bug",
+                        "cwd": "/tmp/repo",
+                        "linkScanPath": str(config_dir / "projects" / "repo" / f"{sid}.jsonl"),
+                    }
+                },
+            )
+            write_worker("busy", 1_700_000_002_000)
+
+            # Never-reported fresh pane (`claude attach B`) with hostname pane_title.
+            pane = PaneActivity(
+                pane_id="%197",
+                current_command="2.1.341",
+                target="0:@51.%197",
+                pane_tty="/dev/ttys128",
+                socket_path="/private/tmp/tmux-501/default",
+                server_pid="1001",
+                pane_pid="20001",
+                pane_title="Alfheim.local",
+            )
+            env = {"CLAUDE_CONFIG_DIR": str(config_dir)}
+            adapter = InMemoryActivityAdapter([pane], environment=env)
+            adapter.captured_panes["%197"] = (
+                "────────────────────────── Fix auth bug ──\n"
+                "❯ \n"
+            )
+            cli_fallback = mock.Mock(return_value=None)
+            activity = AgentActivity(
+                adapter=adapter,
+                environment=env,
+                process_exists=lambda pid: pid in alive_pids,
+                process_tty=lambda pid: "ttys128" if pid == fg_pid else "ttys132",
+                process_matches=lambda proc, _p: proc.get("pid") == fg_pid,
+                claude_bg_cli_fallback=cli_fallback,
+            )
+
+            # 1-tick repair on busy worker.
+            r1 = activity.reconcile()
+            self.assertTrue(r1.changed)
+            self.assertTrue(r1.busy)
+            self.assertEqual(adapter.wake_count, 1)
+            cli_fallback.assert_not_called()
+            p1 = adapter.read("%197")
+            self.assertEqual(p1.marker, "2.1.341")
+            self.assertEqual(p1.waiting_marker, "")
+            self.assertEqual(p1.reporter, "2.1.341")
+            rec1 = json.loads(p1.record)
+            self.assertEqual(rec1["reported"], "busy")
+            self.assertEqual(rec1["process"]["pid"], fg_pid)
+            self.assertEqual(rec1["claude_bg"]["job_id"], job_id)
+            self.assertEqual(rec1["claude_bg"]["worker_pid"], worker_pid)
+            self.assertEqual(rec1["claude_bg"]["session_id"], sid)
+
+            # Steady busy -> no extra writes.
+            r1_steady = activity.reconcile()
+            self.assertFalse(r1_steady.changed)
+            self.assertTrue(r1_steady.busy)
+
+            # busy -> waiting in 1 tick.
+            write_worker("waiting", 1_700_000_003_000)
+            r2 = activity.reconcile()
+            self.assertTrue(r2.changed)
+            self.assertTrue(r2.busy)
+            p2 = adapter.read("%197")
+            self.assertEqual(p2.marker, "2.1.341")
+            self.assertEqual(p2.waiting_marker, "2.1.341")
+            insp = activity.inspect("%197")
+            self.assertEqual(insp.state, "busy")
+            self.assertTrue(insp.waiting)
+            self.assertEqual(insp.reason, "claude_bg_waiting")
+            cli_fallback.assert_not_called()
+
+            # waiting -> busy clears waiting marker in 1 tick.
+            write_worker("busy", 1_700_000_004_000)
+            r3 = activity.reconcile()
+            self.assertTrue(r3.changed)
+            self.assertTrue(r3.busy)
+            self.assertEqual(adapter.read("%197").marker, "2.1.341")
+            self.assertEqual(adapter.read("%197").waiting_marker, "")
+
+            # busy -> idle clears both markers in 1 tick and retains claude_bg binding.
+            write_worker("idle", 1_700_000_005_000)
+            r4 = activity.reconcile()
+            self.assertTrue(r4.changed)
+            self.assertFalse(r4.busy)
+            p4 = adapter.read("%197")
+            self.assertEqual(p4.marker, "")
+            self.assertEqual(p4.waiting_marker, "")
+            self.assertEqual(json.loads(p4.record)["claude_bg"]["job_id"], job_id)
+            self.assertEqual(json.loads(p4.record)["reported"], "idle")
+
+            # Worker goes busy again, then dies with state="blocked" -> clears without waiting=True.
+            write_worker("busy", 1_700_000_006_000)
+            self.assertTrue(activity.reconcile().busy)
+            alive_pids.discard(worker_pid)
+            (config_dir / "jobs" / job_id / "state.json").write_text(
+                json.dumps({"state": "blocked", "sessionId": sid, "name": "Fix auth bug"}),
+                encoding="utf-8",
+            )
+            r5 = activity.reconcile()
+            self.assertTrue(r5.changed)
+            self.assertFalse(r5.busy)
+            self.assertGreaterEqual(cli_fallback.call_count, 1)
+            self.assertEqual(adapter.read("%197").marker, "")
+            self.assertEqual(adapter.read("%197").waiting_marker, "")
+            insp_dead = activity.inspect("%197")
+            self.assertEqual(insp_dead.state, "idle")
+            self.assertFalse(insp_dead.waiting)
+            self.assertEqual(insp_dead.reason, "claude_bg_worker_exited")
+
+    def test_claude_bg_switch_A_to_fleet_to_B_ignores_stale_parked_job_id(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            config_dir = Path(raw_tmp) / ".claude"
+            fg_pid = 22636
+            fg_start = "Thu Dec 10 05:06:32 2026"
+            alive_pids = {fg_pid, 26001, 26002}
+            self._write_claude_bg_fixture(
+                config_dir,
+                interactive_sessions=[
+                    {
+                        "pid": fg_pid,
+                        "procStart": fg_start,
+                        "sessionId": "fg-session-0001",
+                        "tmux": "0:@51.%197",
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_000_000,
+                        "parkedJobId": "aaaa1111",
+                        "cwd": "/tmp/repo",
+                    }
+                ],
+                bg_workers=[
+                    {
+                        "pid": 26001,
+                        "procStart": fg_start,
+                        "kind": "bg",
+                        "jobId": "aaaa1111",
+                        "sessionId": "aaaa1111-0000-0000-0000-000000000001",
+                        "version": "2.1.341",
+                        "status": "busy",
+                        "statusUpdatedAt": 1_700_000_002_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Task Alpha",
+                        "cwd": "/tmp/repo",
+                    },
+                    {
+                        "pid": 26002,
+                        "procStart": fg_start,
+                        "kind": "bg",
+                        "jobId": "bbbb2222",
+                        "sessionId": "bbbb2222-0000-0000-0000-000000000002",
+                        "version": "2.1.341",
+                        "status": "waiting",
+                        "statusUpdatedAt": 1_700_000_003_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Task Beta",
+                        "cwd": "/tmp/repo",
+                    },
+                ],
+                attaches=[
+                    (
+                        "attach-a.json",
+                        {
+                            "pid": fg_pid,
+                            "procStart": fg_start,
+                            "gestureId": "gesture-A",
+                            "startedAtEpochMs": 1_700_000_001_000,
+                            "surface": "fleet",
+                        },
+                    )
+                ],
+            )
+            pane = PaneActivity(
+                pane_id="%197",
+                current_command="2.1.341",
+                target="0:@51.%197",
+                pane_tty="/dev/ttys128",
+                socket_path="/private/tmp/tmux-501/default",
+                server_pid="1001",
+            )
+            env = {"CLAUDE_CONFIG_DIR": str(config_dir)}
+            adapter = InMemoryActivityAdapter([pane], environment=env)
+            adapter.captured_panes["%197"] = "──────── Task Alpha ────────\n❯ \n"
+            activity = AgentActivity(
+                adapter=adapter,
+                environment=env,
+                process_exists=lambda pid: pid in alive_pids,
+                process_tty=lambda pid: "ttys128" if pid == fg_pid else "ttys132",
+                process_matches=lambda proc, _p: proc.get("pid") == fg_pid,
+            )
+
+            # Attached to A -> busy.
+            r_a = activity.reconcile()
+            self.assertTrue(r_a.changed)
+            self.assertTrue(r_a.busy)
+            self.assertEqual(json.loads(adapter.read("%197").record)["claude_bg"]["job_id"], "aaaa1111")
+            self.assertEqual(adapter.read("%197").marker, "2.1.341")
+            self.assertEqual(adapter.read("%197").waiting_marker, "")
+
+            # Detach back to Fleet (parkedJobId stays "aaaa1111").
+            (config_dir / "daemon" / "attach-journal" / "attach-a.json").unlink()
+            adapter.panes["%197"] = PaneActivity(
+                **{**adapter.read("%197").__dict__, "pane_title": "1 awaiting input · claude agents"}
+            )
+            adapter.captured_panes["%197"] = "Fleet list\n"
+            r_fleet = activity.reconcile()
+            self.assertTrue(r_fleet.changed)
+            self.assertFalse(r_fleet.busy)
+            p_fleet = adapter.read("%197")
+            self.assertEqual(p_fleet.marker, "")
+            self.assertEqual(p_fleet.waiting_marker, "")
+            rec_fleet = json.loads(p_fleet.record)
+            self.assertNotIn("claude_bg", rec_fleet)
+            self.assertEqual(rec_fleet["process"]["pid"], fg_pid)
+            self.assertEqual(rec_fleet["observed"]["reason"], "claude_bg_detached")
+
+            # Attach to B (new gesture; parkedJobId STILL "aaaa1111"!).
+            (config_dir / "daemon" / "attach-journal" / "attach-b.json").write_text(
+                json.dumps(
+                    {
+                        "pid": fg_pid,
+                        "procStart": fg_start,
+                        "gestureId": "gesture-B",
+                        "startedAtEpochMs": 1_700_000_005_000,
+                        "surface": "fleet",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            adapter.captured_panes["%197"] = "──────── Task Beta ────────\n❯ \n"
+            r_b = activity.reconcile()
+            self.assertTrue(r_b.changed)
+            self.assertTrue(r_b.busy)
+            p_b = adapter.read("%197")
+            self.assertEqual(p_b.marker, "2.1.341")
+            self.assertEqual(p_b.waiting_marker, "2.1.341")
+            self.assertEqual(json.loads(p_b.record)["claude_bg"]["job_id"], "bbbb2222")
+
+    def test_claude_bg_two_panes_same_job_detach_one_keeps_other(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            config_dir = Path(raw_tmp) / ".claude"
+            fg_start = "Thu Dec 10 05:06:32 2026"
+            alive_pids = {22001, 22002, 26002}
+            self._write_claude_bg_fixture(
+                config_dir,
+                interactive_sessions=[
+                    {
+                        "pid": 22001,
+                        "procStart": fg_start,
+                        "sessionId": "fg-1",
+                        "tmux": "0:@1.%1",
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_000_000,
+                    },
+                    {
+                        "pid": 22002,
+                        "procStart": fg_start,
+                        "sessionId": "fg-2",
+                        "tmux": "0:@1.%2",
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_000_000,
+                    },
+                ],
+                bg_workers=[
+                    {
+                        "pid": 26002,
+                        "procStart": fg_start,
+                        "kind": "bg",
+                        "jobId": "bbbb2222",
+                        "sessionId": "bbbb2222-0000-0000-0000-000000000002",
+                        "version": "2.1.341",
+                        "status": "busy",
+                        "statusUpdatedAt": 1_700_000_003_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Shared Task",
+                        "cwd": "/tmp/repo",
+                    }
+                ],
+                attaches=[
+                    (
+                        "attach-1.json",
+                        {
+                            "pid": 22001,
+                            "procStart": fg_start,
+                            "gestureId": "g-pane-1",
+                            "startedAtEpochMs": 1_700_000_001_000,
+                            "surface": "fleet",
+                        },
+                    ),
+                    (
+                        "attach-2.json",
+                        {
+                            "pid": 22002,
+                            "procStart": fg_start,
+                            "gestureId": "g-pane-2",
+                            "startedAtEpochMs": 1_700_000_002_000,
+                            "surface": "fleet",
+                        },
+                    ),
+                ],
+            )
+            p1 = PaneActivity("%1", "2.1.341", target="0:@1.%1", pane_tty="/dev/ttys101", socket_path="/tmp/sock", server_pid="9")
+            p2 = PaneActivity("%2", "2.1.341", target="0:@1.%2", pane_tty="/dev/ttys102", socket_path="/tmp/sock", server_pid="9")
+            env = {"CLAUDE_CONFIG_DIR": str(config_dir)}
+            adapter = InMemoryActivityAdapter([p1, p2], environment=env)
+            adapter.captured_panes["%1"] = "──────── Shared Task ────────\n❯ \n"
+            adapter.captured_panes["%2"] = "──────── Shared Task ────────\n❯ \n"
+            ttys = {22001: "ttys101", 22002: "ttys102", 26002: "ttys132"}
+            activity = AgentActivity(
+                adapter=adapter,
+                environment=env,
+                process_exists=lambda pid: pid in alive_pids,
+                process_tty=lambda pid: ttys.get(pid, ""),
+                process_matches=lambda proc, pane: (
+                    (pane.pane_id == "%1" and proc.get("pid") == 22001)
+                    or (pane.pane_id == "%2" and proc.get("pid") == 22002)
+                ),
+            )
+
+            both = activity.reconcile()
+            self.assertTrue(both.changed)
+            self.assertTrue(both.busy)
+            self.assertEqual(adapter.read("%1").marker, "2.1.341")
+            self.assertEqual(adapter.read("%2").marker, "2.1.341")
+
+            # Detach only pane %1.
+            (config_dir / "daemon" / "attach-journal" / "attach-1.json").unlink()
+            one_detached = activity.reconcile()
+            self.assertTrue(one_detached.changed)
+            self.assertTrue(one_detached.busy)
+            self.assertEqual(adapter.read("%1").marker, "")
+            self.assertNotIn("claude_bg", json.loads(adapter.read("%1").record))
+            self.assertEqual(adapter.read("%2").marker, "2.1.341")
+            self.assertEqual(json.loads(adapter.read("%2").record)["claude_bg"]["job_id"], "bbbb2222")
+
+    def test_claude_bg_record_uses_foreground_pid_and_matches_default_process_checks(self) -> None:
+        import stat as stat_mod
+        from agent_activity import parse_process_snapshot
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            config_dir = Path(raw_tmp) / ".claude"
+            fg_pid = 22636
+            worker_pid = 26906
+            fg_lstart_local = "Thu Dec 10 13:06:32 2026"
+            fg_lstart_utc = "Thu Dec 10 05:06:32 2026"
+            worker_lstart = "Thu Dec 10 13:07:00 2026"
+            self._write_claude_bg_fixture(
+                config_dir,
+                interactive_sessions=[
+                    {
+                        "pid": fg_pid,
+                        "procStart": fg_lstart_utc,
+                        "sessionId": "fg-1",
+                        "tmux": "0:@51.%197",
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_000_000,
+                    }
+                ],
+                bg_workers=[
+                    {
+                        "pid": worker_pid,
+                        "procStart": fg_lstart_utc,
+                        "kind": "bg",
+                        "jobId": "5058f58b",
+                        "sessionId": "5058f58b-1111-2222-3333-444444444444",
+                        "version": "2.1.341",
+                        "status": "busy",
+                        "statusUpdatedAt": 1_700_000_002_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Fix auth bug",
+                        "cwd": "/tmp/repo",
+                    }
+                ],
+                attaches=[
+                    (
+                        "attach-1.json",
+                        {
+                            "pid": fg_pid,
+                            "procStart": fg_lstart_utc,
+                            "gestureId": "g-1",
+                            "startedAtEpochMs": 1_700_000_001_000,
+                            "surface": "fleet",
+                        },
+                    )
+                ],
+            )
+            ps_output = "\n".join(
+                (
+                    f"  {fg_pid}     1 {fg_lstart_local}    16/128 S+   2.1.341",
+                    f"  {worker_pid}     1 {worker_lstart}    16/132 S    2.1.341",
+                )
+            )
+            fake_stats = {
+                "/dev/ttys128": mock.Mock(
+                    st_mode=stat_mod.S_IFCHR | 0o620,
+                    st_rdev=os.makedev(16, 128),
+                ),
+            }
+            snapshot = parse_process_snapshot(ps_output, stat_fn=fake_stats.__getitem__)
+            pane = PaneActivity(
+                pane_id="%197",
+                current_command="2.1.341",
+                target="0:@51.%197",
+                pane_tty="/dev/ttys128",
+                socket_path="/private/tmp/tmux-501/default",
+                server_pid="1001",
+            )
+            env = {"CLAUDE_CONFIG_DIR": str(config_dir)}
+            adapter = InMemoryActivityAdapter([pane], environment=env)
+            adapter.captured_panes["%197"] = "──────── Fix auth bug ────────\n❯ \n"
+            activity = AgentActivity(adapter=adapter, environment=env)
+
+            def fake_run(args, **_kwargs):
+                if args[:3] == ["ps", "-p", str(fg_pid)]:
+                    fmt = args[4]
+                    if fmt == "lstart=":
+                        return subprocess.CompletedProcess(args, 0, f"{fg_lstart_local}\n", "")
+                    if fmt == "lstart=,tty=":
+                        return subprocess.CompletedProcess(args, 0, f"{fg_lstart_local} ttys128\n", "")
+                    if fmt == "tty=":
+                        return subprocess.CompletedProcess(args, 0, "ttys128\n", "")
+                if args[:3] == ["ps", "-p", str(worker_pid)]:
+                    return subprocess.CompletedProcess(args, 0, f"{worker_lstart} ttys132\n", "")
+                return subprocess.CompletedProcess(args, 1, "", "")
+
+            def fake_kill(pid, _sig):
+                if pid not in {fg_pid, worker_pid}:
+                    raise ProcessLookupError(pid)
+
+            with (
+                mock.patch("agent_activity.os.kill", side_effect=fake_kill),
+                mock.patch("claude_bg.os.kill", side_effect=fake_kill),
+                mock.patch("agent_activity.subprocess.run", side_effect=fake_run),
+            ):
+                res = activity.reconcile(process_snapshot=snapshot)
+                self.assertTrue(res.changed)
+                self.assertTrue(res.busy)
+
+                stored = adapter.read("%197")
+                rec = json.loads(stored.record)
+                self.assertEqual(rec["process"], {"pid": fg_pid, "started_at": fg_lstart_local})
+                self.assertTrue(snapshot.matches_process(rec["process"], stored))
+
+                # Subsequent inspect() and reconcile() pass _same_process without mismatch.
+                insp = activity.inspect("%197")
+                self.assertEqual(insp.state, "busy")
+                self.assertEqual(insp.reason, "claude_bg_busy")
+                self.assertFalse(insp.repairable)
+
+                res2 = activity.reconcile(process_snapshot=snapshot)
+                self.assertFalse(res2.changed)
+                self.assertTrue(res2.busy)
+
+    def test_claude_bg_idle_resolve_cache_invalidates_on_worker_attach_and_detach(self) -> None:
+        import stat as stat_mod
+        from agent_activity import parse_process_snapshot
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            config_dir = Path(raw_tmp) / ".claude"
+            fg_pid = 22636
+            worker_pid = 26906
+            fg_lstart = "Thu Dec 10 13:06:32 2026"
+            job_id = "5058f58b"
+            sid = "5058f58b-1111-2222-3333-444444444444"
+            alive_pids = {fg_pid, worker_pid}
+
+            def write_worker(status: str, updated_at: int) -> None:
+                self._write_claude_bg_fixture(
+                    config_dir,
+                    bg_workers=[
+                        {
+                            "pid": worker_pid,
+                            "procStart": fg_lstart,
+                            "kind": "bg",
+                            "jobId": job_id,
+                            "sessionId": sid,
+                            "version": "2.1.341",
+                            "status": status,
+                            "statusUpdatedAt": updated_at,
+                            "startedAt": 1_700_000_000_000,
+                            "name": "Cache Task",
+                            "cwd": "/tmp/repo",
+                        }
+                    ],
+                )
+
+            self._write_claude_bg_fixture(
+                config_dir,
+                interactive_sessions=[
+                    {
+                        "pid": fg_pid,
+                        "procStart": fg_lstart,
+                        "sessionId": "fg-1",
+                        "tmux": "0:@51.%197",
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_000_000,
+                    }
+                ],
+                attaches=[
+                    (
+                        "attach-1.json",
+                        {
+                            "pid": fg_pid,
+                            "procStart": fg_lstart,
+                            "gestureId": "g-1",
+                            "startedAtEpochMs": 1_700_000_001_000,
+                            "surface": "fleet",
+                        },
+                    )
+                ],
+            )
+            write_worker("idle", 1_700_000_002_000)
+
+            ps_output = f"  {fg_pid}     1 {fg_lstart}    16/128 S+   2.1.341\n"
+            fake_stats = {
+                "/dev/ttys128": mock.Mock(
+                    st_mode=stat_mod.S_IFCHR | 0o620,
+                    st_rdev=os.makedev(16, 128),
+                ),
+            }
+            snapshot = parse_process_snapshot(ps_output, stat_fn=fake_stats.__getitem__)
+            pane = PaneActivity(
+                pane_id="%197",
+                current_command="2.1.341",
+                target="0:@51.%197",
+                pane_tty="/dev/ttys128",
+                socket_path="/tmp/sock",
+                server_pid="9",
+            )
+            env = {"CLAUDE_CONFIG_DIR": str(config_dir)}
+            adapter = InMemoryActivityAdapter([pane], environment=env)
+            adapter.captured_panes["%197"] = "──────── Cache Task ────────\n❯ \n"
+            activity = AgentActivity(
+                adapter=adapter,
+                environment=env,
+                process_exists=lambda pid: pid in alive_pids,
+                process_tty=lambda pid: "ttys128" if pid == fg_pid else "ttys132",
+                process_matches=lambda proc, _p: proc.get("pid") == fg_pid,
+            )
+
+            # Reconcile 1 binds idle job B; Reconcile 2 populates _idle_resolve_cache.
+            self.assertTrue(activity.reconcile(process_snapshot=snapshot).changed)
+            self.assertFalse(activity.reconcile(process_snapshot=snapshot).changed)
+            self.assertIn("%197", activity._idle_resolve_cache)
+
+            # Reconcile 3 (within 15s, no change) hits idle cache without calling capture_pane.
+            with mock.patch.object(adapter, "capture_pane", wraps=adapter.capture_pane) as cap_spy:
+                r_hit = activity.reconcile(process_snapshot=snapshot)
+                self.assertFalse(r_hit.changed)
+                self.assertFalse(r_hit.busy)
+                cap_spy.assert_not_called()
+
+            # Worker turns busy -> immediately busts 15s idle cache!
+            write_worker("busy", 1_700_000_003_000)
+            r_busy = activity.reconcile(process_snapshot=snapshot)
+            self.assertTrue(r_busy.changed)
+            self.assertTrue(r_busy.busy)
+            self.assertEqual(adapter.read("%197").marker, "2.1.341")
+
+            # Back to idle and re-cached; then detach immediately busts 15s idle cache!
+            write_worker("idle", 1_700_000_004_000)
+            self.assertTrue(activity.reconcile(process_snapshot=snapshot).changed)
+            self.assertFalse(activity.reconcile(process_snapshot=snapshot).changed)
+            self.assertIn("%197", activity._idle_resolve_cache)
+
+            (config_dir / "daemon" / "attach-journal" / "attach-1.json").unlink()
+            r_detach = activity.reconcile(process_snapshot=snapshot)
+            self.assertTrue(r_detach.changed)
+            self.assertNotIn("claude_bg", json.loads(adapter.read("%197").record))
+
+            # Interactive idle cached; re-attaching immediately busts 15s idle cache!
+            self.assertFalse(activity.reconcile(process_snapshot=snapshot).changed)
+            self.assertIn("%197", activity._idle_resolve_cache)
+            write_worker("waiting", 1_700_000_005_000)
+            (config_dir / "daemon" / "attach-journal" / "attach-2.json").write_text(
+                json.dumps(
+                    {
+                        "pid": fg_pid,
+                        "procStart": fg_lstart,
+                        "gestureId": "g-2",
+                        "startedAtEpochMs": 1_700_000_005_000,
+                        "surface": "fleet",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r_reattach = activity.reconcile(process_snapshot=snapshot)
+            self.assertTrue(r_reattach.changed)
+            self.assertTrue(r_reattach.busy)
+            self.assertEqual(adapter.read("%197").waiting_marker, "2.1.341")
+
+    def test_claude_bg_stale_session_end_rejected_and_identity_preserved(self) -> None:
+        fg_pid = 22636
+        fg_start = "Thu Dec 10 13:06:32 2026"
+        bound_record = json.dumps(
+            {
+                "version": 1,
+                "revision": "rev-b",
+                "generation": "gen-b",
+                "owner": "2.1.341",
+                "reported": "busy",
+                "updated_at": 1_700_000_003_000,
+                "pane": {
+                    "id": "%197",
+                    "tty": "/dev/ttys128",
+                    "socket": "/private/tmp/tmux-501/default",
+                    "server_pid": "1001",
+                },
+                "process": {"pid": fg_pid, "started_at": fg_start},
+                "claude_bg": {
+                    "job_id": "bbbb2222",
+                    "gesture_id": "gesture-B",
+                    "fg_pid": fg_pid,
+                    "fg_proc_start": fg_start,
+                    "session_id": "bbbb2222-0000-0000-0000-000000000002",
+                    "worker_pid": 26002,
+                    "match_source": "divider_title",
+                    "transcript_path": "/tmp/b.jsonl",
+                    "name": "Task Beta",
+                    "cwd": "/tmp/repo",
+                },
+            },
+            separators=(",", ":"),
+        )
+        pane = PaneActivity(
+            pane_id="%197",
+            current_command="2.1.341",
+            target="0:@51.%197",
+            pane_tty="/dev/ttys128",
+            socket_path="/private/tmp/tmux-501/default",
+            server_pid="1001",
+            marker="2.1.341",
+            reporter="2.1.341",
+            marker_updated_at="1700000003000",
+            record=bound_record,
+        )
+        fg_alive = {"value": True}
+        adapter = InMemoryActivityAdapter([pane])
+        activity = AgentActivity(
+            adapter=adapter,
+            process_exists=lambda pid: pid == fg_pid and fg_alive["value"],
+            process_matches=lambda proc, _p: proc.get("pid") == fg_pid,
+        )
+
+        # Stale SessionEnd from old job A is rejected and leaves job B intact.
+        res = activity.report(
+            "%197",
+            "idle",
+            {
+                "hook_event_name": "SessionEnd",
+                "session_id": "aaaa1111-0000-0000-0000-000000000001",
+            },
+            owner="claude",
+            now_ms=1_700_000_004_000,
+        )
+        self.assertFalse(res.accepted)
+        self.assertFalse(res.changed)
+        self.assertEqual(res.state, "busy")
+        self.assertEqual(adapter.read("%197").marker, "2.1.341")
+        self.assertEqual(
+            json.loads(adapter.read("%197").record)["claude_bg"]["job_id"],
+            "bbbb2222",
+        )
+
+        # _sync_identity_from_report must not clear foreground pane identity while
+        # fg_pid is alive OR when session_id does not match the bound bg session.
+        with mock.patch("agent_identity.clear_pane_identity") as clear_mock:
+            activity._sync_identity_from_report(
+                pane,
+                {"session_id": "bbbb2222-0000-0000-0000-000000000002"},
+                owner="claude",
+                event_name="SessionEnd",
+            )
+            clear_mock.assert_not_called()
+
+            fg_alive["value"] = False
+            activity._sync_identity_from_report(
+                pane,
+                {"session_id": "aaaa1111-0000-0000-0000-000000000001"},
+                owner="claude",
+                event_name="SessionEnd",
+            )
+            clear_mock.assert_not_called()
+
+    def test_shared_lock_uses_socket_path_and_tmux_adapter_capture_and_identity_sync(self) -> None:
+        from agent_activity import TmuxActivityAdapter
+
+        pane = PaneActivity(
+            pane_id="%7",
+            current_command="claude",
+            target="0:@1.%7",
+            pane_tty="/dev/ttys007",
+            socket_path="/private/tmp/tmux-501/default",
+            server_pid="1001",
+        )
+        adapter = InMemoryActivityAdapter([pane], socket_name="different-alias")
+        activity = AgentActivity(
+            adapter=adapter,
+            process_identity=lambda _p: {"pid": 123, "started_at": "Thu Dec 10 13:00:00 2026"},
+            process_matches=lambda proc, _p: proc.get("pid") == 123,
+        )
+
+        lock_sockets: list[str | None] = []
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def spy_lock(socket_name, pane_id, environment=None):
+            lock_sockets.append(socket_name)
+            yield
+
+        with mock.patch("agent_activity.pane_activity_lock", side_effect=spy_lock):
+            activity.report("%7", "busy", {"hook_event_name": "UserPromptSubmit"}, owner="claude")
+            activity.clear("%7")
+        self.assertEqual(
+            lock_sockets,
+            ["/private/tmp/tmux-501/default", "/private/tmp/tmux-501/default"],
+        )
+
+        # TmuxActivityAdapter.capture_pane runs capture-pane and swallows ActivityReadError.
+        calls: list[tuple[object, ...]] = []
+
+        def fake_runner(socket_name, *args):
+            calls.append((socket_name, *args))
+            if args[:3] == ("capture-pane", "-p", "-t"):
+                if args[3] == "%7":
+                    return subprocess.CompletedProcess(args, 0, "──── Task X ────\n❯ \n", "")
+                return subprocess.CompletedProcess(args, 1, "", "can't find pane")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        tmux_adapter = TmuxActivityAdapter(socket_name="s", runner=fake_runner, environment={})
+        self.assertEqual(tmux_adapter.capture_pane("%7"), "──── Task X ────\n❯ \n")
+        self.assertEqual(tmux_adapter.capture_pane("%999"), "")
+        self.assertIn(("s", "capture-pane", "-p", "-t", "%7"), calls)
+
+    def test_claude_bg_lazy_pane_title_and_identity_sync_on_tmux_adapter(self) -> None:
+        from agent_activity import ACTIVITY_FIELD_SEPARATOR, TmuxActivityAdapter
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            config_dir = Path(raw_tmp) / ".claude"
+            fg_pid = 22636
+            worker_pid = 26906
+            fg_start = "Thu Dec 10 13:06:32 2026"
+            job_id = "5058f58b"
+            sid = "5058f58b-1111-2222-3333-444444444444"
+            tpath = str(config_dir / "projects" / "repo" / f"{sid}.jsonl")
+            alive_pids = {fg_pid, worker_pid}
+            self._write_claude_bg_fixture(
+                config_dir,
+                interactive_sessions=[
+                    {
+                        "pid": fg_pid,
+                        "procStart": fg_start,
+                        "sessionId": "fg-1",
+                        "tmux": "0:@51.%197",
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_000_000,
+                    }
+                ],
+                bg_workers=[
+                    {
+                        "pid": worker_pid,
+                        "procStart": fg_start,
+                        "kind": "bg",
+                        "jobId": job_id,
+                        "sessionId": sid,
+                        "version": "2.1.341",
+                        "status": "busy",
+                        "statusUpdatedAt": 1_700_000_002_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Title Matched Task",
+                        "cwd": "/tmp/repo",
+                    }
+                ],
+                jobs={
+                    job_id: {
+                        "state": "working",
+                        "sessionId": sid,
+                        "name": "Title Matched Task",
+                        "cwd": "/tmp/repo",
+                        "linkScanPath": tpath,
+                    }
+                },
+            )
+
+            options: dict[str, str] = {}
+            title_calls: list[str] = []
+            capture_calls: list[str] = []
+
+            def pane_row() -> str:
+                return ACTIVITY_FIELD_SEPARATOR.join(
+                    (
+                        "%197",
+                        "2.1.341",
+                        "0:@51.%197",
+                        "/dev/ttys128",
+                        "/private/tmp/tmux-501/default",
+                        "1001",
+                        "20001",
+                        options.get("@tmux-window-wrap-activity", ""),
+                        options.get("@tmux-window-wrap-activity-reporter", ""),
+                        options.get("@tmux-window-wrap-activity-updated-at", ""),
+                        options.get("@tmux-window-wrap-activity-record", ""),
+                    )
+                )
+
+            def fake_runner(_sock, *args):
+                if args and args[0] == "list-panes":
+                    line = ACTIVITY_FIELD_SEPARATOR.join(
+                        ("owner", "1", pane_row(), "claude", options.get("@tmux-window-wrap-activity-waiting", ""))
+                    )
+                    return subprocess.CompletedProcess(args, 0, line + "\n", "")
+                if args[:3] == ("display-message", "-p", "-t") and len(args) == 5:
+                    if args[4] == "#{pane_title}":
+                        title_calls.append(args[3])
+                        return subprocess.CompletedProcess(args, 0, "✳ Title Matched Task\n", "")
+                    row = pane_row() + ACTIVITY_FIELD_SEPARATOR + options.get("@tmux-window-wrap-activity-waiting", "")
+                    return subprocess.CompletedProcess(args, 0, row + "\n", "")
+                if args[:3] == ("capture-pane", "-p", "-t"):
+                    capture_calls.append(args[3])
+                    # No divider/footer -> relies on lazy read_pane_title!
+                    return subprocess.CompletedProcess(args, 0, "blank modal\n", "")
+                if args[:2] == ("set-option", "-p"):
+                    if args[2] == "-u":
+                        options.pop(args[5], None)
+                    else:
+                        options[args[4]] = args[5]
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                if args and args[0] in {"set-environment", "list-clients", "refresh-client"}:
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                return subprocess.CompletedProcess(args, 1, "", f"unexpected: {args}")
+
+            env = {"CLAUDE_CONFIG_DIR": str(config_dir)}
+            adapter = TmuxActivityAdapter(socket_name="alias", runner=fake_runner, environment=env)
+            activity = AgentActivity(
+                adapter=adapter,
+                environment=env,
+                process_exists=lambda pid: pid in alive_pids,
+                process_tty=lambda pid: "ttys128" if pid == fg_pid else "ttys132",
+                process_matches=lambda proc, _p: proc.get("pid") == fg_pid,
+            )
+
+            # Unattached: neither read_pane_title nor capture_pane is called.
+            with mock.patch.object(activity, "_sync_identity_from_report") as sync_mock:
+                res_unattached = activity.reconcile()
+                self.assertFalse(res_unattached.changed)
+                self.assertEqual(title_calls, [])
+                self.assertEqual(capture_calls, [])
+                sync_mock.assert_not_called()
+
+            # Attach -> lazy read_pane_title resolves binding, repairs in 1 tick, and syncs identity!
+            (config_dir / "daemon" / "attach-journal" / "attach-1.json").write_text(
+                json.dumps(
+                    {
+                        "pid": fg_pid,
+                        "procStart": fg_start,
+                        "gestureId": "g-1",
+                        "startedAtEpochMs": 1_700_000_001_000,
+                        "surface": "fleet",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(activity, "_sync_identity_from_report") as sync_mock:
+                res_attached = activity.reconcile()
+                self.assertTrue(res_attached.changed)
+                self.assertTrue(res_attached.busy)
+                self.assertGreaterEqual(len(title_calls), 1)
+                self.assertEqual(options.get("@tmux-window-wrap-activity"), "2.1.341")
+                sync_mock.assert_called_once()
+                _pane_arg, payload_arg = sync_mock.call_args.args
+                self.assertEqual(payload_arg["session_id"], sid)
+                self.assertEqual(payload_arg["transcript_path"], tpath)
+                self.assertEqual(sync_mock.call_args.kwargs.get("owner"), "claude")
+
+            # Next tick with same job -> does NOT re-sync identity.
+            with mock.patch.object(activity, "_sync_identity_from_report") as sync_mock:
+                res_steady = activity.reconcile()
+                self.assertFalse(res_steady.changed)
+                sync_mock.assert_not_called()
+
+    def test_claude_bg_direct_attach_without_foreground_session_json(self) -> None:
+        import stat as stat_mod
+        from agent_activity import parse_process_snapshot
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            config_dir = Path(raw_tmp) / ".claude"
+            attach_pid = 33101
+            worker_pid = 26906
+            attach_lstart_local = "Thu Dec 10 13:15:00 2026"
+            attach_lstart_utc = "Thu Dec 10 05:15:00 2026"
+            job_id = "5058f58b"
+            sid = "5058f58b-1111-2222-3333-444444444444"
+            alive_pids = {attach_pid, worker_pid}
+
+            # Intentionally NO foreground interactive sessions/<attach_pid>.json!
+            self._write_claude_bg_fixture(
+                config_dir,
+                interactive_sessions=[],
+                bg_workers=[
+                    {
+                        "pid": worker_pid,
+                        "procStart": attach_lstart_utc,
+                        "kind": "bg",
+                        "jobId": job_id,
+                        "sessionId": sid,
+                        "version": "2.1.341",
+                        "status": "busy",
+                        "statusUpdatedAt": 1_700_000_002_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Direct Attach Task",
+                        "cwd": "/tmp/repo",
+                    }
+                ],
+                attaches=[
+                    (
+                        "attach-direct.json",
+                        {
+                            "pid": attach_pid,
+                            "procStart": attach_lstart_utc,
+                            "gestureId": "g-direct-1",
+                            "startedAtEpochMs": 1_700_000_001_000,
+                            "surface": "attach",
+                        },
+                    )
+                ],
+            )
+            self.assertFalse((config_dir / "sessions" / f"{attach_pid}.json").exists())
+
+            ps_output = "\n".join(
+                (
+                    f"  {attach_pid}     1 {attach_lstart_local}    16/140 S+   2.1.341",
+                    f"  {worker_pid}     1 {attach_lstart_local}    16/141 S    2.1.341",
+                )
+            )
+            fake_stats = {
+                "/dev/ttys140": mock.Mock(
+                    st_mode=stat_mod.S_IFCHR | 0o620,
+                    st_rdev=os.makedev(16, 140),
+                ),
+            }
+            snapshot = parse_process_snapshot(ps_output, stat_fn=fake_stats.__getitem__)
+
+            pane = PaneActivity(
+                pane_id="%210",
+                current_command="2.1.341",
+                target="0:@60.%210",
+                pane_tty="/dev/ttys140",
+                socket_path="/private/tmp/tmux-501/default",
+                server_pid="1001",
+                pane_title="Alfheim.local",
+            )
+            env = {"CLAUDE_CONFIG_DIR": str(config_dir)}
+            adapter = InMemoryActivityAdapter([pane], environment=env)
+            adapter.captured_panes["%210"] = "──────── Direct Attach Task ────────\n❯ \n"
+            activity = AgentActivity(
+                adapter=adapter,
+                environment=env,
+                process_exists=lambda pid: pid in alive_pids,
+                process_tty=lambda pid: "ttys140" if pid == attach_pid else "ttys141",
+                process_matches=lambda proc, p: (
+                    proc.get("pid") == attach_pid and p.pane_tty == "/dev/ttys140"
+                ),
+            )
+
+            res = activity.reconcile(process_snapshot=snapshot)
+            self.assertTrue(res.changed)
+            self.assertTrue(res.busy)
+            stored = adapter.read("%210")
+            self.assertEqual(stored.marker, "2.1.341")
+            self.assertEqual(stored.waiting_marker, "")
+            rec = json.loads(stored.record)
+            self.assertEqual(rec["process"]["pid"], attach_pid)
+            self.assertEqual(rec["claude_bg"]["job_id"], job_id)
+            self.assertEqual(rec["claude_bg"]["fg_pid"], attach_pid)
+
+            # Worker transitions idle -> cached; detaching direct attach busts cache and clears.
+            self._write_claude_bg_fixture(
+                config_dir,
+                bg_workers=[
+                    {
+                        "pid": worker_pid,
+                        "procStart": attach_lstart_utc,
+                        "kind": "bg",
+                        "jobId": job_id,
+                        "sessionId": sid,
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_003_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Direct Attach Task",
+                        "cwd": "/tmp/repo",
+                    }
+                ],
+            )
+            self.assertTrue(activity.reconcile(process_snapshot=snapshot).changed)
+            self.assertFalse(activity.reconcile(process_snapshot=snapshot).changed)
+            self.assertIn("%210", activity._idle_resolve_cache)
+
+            (config_dir / "daemon" / "attach-journal" / "attach-direct.json").unlink()
+            detached = activity.reconcile(process_snapshot=snapshot)
+            self.assertTrue(detached.changed)
+            self.assertFalse(detached.busy)
+            self.assertNotIn("claude_bg", json.loads(adapter.read("%210").record))
+
+    def test_claude_bg_switch_to_ambiguous_duplicate_name_clears_badge_and_reports_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            config_dir = Path(raw_tmp) / ".claude"
+            fg_pid = 22636
+            fg_start = "Thu Dec 10 05:06:32 2026"
+            alive_pids = {fg_pid, 26001, 26002, 26003}
+            self._write_claude_bg_fixture(
+                config_dir,
+                interactive_sessions=[
+                    {
+                        "pid": fg_pid,
+                        "procStart": fg_start,
+                        "sessionId": "fg-session-0001",
+                        "tmux": "0:@51.%197",
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_000_000,
+                    }
+                ],
+                bg_workers=[
+                    {
+                        "pid": 26001,
+                        "procStart": fg_start,
+                        "kind": "bg",
+                        "jobId": "aaaa1111",
+                        "sessionId": "aaaa1111-0000-0000-0000-000000000001",
+                        "version": "2.1.341",
+                        "status": "waiting",
+                        "statusUpdatedAt": 1_700_000_002_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Unique Job A",
+                        "cwd": "/tmp/repo",
+                    },
+                    {
+                        "pid": 26002,
+                        "procStart": fg_start,
+                        "kind": "bg",
+                        "jobId": "bbbb2222",
+                        "sessionId": "bbbb2222-0000-0000-0000-000000000002",
+                        "version": "2.1.341",
+                        "status": "busy",
+                        "statusUpdatedAt": 1_700_000_003_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Duplicate Task",
+                        "cwd": "/tmp/repo",
+                    },
+                    {
+                        "pid": 26003,
+                        "procStart": fg_start,
+                        "kind": "bg",
+                        "jobId": "cccc3333",
+                        "sessionId": "cccc3333-0000-0000-0000-000000000003",
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_003_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Duplicate Task",
+                        "cwd": "/tmp/repo",
+                    },
+                ],
+                attaches=[
+                    (
+                        "attach-a.json",
+                        {
+                            "pid": fg_pid,
+                            "procStart": fg_start,
+                            "gestureId": "gesture-A",
+                            "startedAtEpochMs": 1_700_000_001_000,
+                            "surface": "fleet",
+                        },
+                    )
+                ],
+            )
+            pane = PaneActivity(
+                pane_id="%197",
+                current_command="2.1.341",
+                target="0:@51.%197",
+                pane_tty="/dev/ttys128",
+                socket_path="/private/tmp/tmux-501/default",
+                server_pid="1001",
+            )
+            env = {"CLAUDE_CONFIG_DIR": str(config_dir)}
+            adapter = InMemoryActivityAdapter([pane], environment=env)
+            adapter.captured_panes["%197"] = "──────── Unique Job A ────────\n❯ \n"
+            activity = AgentActivity(
+                adapter=adapter,
+                environment=env,
+                process_exists=lambda pid: pid in alive_pids,
+                process_tty=lambda pid: "ttys128" if pid == fg_pid else "ttys132",
+                process_matches=lambda proc, _p: proc.get("pid") == fg_pid,
+            )
+
+            # Bind Job A (busy + waiting).
+            r_a = activity.reconcile()
+            self.assertTrue(r_a.changed)
+            self.assertTrue(r_a.busy)
+            self.assertEqual(adapter.read("%197").marker, "2.1.341")
+            self.assertEqual(adapter.read("%197").waiting_marker, "2.1.341")
+
+            # Switch to new gestureId pointing at duplicate-named worker (still attached!).
+            (config_dir / "daemon" / "attach-journal" / "attach-a.json").unlink()
+            (config_dir / "daemon" / "attach-journal" / "attach-dup.json").write_text(
+                json.dumps(
+                    {
+                        "pid": fg_pid,
+                        "procStart": fg_start,
+                        "gestureId": "gesture-dup",
+                        "startedAtEpochMs": 1_700_000_005_000,
+                        "surface": "fleet",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            adapter.captured_panes["%197"] = "──────── Duplicate Task ────────\n❯ \n"
+
+            # Reconcile clears stale A badge and strips stale claude_bg without spinning,
+            # while inspect() reports state="unknown" ("claude_bg_unconfirmed"), NEVER "idle".
+            r_dup = activity.reconcile()
+            self.assertTrue(r_dup.changed)
+            self.assertFalse(r_dup.busy)
+            p_dup = adapter.read("%197")
+            self.assertEqual(p_dup.marker, "")
+            self.assertEqual(p_dup.waiting_marker, "")
+            rec_dup = json.loads(p_dup.record)
+            self.assertNotIn("claude_bg", rec_dup)
+            self.assertEqual(rec_dup["observed"]["reason"], "claude_bg_unconfirmed")
+
+            insp = activity.inspect("%197")
+            self.assertEqual(insp.state, "unknown")
+            self.assertFalse(insp.waiting)
+            self.assertEqual(insp.reason, "claude_bg_unconfirmed")
+            self.assertEqual(insp.evidence, "gesture-dup")
+            self.assertFalse(insp.repairable)
+
+            # Steady reconcile does not rewrite or spin.
+            r_dup_steady = activity.reconcile()
+            self.assertFalse(r_dup_steady.changed)
+            self.assertFalse(r_dup_steady.busy)
+
+            # Once genuinely detached (attach-journal removed), inspect returns idle.
+            (config_dir / "daemon" / "attach-journal" / "attach-dup.json").unlink()
+            insp_detached = activity.inspect("%197")
+            self.assertEqual(insp_detached.state, "idle")
+
+    def test_claude_bg_live_worker_unreadable_json_returns_unknown_not_idle(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            config_dir = Path(raw_tmp) / ".claude"
+            fg_pid = 22636
+            worker_pid = 26906
+            fg_start = "Thu Dec 10 05:06:32 2026"
+            job_id = "5058f58b"
+            sid = "5058f58b-1111-2222-3333-444444444444"
+            alive_pids = {fg_pid, worker_pid}
+
+            self._write_claude_bg_fixture(
+                config_dir,
+                interactive_sessions=[
+                    {
+                        "pid": fg_pid,
+                        "procStart": fg_start,
+                        "sessionId": "fg-1",
+                        "tmux": "0:@51.%197",
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_000_000,
+                    }
+                ],
+                bg_workers=[
+                    {
+                        "pid": worker_pid,
+                        "procStart": fg_start,
+                        "kind": "bg",
+                        "jobId": job_id,
+                        "sessionId": sid,
+                        "version": "2.1.341",
+                        "status": "busy",
+                        "statusUpdatedAt": 1_700_000_002_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Live Unreadable Task",
+                        "cwd": "/tmp/repo",
+                    }
+                ],
+                attaches=[
+                    (
+                        "attach-1.json",
+                        {
+                            "pid": fg_pid,
+                            "procStart": fg_start,
+                            "gestureId": "g-live-1",
+                            "startedAtEpochMs": 1_700_000_001_000,
+                            "surface": "fleet",
+                        },
+                    )
+                ],
+                jobs={
+                    job_id: {
+                        "state": "working",
+                        "sessionId": sid,
+                        "name": "Live Unreadable Task",
+                        "cwd": "/tmp/repo",
+                    }
+                },
+            )
+            pane = PaneActivity(
+                pane_id="%197",
+                current_command="2.1.341",
+                target="0:@51.%197",
+                pane_tty="/dev/ttys128",
+                socket_path="/private/tmp/tmux-501/default",
+                server_pid="1001",
+            )
+            env = {"CLAUDE_CONFIG_DIR": str(config_dir)}
+            adapter = InMemoryActivityAdapter([pane], environment=env)
+            adapter.captured_panes["%197"] = "──────── Live Unreadable Task ────────\n❯ \n"
+            cli_fallback = mock.Mock(return_value=None)
+            activity = AgentActivity(
+                adapter=adapter,
+                environment=env,
+                process_exists=lambda pid: pid in alive_pids,
+                process_tty=lambda pid: "ttys128" if pid == fg_pid else "ttys132",
+                process_matches=lambda proc, _p: proc.get("pid") == fg_pid,
+                claude_bg_cli_fallback=cli_fallback,
+            )
+
+            # Bind while worker JSON is readable -> busy.
+            r1 = activity.reconcile()
+            self.assertTrue(r1.changed)
+            self.assertTrue(r1.busy)
+            self.assertEqual(adapter.read("%197").marker, "2.1.341")
+
+            # Truncate sessions/<worker_pid>.json mid-write while worker_pid is STILL ALIVE.
+            (config_dir / "sessions" / f"{worker_pid}.json").write_text(
+                "{partial", encoding="utf-8"
+            )
+            insp = activity.inspect("%197")
+            self.assertEqual(insp.state, "unknown")
+            self.assertFalse(insp.waiting)
+            self.assertEqual(insp.reason, "claude_bg_worker_unreadable")
+            self.assertFalse(insp.repairable)
+
+            # Reconcile must NOT repair to idle or clear the busy marker!
+            r_unreadable = activity.reconcile()
+            self.assertFalse(r_unreadable.changed)
+            self.assertTrue(r_unreadable.busy)
+            self.assertEqual(adapter.read("%197").marker, "2.1.341")
+
+    def test_claude_bg_multi_server_target_collision_isolated_by_tty(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            config_dir = Path(raw_tmp) / ".claude"
+            fg_start = "Thu Dec 10 05:06:32 2026"
+            alive_pids = {31001, 32002, 26001, 26002}
+            self._write_claude_bg_fixture(
+                config_dir,
+                interactive_sessions=[
+                    {
+                        "pid": 31001,
+                        "procStart": fg_start,
+                        "sessionId": "fg-srv1",
+                        "tmux": "0:@0.%0",
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_000_000,
+                    },
+                    {
+                        "pid": 32002,
+                        "procStart": fg_start,
+                        "sessionId": "fg-srv2",
+                        "tmux": "0:@0.%0",
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_001_000,
+                    },
+                ],
+                bg_workers=[
+                    {
+                        "pid": 26001,
+                        "procStart": fg_start,
+                        "kind": "bg",
+                        "jobId": "aaaa1111",
+                        "sessionId": "aaaa1111-0000-0000-0000-000000000001",
+                        "version": "2.1.341",
+                        "status": "busy",
+                        "statusUpdatedAt": 1_700_000_002_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Server One Task",
+                        "cwd": "/tmp/repo1",
+                    },
+                    {
+                        "pid": 26002,
+                        "procStart": fg_start,
+                        "kind": "bg",
+                        "jobId": "bbbb2222",
+                        "sessionId": "bbbb2222-0000-0000-0000-000000000002",
+                        "version": "2.1.341",
+                        "status": "waiting",
+                        "statusUpdatedAt": 1_700_000_003_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Server Two Task",
+                        "cwd": "/tmp/repo2",
+                    },
+                ],
+                attaches=[
+                    (
+                        "attach-srv1.json",
+                        {
+                            "pid": 31001,
+                            "procStart": fg_start,
+                            "gestureId": "g-srv1",
+                            "startedAtEpochMs": 1_700_000_001_000,
+                            "surface": "fleet",
+                        },
+                    ),
+                    (
+                        "attach-srv2.json",
+                        {
+                            "pid": 32002,
+                            "procStart": fg_start,
+                            "gestureId": "g-srv2",
+                            "startedAtEpochMs": 1_700_000_002_000,
+                            "surface": "fleet",
+                        },
+                    ),
+                ],
+            )
+            env = {"CLAUDE_CONFIG_DIR": str(config_dir)}
+            ttys = {31001: "ttys001", 32002: "ttys002", 26001: "ttys131", 26002: "ttys132"}
+
+            pane_srv1 = PaneActivity(
+                pane_id="%0",
+                current_command="2.1.341",
+                target="0:@0.%0",
+                pane_tty="/dev/ttys001",
+                socket_path="/tmp/tmux-srv1",
+                server_pid="101",
+            )
+            pane_srv2 = PaneActivity(
+                pane_id="%0",
+                current_command="2.1.341",
+                target="0:@0.%0",
+                pane_tty="/dev/ttys002",
+                socket_path="/tmp/tmux-srv2",
+                server_pid="202",
+            )
+            pane_srv3 = PaneActivity(
+                pane_id="%0",
+                current_command="2.1.341",
+                target="0:@0.%0",
+                pane_tty="/dev/ttys003",
+                socket_path="/tmp/tmux-srv3",
+                server_pid="303",
+            )
+
+            adapter1 = InMemoryActivityAdapter([pane_srv1], socket_name="srv1", environment=env)
+            adapter1.captured_panes["%0"] = "──────── Server One Task ────────\n❯ \n"
+            activity1 = AgentActivity(
+                adapter=adapter1,
+                environment=env,
+                process_exists=lambda pid: pid in alive_pids,
+                process_tty=lambda pid: ttys.get(pid, ""),
+                process_matches=lambda proc, p: proc.get("pid") == 31001 and p.pane_tty == "/dev/ttys001",
+            )
+
+            adapter2 = InMemoryActivityAdapter([pane_srv2], socket_name="srv2", environment=env)
+            adapter2.captured_panes["%0"] = "──────── Server Two Task ────────\n❯ \n"
+            activity2 = AgentActivity(
+                adapter=adapter2,
+                environment=env,
+                process_exists=lambda pid: pid in alive_pids,
+                process_tty=lambda pid: ttys.get(pid, ""),
+                process_matches=lambda proc, p: proc.get("pid") == 32002 and p.pane_tty == "/dev/ttys002",
+            )
+
+            adapter3 = InMemoryActivityAdapter([pane_srv3], socket_name="srv3", environment=env)
+            adapter3.captured_panes["%0"] = "──────── Server One Task ────────\n❯ \n"
+            activity3 = AgentActivity(
+                adapter=adapter3,
+                environment=env,
+                process_exists=lambda pid: pid in alive_pids,
+                process_tty=lambda pid: ttys.get(pid, ""),
+                process_matches=lambda _proc, _p: False,
+            )
+
+            r1 = activity1.reconcile()
+            r2 = activity2.reconcile()
+            r3 = activity3.reconcile()
+
+            self.assertTrue(r1.changed)
+            self.assertEqual(adapter1.read("%0").marker, "2.1.341")
+            self.assertEqual(adapter1.read("%0").waiting_marker, "")
+            rec1 = json.loads(adapter1.read("%0").record)
+            self.assertEqual(rec1["process"]["pid"], 31001)
+            self.assertEqual(rec1["claude_bg"]["job_id"], "aaaa1111")
+
+            self.assertTrue(r2.changed)
+            self.assertEqual(adapter2.read("%0").marker, "2.1.341")
+            self.assertEqual(adapter2.read("%0").waiting_marker, "2.1.341")
+            rec2 = json.loads(adapter2.read("%0").record)
+            self.assertEqual(rec2["process"]["pid"], 32002)
+            self.assertEqual(rec2["claude_bg"]["job_id"], "bbbb2222")
+
+            # Unattached pane on a third server sharing 0:@0.%0 must not bind either attach.
+            self.assertFalse(r3.changed)
+            self.assertFalse(r3.busy)
+            self.assertEqual(adapter3.read("%0").marker, "")
+            self.assertEqual(adapter3.read("%0").record, "")
+
+    def test_claude_bg_unconfirmed_switch_immediately_neutralizes_stale_model_chip(self) -> None:
+        import shlex
+        from agent_activity import ACTIVITY_FIELD_SEPARATOR, TmuxActivityAdapter
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            root = Path(raw_tmp)
+            config_dir = root / ".claude"
+            fg_pid = 22636
+            fg_start = "Thu Dec 10 13:06:32 2026"
+            fg_sid = "fg-session-0001"
+            job_a = "aaaa1111"
+            sid_a = "aaaa1111-0000-0000-0000-000000000001"
+            cwd = str(root / "repo")
+            encoded_cwd = "".join(ch if ch.isalnum() else "-" for ch in cwd)
+            proj_dir = config_dir / "projects" / encoded_cwd
+            proj_dir.mkdir(parents=True, exist_ok=True)
+            # Job A uses kimi-k3 (chip "c/k3"); parked foreground uses claude-sonnet-4-5.
+            tpath_a = proj_dir / f"{sid_a}.jsonl"
+            tpath_a.write_text(
+                json.dumps({"type": "assistant", "message": {"model": "kimi-k3"}}) + "\n",
+                encoding="utf-8",
+            )
+            tpath_fg = proj_dir / f"{fg_sid}.jsonl"
+            tpath_fg.write_text(
+                json.dumps({"type": "assistant", "message": {"model": "claude-sonnet-4-5"}}) + "\n",
+                encoding="utf-8",
+            )
+
+            alive_pids = {fg_pid, 26001, 26002, 26003}
+            self._write_claude_bg_fixture(
+                config_dir,
+                interactive_sessions=[
+                    {
+                        "pid": fg_pid,
+                        "procStart": fg_start,
+                        "sessionId": fg_sid,
+                        "tmux": "0:@51.%197",
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_000_000,
+                        "cwd": cwd,
+                    }
+                ],
+                bg_workers=[
+                    {
+                        "pid": 26001,
+                        "procStart": fg_start,
+                        "kind": "bg",
+                        "jobId": job_a,
+                        "sessionId": sid_a,
+                        "version": "2.1.341",
+                        "status": "busy",
+                        "statusUpdatedAt": 1_700_000_002_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Unique Job A",
+                        "cwd": cwd,
+                    },
+                    {
+                        "pid": 26002,
+                        "procStart": fg_start,
+                        "kind": "bg",
+                        "jobId": "bbbb2222",
+                        "sessionId": "bbbb2222-0000-0000-0000-000000000002",
+                        "version": "2.1.341",
+                        "status": "busy",
+                        "statusUpdatedAt": 1_700_000_003_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Duplicate Task",
+                        "cwd": cwd,
+                    },
+                    {
+                        "pid": 26003,
+                        "procStart": fg_start,
+                        "kind": "bg",
+                        "jobId": "cccc3333",
+                        "sessionId": "cccc3333-0000-0000-0000-000000000003",
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_003_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Duplicate Task",
+                        "cwd": cwd,
+                    },
+                ],
+                attaches=[
+                    (
+                        "attach-a.json",
+                        {
+                            "pid": fg_pid,
+                            "procStart": fg_start,
+                            "gestureId": "gesture-A",
+                            "startedAtEpochMs": 1_700_000_001_000,
+                            "surface": "fleet",
+                        },
+                    )
+                ],
+                jobs={
+                    job_a: {
+                        "state": "working",
+                        "sessionId": sid_a,
+                        "name": "Unique Job A",
+                        "cwd": cwd,
+                        "linkScanPath": str(tpath_a),
+                    }
+                },
+            )
+
+            options: dict[str, str] = {}
+            captured_text = {"%197": "──────── Unique Job A ────────\n❯ \n"}
+
+            def pane_row() -> str:
+                return ACTIVITY_FIELD_SEPARATOR.join(
+                    (
+                        "%197",
+                        "2.1.341",
+                        "0:@51.%197",
+                        "/dev/ttys128",
+                        "/private/tmp/tmux-501/default",
+                        "1001",
+                        "20001",
+                        options.get("@tmux-window-wrap-activity", ""),
+                        options.get("@tmux-window-wrap-activity-reporter", ""),
+                        options.get("@tmux-window-wrap-activity-updated-at", ""),
+                        options.get("@tmux-window-wrap-activity-record", ""),
+                    )
+                )
+
+            def fake_tmux_runner(_sock, *args):
+                if args and args[0] == "list-panes":
+                    line = ACTIVITY_FIELD_SEPARATOR.join(
+                        ("owner", "1", pane_row(), "claude", options.get("@tmux-window-wrap-activity-waiting", ""))
+                    )
+                    return subprocess.CompletedProcess(args, 0, line + "\n", "")
+                if args[:3] == ("display-message", "-p", "-t") and len(args) == 5:
+                    if args[4] == "#{pane_title}":
+                        return subprocess.CompletedProcess(args, 0, "Alfheim.local\n", "")
+                    row = pane_row() + ACTIVITY_FIELD_SEPARATOR + options.get("@tmux-window-wrap-activity-waiting", "")
+                    return subprocess.CompletedProcess(args, 0, row + "\n", "")
+                if args[:3] == ("capture-pane", "-p", "-t"):
+                    return subprocess.CompletedProcess(args, 0, captured_text.get(args[3], ""), "")
+                if args[:2] == ("set-option", "-p"):
+                    if args[2] == "-u":
+                        options.pop(args[5], None)
+                    else:
+                        options[args[4]] = args[5]
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                if args and args[0] in {"set-environment", "list-clients", "refresh-client"}:
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                return subprocess.CompletedProcess(args, 1, "", f"unexpected: {args}")
+
+            def fake_identity_subprocess(cmd, **kwargs):
+                if cmd and cmd[0] == "ps":
+                    return subprocess.CompletedProcess(
+                        cmd, 0, f"  {fg_pid} S+ {fg_start}\n", ""
+                    )
+                if "display-message" in cmd:
+                    ident_row = ACTIVITY_FIELD_SEPARATOR.join(
+                        (
+                            "%197",
+                            "2.1.341",
+                            "/dev/ttys128",
+                            "/private/tmp/tmux-501/default",
+                            "1001",
+                            "20001",
+                            "0",
+                            options.get("@aipane-ident-owner", ""),
+                            options.get("@aipane-ident-chip", ""),
+                            options.get("@aipane-ident-record", ""),
+                        )
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, ident_row + "\n", "")
+                if "source-file" in cmd:
+                    for raw_line in (kwargs.get("input") or "").splitlines():
+                        parts = shlex.split(raw_line)
+                        if not parts or parts[0] != "set-option":
+                            continue
+                        if "-u" in parts:
+                            options.pop(parts[-1], None)
+                        else:
+                            options[parts[-2]] = parts[-1]
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return subprocess.CompletedProcess(cmd, 1, "", f"unexpected: {cmd}")
+
+            env = {
+                "HOME": str(root),
+                "CLAUDE_CONFIG_DIR": str(config_dir),
+                "XDG_RUNTIME_DIR": str(root),
+            }
+            adapter = TmuxActivityAdapter(socket_name="alias", runner=fake_tmux_runner, environment=env)
+            activity = AgentActivity(
+                adapter=adapter,
+                environment=env,
+                process_exists=lambda pid: pid in alive_pids,
+                process_tty=lambda pid: "ttys128" if pid == fg_pid else "ttys132",
+                process_matches=lambda proc, _p: proc.get("pid") == fg_pid,
+            )
+
+            with mock.patch("agent_identity.subprocess.run", side_effect=fake_identity_subprocess):
+                # 1. Bind Job A -> publishes Job A's model chip "c/k3".
+                r_a = activity.reconcile()
+                self.assertTrue(r_a.changed)
+                self.assertEqual(options.get("@tmux-window-wrap-activity"), "2.1.341")
+                self.assertEqual(options.get("@aipane-ident-chip"), "c/k3")
+                ident_a = json.loads(options["@aipane-ident-record"])
+                self.assertEqual(ident_a["session_id"], sid_a)
+                self.assertEqual(ident_a["model_id"], "kimi-k3")
+
+                # 2. Switch from A to ambiguous duplicate-named B/C (new gestureId).
+                (config_dir / "daemon" / "attach-journal" / "attach-a.json").unlink()
+                (config_dir / "daemon" / "attach-journal" / "attach-dup.json").write_text(
+                    json.dumps(
+                        {
+                            "pid": fg_pid,
+                            "procStart": fg_start,
+                            "gestureId": "gesture-dup",
+                            "startedAtEpochMs": 1_700_000_005_000,
+                            "surface": "fleet",
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                captured_text["%197"] = "──────── Duplicate Task ────────\n❯ \n"
+
+                r_dup = activity.reconcile()
+                self.assertTrue(r_dup.changed)
+                self.assertFalse(r_dup.busy)
+                self.assertEqual(options.get("@tmux-window-wrap-activity", ""), "")
+                self.assertEqual(options.get("@tmux-window-wrap-activity-waiting", ""), "")
+                # Same reconcile() pass immediately drops A's "c/k3" chip to neutral "c"
+                # and does NOT revert to parked foreground session's claude-sonnet-4-5!
+                self.assertEqual(options.get("@aipane-ident-chip"), "c")
+                self.assertEqual(options.get("@aipane-ident-owner"), "2.1.341")
+                ident_dup = json.loads(options["@aipane-ident-record"])
+                self.assertEqual(ident_dup["model_id"], "")
+                self.assertEqual(ident_dup["effort"], "")
+                self.assertEqual(ident_dup["session_id"], "")
+                self.assertEqual(ident_dup["source"], "claude_bg_unconfirmed")
+
+    def test_claude_bg_prior_persists_across_consecutive_reconciles_rejecting_stale_pane_title(self) -> None:
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            config_dir = Path(raw_tmp) / ".claude"
+            fg_pid = 22636
+            fg_start = "Thu Dec 10 05:06:32 2026"
+            alive_pids = {fg_pid, 26001, 26002}
+            self._write_claude_bg_fixture(
+                config_dir,
+                interactive_sessions=[
+                    {
+                        "pid": fg_pid,
+                        "procStart": fg_start,
+                        "sessionId": "fg-session-0001",
+                        "tmux": "0:@51.%197",
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_000_000,
+                    }
+                ],
+                bg_workers=[
+                    {
+                        "pid": 26001,
+                        "procStart": fg_start,
+                        "kind": "bg",
+                        "jobId": "aaaa1111",
+                        "sessionId": "aaaa1111-0000-0000-0000-000000000001",
+                        "version": "2.1.341",
+                        "status": "busy",
+                        "statusUpdatedAt": 1_700_000_002_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Unique Job A",
+                        "cwd": "/tmp/repo",
+                    },
+                    {
+                        "pid": 26002,
+                        "procStart": fg_start,
+                        "kind": "bg",
+                        "jobId": "bbbb2222",
+                        "sessionId": "bbbb2222-0000-0000-0000-000000000002",
+                        "version": "2.1.341",
+                        "status": "waiting",
+                        "statusUpdatedAt": 1_700_000_003_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Unique Job B",
+                        "cwd": "/tmp/repo",
+                    },
+                ],
+                attaches=[
+                    (
+                        "attach-a.json",
+                        {
+                            "pid": fg_pid,
+                            "procStart": fg_start,
+                            "gestureId": "g1",
+                            "startedAtEpochMs": 1_700_000_001_000,
+                            "surface": "fleet",
+                        },
+                    )
+                ],
+            )
+            pane = PaneActivity(
+                pane_id="%197",
+                current_command="2.1.341",
+                target="0:@51.%197",
+                pane_tty="/dev/ttys128",
+                socket_path="/private/tmp/tmux-501/default",
+                server_pid="1001",
+                pane_title="✳ Unique Job A",
+            )
+            env = {"CLAUDE_CONFIG_DIR": str(config_dir)}
+            adapter = InMemoryActivityAdapter([pane], environment=env)
+            adapter.captured_panes["%197"] = "──────── Unique Job A ────────\n❯ \n"
+            activity = AgentActivity(
+                adapter=adapter,
+                environment=env,
+                process_exists=lambda pid: pid in alive_pids,
+                process_tty=lambda pid: "ttys128" if pid == fg_pid else "ttys132",
+                process_matches=lambda proc, _p: proc.get("pid") == fg_pid,
+            )
+
+            # Bind A on g1.
+            self.assertTrue(activity.reconcile().changed)
+            self.assertEqual(adapter.read("%197").marker, "2.1.341")
+            self.assertEqual(json.loads(adapter.read("%197").record)["claude_bg"]["job_id"], "aaaa1111")
+
+            # Switch to B (g2), modal hides divider/footer while pane_title stays "✳ Unique Job A".
+            (config_dir / "daemon" / "attach-journal" / "attach-a.json").unlink()
+            (config_dir / "daemon" / "attach-journal" / "attach-b.json").write_text(
+                json.dumps(
+                    {
+                        "pid": fg_pid,
+                        "procStart": fg_start,
+                        "gestureId": "g2",
+                        "startedAtEpochMs": 1_700_000_005_000,
+                        "surface": "fleet",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            adapter.captured_panes["%197"] = "Allow tool execution? [y/n]\n"
+
+            # Tick 1: clears stale A, records claude_bg_prior, stays unknown/claude_bg_unconfirmed.
+            t1 = activity.reconcile()
+            self.assertTrue(t1.changed)
+            self.assertFalse(t1.busy)
+            self.assertEqual(adapter.read("%197").marker, "")
+            rec1 = json.loads(adapter.read("%197").record)
+            self.assertNotIn("claude_bg", rec1)
+            self.assertEqual(
+                rec1["claude_bg_prior"],
+                {"job_id": "aaaa1111", "name": "Unique Job A", "gesture_id": "g1"},
+            )
+            insp1 = activity.inspect("%197")
+            self.assertEqual(insp1.state, "unknown")
+            self.assertEqual(insp1.reason, "claude_bg_unconfirmed")
+
+            # Tick 2 & Tick 3: MUST still stay unknown/claude_bg_unconfirmed (NOT rebind A!).
+            t2 = activity.reconcile()
+            self.assertFalse(t2.changed)
+            self.assertFalse(t2.busy)
+            self.assertEqual(adapter.read("%197").marker, "")
+            insp2 = activity.inspect("%197")
+            self.assertEqual(insp2.state, "unknown")
+            self.assertEqual(insp2.reason, "claude_bg_unconfirmed")
+            self.assertNotIn("claude_bg", json.loads(adapter.read("%197").record))
+
+            # Once modal closes and Job B divider renders, binds B and clears claude_bg_prior.
+            adapter.captured_panes["%197"] = "──────── Unique Job B ────────\n❯ \n"
+            t_b = activity.reconcile()
+            self.assertTrue(t_b.changed)
+            self.assertTrue(t_b.busy)
+            rec_b = json.loads(adapter.read("%197").record)
+            self.assertEqual(rec_b["claude_bg"]["job_id"], "bbbb2222")
+            self.assertNotIn("claude_bg_prior", rec_b)
+            self.assertEqual(adapter.read("%197").waiting_marker, "2.1.341")
+
+    def test_claude_bg_first_time_attach_from_fleet_to_ambiguous_neutralizes_foreground_chip(self) -> None:
+        import shlex
+        from agent_activity import ACTIVITY_FIELD_SEPARATOR, TmuxActivityAdapter
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            root = Path(raw_tmp)
+            config_dir = root / ".claude"
+            fg_pid = 22636
+            fg_start = "Thu Dec 10 13:06:32 2026"
+            fg_sid = "fg-session-0001"
+            cwd = str(root / "repo")
+            encoded_cwd = "".join(ch if ch.isalnum() else "-" for ch in cwd)
+            proj_dir = config_dir / "projects" / encoded_cwd
+            proj_dir.mkdir(parents=True, exist_ok=True)
+            tpath_fg = proj_dir / f"{fg_sid}.jsonl"
+            tpath_fg.write_text(
+                json.dumps({"type": "assistant", "message": {"model": "qwen-4"}}) + "\n",
+                encoding="utf-8",
+            )
+
+            alive_pids = {fg_pid, 26002, 26003}
+            self._write_claude_bg_fixture(
+                config_dir,
+                interactive_sessions=[
+                    {
+                        "pid": fg_pid,
+                        "procStart": fg_start,
+                        "sessionId": fg_sid,
+                        "tmux": "0:@51.%197",
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_000_000,
+                        "cwd": cwd,
+                    }
+                ],
+                bg_workers=[
+                    {
+                        "pid": 26002,
+                        "procStart": fg_start,
+                        "kind": "bg",
+                        "jobId": "bbbb2222",
+                        "sessionId": "bbbb2222-0000-0000-0000-000000000002",
+                        "version": "2.1.341",
+                        "status": "busy",
+                        "statusUpdatedAt": 1_700_000_003_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Duplicate Task",
+                        "cwd": cwd,
+                    },
+                    {
+                        "pid": 26003,
+                        "procStart": fg_start,
+                        "kind": "bg",
+                        "jobId": "cccc3333",
+                        "sessionId": "cccc3333-0000-0000-0000-000000000003",
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_003_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Duplicate Task",
+                        "cwd": cwd,
+                    },
+                ],
+                attaches=[
+                    (
+                        "attach-dup.json",
+                        {
+                            "pid": fg_pid,
+                            "procStart": fg_start,
+                            "gestureId": "g-dup-first",
+                            "startedAtEpochMs": 1_700_000_005_000,
+                            "surface": "fleet",
+                        },
+                    )
+                ],
+            )
+
+            import agent_identity
+
+            fg_ident = agent_identity.build_pane_identity(
+                harness="claude",
+                owner="2.1.341",
+                model_id="qwen-4",
+                source="claude_transcript",
+                session_id=fg_sid,
+                pane_id="%197",
+                pane_tty="/dev/ttys128",
+                socket_path="/private/tmp/tmux-501/default",
+                server_pid="1001",
+                process_pid=fg_pid,
+                process_started_at=fg_start,
+            )
+            assert fg_ident is not None
+            options: dict[str, str] = {
+                "@aipane-ident-owner": "2.1.341",
+                "@aipane-ident-chip": fg_ident.chip,
+                "@aipane-ident-record": fg_ident.to_record_json(),
+            }
+            self.assertEqual(options["@aipane-ident-chip"], "c/qwen4")
+
+            def pane_row() -> str:
+                return ACTIVITY_FIELD_SEPARATOR.join(
+                    (
+                        "%197",
+                        "2.1.341",
+                        "0:@51.%197",
+                        "/dev/ttys128",
+                        "/private/tmp/tmux-501/default",
+                        "1001",
+                        "20001",
+                        options.get("@tmux-window-wrap-activity", ""),
+                        options.get("@tmux-window-wrap-activity-reporter", ""),
+                        options.get("@tmux-window-wrap-activity-updated-at", ""),
+                        options.get("@tmux-window-wrap-activity-record", ""),
+                    )
+                )
+
+            def fake_tmux_runner(_sock, *args):
+                if args and args[0] == "list-panes":
+                    line = ACTIVITY_FIELD_SEPARATOR.join(
+                        ("owner", "1", pane_row(), "claude", options.get("@tmux-window-wrap-activity-waiting", ""))
+                    )
+                    return subprocess.CompletedProcess(args, 0, line + "\n", "")
+                if args[:3] == ("display-message", "-p", "-t") and len(args) == 5:
+                    if args[4] == "#{pane_title}":
+                        return subprocess.CompletedProcess(args, 0, "Alfheim.local\n", "")
+                    row = pane_row() + ACTIVITY_FIELD_SEPARATOR + options.get("@tmux-window-wrap-activity-waiting", "")
+                    return subprocess.CompletedProcess(args, 0, row + "\n", "")
+                if args[:3] == ("capture-pane", "-p", "-t"):
+                    return subprocess.CompletedProcess(args, 0, "──────── Duplicate Task ────────\n❯ \n", "")
+                if args[:2] == ("set-option", "-p"):
+                    if args[2] == "-u":
+                        options.pop(args[5], None)
+                    else:
+                        options[args[4]] = args[5]
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                if args and args[0] in {"set-environment", "list-clients", "refresh-client"}:
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                return subprocess.CompletedProcess(args, 1, "", f"unexpected: {args}")
+
+            def fake_identity_subprocess(cmd, **kwargs):
+                if cmd and cmd[0] == "ps":
+                    return subprocess.CompletedProcess(cmd, 0, f"  {fg_pid} S+ {fg_start}\n", "")
+                if "display-message" in cmd:
+                    ident_row = ACTIVITY_FIELD_SEPARATOR.join(
+                        (
+                            "%197",
+                            "2.1.341",
+                            "/dev/ttys128",
+                            "/private/tmp/tmux-501/default",
+                            "1001",
+                            "20001",
+                            "0",
+                            options.get("@aipane-ident-owner", ""),
+                            options.get("@aipane-ident-chip", ""),
+                            options.get("@aipane-ident-record", ""),
+                        )
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, ident_row + "\n", "")
+                if "source-file" in cmd:
+                    for raw_line in (kwargs.get("input") or "").splitlines():
+                        parts = shlex.split(raw_line)
+                        if not parts or parts[0] != "set-option":
+                            continue
+                        if "-u" in parts:
+                            options.pop(parts[-1], None)
+                        else:
+                            options[parts[-2]] = parts[-1]
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return subprocess.CompletedProcess(cmd, 1, "", f"unexpected: {cmd}")
+
+            env = {
+                "HOME": str(root),
+                "CLAUDE_CONFIG_DIR": str(config_dir),
+                "XDG_RUNTIME_DIR": str(root),
+            }
+            adapter = TmuxActivityAdapter(socket_name="alias", runner=fake_tmux_runner, environment=env)
+            activity = AgentActivity(
+                adapter=adapter,
+                environment=env,
+                process_exists=lambda pid: pid in alive_pids,
+                process_tty=lambda pid: "ttys128" if pid == fg_pid else "ttys132",
+                process_matches=lambda proc, _p: proc.get("pid") == fg_pid,
+            )
+
+            with mock.patch("agent_identity.subprocess.run", side_effect=fake_identity_subprocess):
+                # First reconcile immediately neutralizes stale foreground chip "c/qwen4" -> "c".
+                r1 = activity.reconcile()
+                self.assertTrue(r1.changed)
+                self.assertFalse(r1.busy)
+                self.assertEqual(options.get("@aipane-ident-chip"), "c")
+                ident1 = json.loads(options["@aipane-ident-record"])
+                self.assertEqual(ident1["model_id"], "")
+                self.assertEqual(ident1["source"], "claude_bg_unconfirmed")
+
+                # Second reconcile is quiet (no write storm) and inspect stays unknown.
+                r2 = activity.reconcile()
+                self.assertFalse(r2.changed)
+                self.assertFalse(r2.busy)
+                insp = activity.inspect("%197")
+                self.assertEqual(insp.state, "unknown")
+                self.assertEqual(insp.reason, "claude_bg_unconfirmed")
+
+                # Detaching back to Fleet restores foreground identity "c/qwen4".
+                (config_dir / "daemon" / "attach-journal" / "attach-dup.json").unlink()
+                r3 = activity.reconcile()
+                self.assertTrue(r3.changed)
+                self.assertEqual(options.get("@aipane-ident-chip"), "c/qwen4")
+
+    def test_claude_bg_moved_pane_detach_restores_foreground_identity(self) -> None:
+        import shlex
+        from agent_activity import ACTIVITY_FIELD_SEPARATOR, TmuxActivityAdapter
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            root = Path(raw_tmp)
+            config_dir = root / ".claude"
+            fg_pid = 22636
+            fg_start = "Thu Dec 10 13:06:32 2026"
+            fg_sid = "fg-session-0001"
+            job_a = "aaaa1111"
+            sid_a = "aaaa1111-0000-0000-0000-000000000001"
+            cwd = str(root / "repo")
+            encoded_cwd = "".join(ch if ch.isalnum() else "-" for ch in cwd)
+            proj_dir = config_dir / "projects" / encoded_cwd
+            proj_dir.mkdir(parents=True, exist_ok=True)
+            tpath_a = proj_dir / f"{sid_a}.jsonl"
+            tpath_a.write_text(
+                json.dumps({"type": "assistant", "message": {"model": "kimi-k3"}}) + "\n",
+                encoding="utf-8",
+            )
+            tpath_fg = proj_dir / f"{fg_sid}.jsonl"
+            tpath_fg.write_text(
+                json.dumps({"type": "assistant", "message": {"model": "claude-sonnet-4-5"}}) + "\n",
+                encoding="utf-8",
+            )
+
+            alive_pids = {fg_pid, 26001}
+            # Foreground session recorded original tmux target 0:@51.%197 before window move.
+            self._write_claude_bg_fixture(
+                config_dir,
+                interactive_sessions=[
+                    {
+                        "pid": fg_pid,
+                        "procStart": fg_start,
+                        "sessionId": fg_sid,
+                        "tmux": "0:@51.%197",
+                        "version": "2.1.341",
+                        "status": "idle",
+                        "statusUpdatedAt": 1_700_000_000_000,
+                        "cwd": cwd,
+                    }
+                ],
+                bg_workers=[
+                    {
+                        "pid": 26001,
+                        "procStart": fg_start,
+                        "kind": "bg",
+                        "jobId": job_a,
+                        "sessionId": sid_a,
+                        "version": "2.1.341",
+                        "status": "busy",
+                        "statusUpdatedAt": 1_700_000_002_000,
+                        "startedAt": 1_700_000_000_000,
+                        "name": "Moved Pane Task",
+                        "cwd": cwd,
+                    }
+                ],
+                attaches=[
+                    (
+                        "attach-a.json",
+                        {
+                            "pid": fg_pid,
+                            "procStart": fg_start,
+                            "gestureId": "g-moved",
+                            "startedAtEpochMs": 1_700_000_001_000,
+                            "surface": "fleet",
+                        },
+                    )
+                ],
+                jobs={
+                    job_a: {
+                        "state": "working",
+                        "sessionId": sid_a,
+                        "name": "Moved Pane Task",
+                        "cwd": cwd,
+                        "linkScanPath": str(tpath_a),
+                    }
+                },
+            )
+
+            options: dict[str, str] = {}
+            # Pane moved to window @66 -> tmux now reports 0:@66.%197 (same pane_id & tty).
+            moved_target = "0:@66.%197"
+
+            def pane_row() -> str:
+                return ACTIVITY_FIELD_SEPARATOR.join(
+                    (
+                        "%197",
+                        "2.1.341",
+                        moved_target,
+                        "/dev/ttys128",
+                        "/private/tmp/tmux-501/default",
+                        "1001",
+                        "20001",
+                        options.get("@tmux-window-wrap-activity", ""),
+                        options.get("@tmux-window-wrap-activity-reporter", ""),
+                        options.get("@tmux-window-wrap-activity-updated-at", ""),
+                        options.get("@tmux-window-wrap-activity-record", ""),
+                    )
+                )
+
+            def fake_tmux_runner(_sock, *args):
+                if args and args[0] == "list-panes":
+                    line = ACTIVITY_FIELD_SEPARATOR.join(
+                        ("owner", "1", pane_row(), "claude", options.get("@tmux-window-wrap-activity-waiting", ""))
+                    )
+                    return subprocess.CompletedProcess(args, 0, line + "\n", "")
+                if args[:3] == ("display-message", "-p", "-t") and len(args) == 5:
+                    if args[4] == "#{pane_title}":
+                        return subprocess.CompletedProcess(args, 0, "Alfheim.local\n", "")
+                    row = pane_row() + ACTIVITY_FIELD_SEPARATOR + options.get("@tmux-window-wrap-activity-waiting", "")
+                    return subprocess.CompletedProcess(args, 0, row + "\n", "")
+                if args[:3] == ("capture-pane", "-p", "-t"):
+                    return subprocess.CompletedProcess(args, 0, "──────── Moved Pane Task ────────\n❯ \n", "")
+                if args[:2] == ("set-option", "-p"):
+                    if args[2] == "-u":
+                        options.pop(args[5], None)
+                    else:
+                        options[args[4]] = args[5]
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                if args and args[0] in {"set-environment", "list-clients", "refresh-client"}:
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                return subprocess.CompletedProcess(args, 1, "", f"unexpected: {args}")
+
+            def fake_identity_subprocess(cmd, **kwargs):
+                if cmd and cmd[0] == "ps":
+                    return subprocess.CompletedProcess(cmd, 0, f"  {fg_pid} S+ {fg_start}\n", "")
+                if "display-message" in cmd:
+                    ident_row = ACTIVITY_FIELD_SEPARATOR.join(
+                        (
+                            "%197",
+                            "2.1.341",
+                            "/dev/ttys128",
+                            "/private/tmp/tmux-501/default",
+                            "1001",
+                            "20001",
+                            "0",
+                            options.get("@aipane-ident-owner", ""),
+                            options.get("@aipane-ident-chip", ""),
+                            options.get("@aipane-ident-record", ""),
+                        )
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, ident_row + "\n", "")
+                if "source-file" in cmd:
+                    for raw_line in (kwargs.get("input") or "").splitlines():
+                        parts = shlex.split(raw_line)
+                        if not parts or parts[0] != "set-option":
+                            continue
+                        if "-u" in parts:
+                            options.pop(parts[-1], None)
+                        else:
+                            options[parts[-2]] = parts[-1]
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return subprocess.CompletedProcess(cmd, 1, "", f"unexpected: {cmd}")
+
+            env = {
+                "HOME": str(root),
+                "CLAUDE_CONFIG_DIR": str(config_dir),
+                "XDG_RUNTIME_DIR": str(root),
+            }
+            adapter = TmuxActivityAdapter(socket_name="alias", runner=fake_tmux_runner, environment=env)
+            activity = AgentActivity(
+                adapter=adapter,
+                environment=env,
+                process_exists=lambda pid: pid in alive_pids,
+                process_tty=lambda pid: "ttys128" if pid == fg_pid else "ttys132",
+                process_matches=lambda proc, _p: proc.get("pid") == fg_pid,
+            )
+
+            with mock.patch("agent_identity.subprocess.run", side_effect=fake_identity_subprocess):
+                # 1. Attached on moved pane 0:@66.%197 -> binds Job A and publishes c/k3.
+                r1 = activity.reconcile()
+                self.assertTrue(r1.changed)
+                self.assertEqual(options.get("@aipane-ident-chip"), "c/k3")
+
+                # 2. Detach back to Fleet while still at 0:@66.%197 -> immediately restores
+                # foreground session identity (claude-sonnet-4-5), not stale bg c/k3.
+                (config_dir / "daemon" / "attach-journal" / "attach-a.json").unlink()
+                r2 = activity.reconcile()
+                self.assertTrue(r2.changed)
+                self.assertFalse(r2.busy)
+                ident_fg = json.loads(options["@aipane-ident-record"])
+                self.assertEqual(ident_fg["session_id"], fg_sid)
+                self.assertEqual(ident_fg["model_id"], "claude-sonnet-4-5")
+                self.assertNotEqual(options.get("@aipane-ident-chip"), "c/k3")
+
+            # Cross-server %197 on a different TTY must still be rejected by _claude_bg_fg_session.
+            bg_snap = activity._load_claude_bg_snapshot()
+            other_server_pane = PaneActivity(
+                pane_id="%197",
+                current_command="2.1.341",
+                target="other:@66.%197",
+                pane_tty="/dev/ttys999",
+            )
+            self.assertIsNone(
+                activity._claude_bg_fg_session(
+                    other_server_pane,
+                    bg_snap,
+                    tty_lookup=lambda pid: "ttys128" if pid == fg_pid else "",
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1040,6 +1040,107 @@ class AgentActivityIntegrationTests(unittest.TestCase):
             finally:
                 subprocess.run([*tmux, "kill-server"], check=False, capture_output=True, text=True, env=environment)
 
+    def test_claude_activity_bg_worker_touches_wake_file_without_touching_tmux(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            home = Path(raw_tmp) / "home"
+            xdg_state = Path(raw_tmp) / "xdg-state"
+            local_bin = home / ".local" / "bin"
+            local_bin.mkdir(parents=True)
+            activity_log = home / "activity.log"
+            (local_bin / "aipane-activity").write_text(
+                "#!/bin/sh\n"
+                f"printf '%s|' \"$*\" >> {activity_log}\n"
+                f"cat >> {activity_log}\n",
+                encoding="utf-8",
+            )
+            (local_bin / "aipane-activity").chmod(0o755)
+
+            base_env = os.environ.copy()
+            base_env.pop("TMUX", None)
+            base_env.pop("TMUX_PANE", None)
+            base_env.pop("CLAUDE_CODE_SESSION_KIND", None)
+            base_env.pop("CLAUDE_JOB_DIR", None)
+            base_env.pop("XDG_STATE_HOME", None)
+            base_env["HOME"] = str(home)
+            base_env["AIPANE_PYTHON"] = sys.executable
+
+            # 1. CLAUDE_CODE_SESSION_KIND=bg with custom XDG_STATE_HOME.
+            env_bg = {
+                **base_env,
+                "CLAUDE_CODE_SESSION_KIND": "bg",
+                "XDG_STATE_HOME": str(xdg_state),
+            }
+            res1 = subprocess.run(
+                [str(CLAUDE_ACTIVITY)],
+                input=json.dumps({"hook_event_name": "Stop", "session_id": "5058f58b-1111"}),
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env_bg,
+            )
+            self.assertEqual(res1.returncode, 0, res1.stderr)
+            self.assertEqual(res1.stdout, "")
+            wake_xdg = xdg_state / "aipane" / "claude-bg-wake"
+            self.assertTrue(wake_xdg.is_file())
+            first_token = wake_xdg.read_text(encoding="utf-8").strip()
+            self.assertTrue(first_token)
+            self.assertFalse(activity_log.exists())
+
+            # Second bg hook updates the wake file cleanly.
+            res2 = subprocess.run(
+                [str(CLAUDE_ACTIVITY)],
+                input=json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "5058f58b-1111"}),
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env_bg,
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            second_token = wake_xdg.read_text(encoding="utf-8").strip()
+            self.assertTrue(second_token)
+            self.assertNotEqual(first_token, second_token)
+            self.assertFalse(activity_log.exists())
+
+            # 2. CLAUDE_JOB_DIR non-empty without XDG_STATE_HOME falls back to ~/.local/state.
+            env_job_dir = {
+                **base_env,
+                "CLAUDE_JOB_DIR": str(home / ".claude" / "jobs" / "5058f58b"),
+            }
+            res3 = subprocess.run(
+                [str(CLAUDE_ACTIVITY)],
+                input=json.dumps({"hook_event_name": "PreToolUse"}),
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env_job_dir,
+            )
+            self.assertEqual(res3.returncode, 0, res3.stderr)
+            wake_default = home / ".local" / "state" / "aipane" / "claude-bg-wake"
+            self.assertTrue(wake_default.is_file())
+            self.assertTrue(wake_default.read_text(encoding="utf-8").strip())
+            self.assertFalse(activity_log.exists())
+
+            # 3. When TMUX_PANE IS set, existing reporting path runs unchanged.
+            env_pane = {
+                **base_env,
+                "TMUX_PANE": "%197",
+                "CLAUDE_CODE_SESSION_KIND": "bg",
+            }
+            payload = {"hook_event_name": "UserPromptSubmit", "session_id": "fg-1"}
+            res4 = subprocess.run(
+                [str(CLAUDE_ACTIVITY)],
+                input=json.dumps(payload),
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env_pane,
+            )
+            self.assertEqual(res4.returncode, 0, res4.stderr)
+            self.assertEqual(
+                activity_log.read_text(encoding="utf-8"),
+                "report busy --owner claude|" + json.dumps(payload),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

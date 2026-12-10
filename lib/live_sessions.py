@@ -22,9 +22,10 @@ import uuid
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 import agent_identity
+import claude_bg
 import codex_sessions
 from agent_activity_contract import (
     ACTIVITY_RECORD_OPTION,
@@ -427,6 +428,40 @@ def _tmux_command(environment: Mapping[str, str]) -> list[str]:
     return cmd or ["tmux"]
 
 
+def _make_capture_pane(
+    environment: Mapping[str, str],
+    *,
+    base_cmd: list[str] | None = None,
+    tmux_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+) -> Callable[[str], str]:
+    cmd = list(base_cmd) if base_cmd else _tmux_command(environment)
+    env_copy = dict(environment)
+
+    def _capture(pane_id: str) -> str:
+        if not pane_id or not cmd:
+            return ""
+        args = [*cmd, "capture-pane", "-p", "-t", pane_id]
+        try:
+            if tmux_runner is not None:
+                proc = tmux_runner(args)
+            else:
+                proc = subprocess.run(
+                    args,
+                    capture_output=True,
+                    text=True,
+                    env=env_copy,
+                    timeout=2,
+                    check=False,
+                )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        if proc.returncode != 0:
+            return ""
+        return proc.stdout or ""
+
+    return _capture
+
+
 def _pane_format() -> str:
     return FIELD_SEP.join(
         (
@@ -819,25 +854,111 @@ def _build_codex_tty_map(
     return tty_map
 
 
+def _normalize_short_tty(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text or text in {"?", "??", "-"}:
+        return ""
+    return text.removeprefix("/dev/")
+
+
+def _batch_process_ttys(pids: Iterable[int]) -> dict[int, str]:
+    """Query controlling TTYs for multiple live PIDs in a single `ps` call."""
+    clean_pids = sorted({pid for pid in pids if type(pid) is int and pid > 0})
+    if not clean_pids:
+        return {}
+    pid_arg = ",".join(str(pid) for pid in clean_pids)
+    try:
+        proc = subprocess.run(
+            ["ps", "-p", pid_arg, "-o", "pid=,tty="],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    out: dict[int, str] = {pid: "" for pid in clean_pids} if proc.returncode == 0 else {}
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        pid = int(parts[0])
+        out[pid] = _normalize_short_tty(parts[1])
+    return out
+
+
+def _claude_candidate_list(
+    mapping: Mapping[str, Any],
+    key: str,
+) -> list[dict[str, Any]]:
+    raw = mapping.get(key)
+    if isinstance(raw, list):
+        return [item for item in raw if isinstance(item, dict)]
+    if isinstance(raw, dict):
+        return [raw]
+    return []
+
+
+def _select_claude_foreground_session(
+    pane: RawPane,
+    claude_by_target: Mapping[str, Any],
+    claude_by_pane: Mapping[str, Any],
+    *,
+    tty_lookup: Callable[[int], str] | None,
+    verify_tty: bool,
+) -> dict[str, Any] | None:
+    expected_tty = _normalize_short_tty(pane.pane_tty)
+    target_cands = _claude_candidate_list(claude_by_target, pane.claude_target)
+    pane_cands = _claude_candidate_list(claude_by_pane, pane.pane_id)
+
+    def _matches_tty(cand: Mapping[str, Any]) -> bool:
+        if not verify_tty or not expected_tty or tty_lookup is None:
+            return True
+        pid = cand.get("pid")
+        if type(pid) is not int or pid <= 0:
+            return False
+        cand_tty = _normalize_short_tty(tty_lookup(pid))
+        return bool(cand_tty) and cand_tty == expected_tty
+
+    for cand in target_cands:
+        if _matches_tty(cand):
+            return cand
+
+    # Fallback by bare pane_id (supports moved windows / renamed sessions on the same
+    # tmux server). When TTY verification is active, require a known matching pane TTY
+    # so another tmux server's pane with the same `%N` ID can never leak across servers.
+    if verify_tty and not expected_tty:
+        return None
+    seen_pids = {cand.get("pid") for cand in target_cands if isinstance(cand.get("pid"), int)}
+    for cand in pane_cands:
+        if cand.get("pid") in seen_pids:
+            continue
+        if _matches_tty(cand):
+            return cand
+    return None
+
+
 def _load_claude_sessions(
     environment: Mapping[str, str],
     home: Path,
     process_exists: Callable[[int], bool],
-) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Return (by_tmux_target, by_pane_id) from ~/.claude/sessions/*.json."""
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]]]:
+    """Return (by_tmux_target, by_pane_id) candidate lists (newest-first) from ~/.claude/sessions/*.json."""
     config_dir = Path(environment.get("CLAUDE_CONFIG_DIR") or (home / ".claude")).expanduser()
     sessions_dir = config_dir / "sessions"
-    by_target: dict[str, dict[str, Any]] = {}
-    by_pane: dict[str, dict[str, Any]] = {}
+    by_target_pid: dict[str, dict[int, dict[str, Any]]] = {}
+    by_pane_pid: dict[str, dict[int, dict[str, Any]]] = {}
     if not sessions_dir.is_dir():
-        return by_target, by_pane
+        return {}, {}
     try:
         entries = list(sessions_dir.glob("*.json"))
     except OSError:
-        return by_target, by_pane
+        return {}, {}
     for path in entries:
         rec = _read_safe_json(path)
         if not rec:
+            continue
+        if str(rec.get("kind") or "").strip().lower() == "bg":
             continue
         pid = rec.get("pid")
         sid = rec.get("sessionId")
@@ -854,16 +975,36 @@ def _load_claude_sessions(
         ):
             continue
         item = {"pid": pid, "session_id": sid, "cwd": str(rec.get("cwd", "")), "updated_at": int(updated)}
-        prev = by_target.get(tmux_target)
+        target_bucket = by_target_pid.setdefault(tmux_target, {})
+        prev = target_bucket.get(pid)
         if prev is None or item["updated_at"] >= prev["updated_at"]:
-            by_target[tmux_target] = item
+            target_bucket[pid] = item
+        pane_part = ""
         if "." in tmux_target:
-            pane_part = tmux_target.rsplit(".", 1)[1]
-            if pane_part.startswith("%"):
-                prev_p = by_pane.get(pane_part)
-                if prev_p is None or item["updated_at"] >= prev_p["updated_at"]:
-                    by_pane[pane_part] = item
-    return by_target, by_pane
+            tail = tmux_target.rsplit(".", 1)[1]
+            if tail.startswith("%"):
+                pane_part = tail
+        elif tmux_target.startswith("%"):
+            pane_part = tmux_target
+        if pane_part:
+            pane_bucket = by_pane_pid.setdefault(pane_part, {})
+            prev_p = pane_bucket.get(pid)
+            if prev_p is None or item["updated_at"] >= prev_p["updated_at"]:
+                pane_bucket[pid] = item
+
+    def _sort_buckets(
+        buckets: dict[str, dict[int, dict[str, Any]]],
+    ) -> dict[str, list[dict[str, Any]]]:
+        return {
+            key: sorted(
+                pid_map.values(),
+                key=lambda item: (item["updated_at"], item["pid"]),
+                reverse=True,
+            )
+            for key, pid_map in buckets.items()
+        }
+
+    return _sort_buckets(by_target_pid), _sort_buckets(by_pane_pid)
 
 
 def selected_claude_session(
@@ -1126,7 +1267,7 @@ def _claude_transcript_path(
     environment: Mapping[str, str],
     home: Path,
 ) -> str:
-    if not sid:
+    if not sid or "/" in sid or "\\" in sid or sid in {".", ".."}:
         return ""
     cfg = Path(environment.get("CLAUDE_CONFIG_DIR") or (home / ".claude")).expanduser()
     projects = cfg / "projects"
@@ -1137,6 +1278,25 @@ def _claude_transcript_path(
         cand = projects / slug / f"{sid}.jsonl"
         if cand.is_file():
             return str(cand)
+        try:
+            resolved_cwd = str(Path(cwd).expanduser().resolve())
+        except OSError:
+            resolved_cwd = ""
+        if resolved_cwd and resolved_cwd != cwd:
+            slug2 = re.sub(r"[^A-Za-z0-9]", "-", resolved_cwd)
+            cand2 = projects / slug2 / f"{sid}.jsonl"
+            if cand2.is_file():
+                return str(cand2)
+    try:
+        with os.scandir(projects) as entries:
+            for entry in entries:
+                if not entry.is_dir():
+                    continue
+                cand = Path(entry.path) / f"{sid}.jsonl"
+                if cand.is_file():
+                    return str(cand)
+    except OSError:
+        pass
     return ""
 
 
@@ -1460,8 +1620,8 @@ def _resolve_single_raw_pane(
     registry: Mapping[str, dict[str, str]],
     codex_tty_map: Mapping[str, list[dict[str, str]]],
     codex_tty_pids: Mapping[str, list[int]],
-    claude_by_target: Mapping[str, dict[str, Any]],
-    claude_by_pane: Mapping[str, dict[str, Any]],
+    claude_by_target: Mapping[str, Any],
+    claude_by_pane: Mapping[str, Any],
     dsh_by_pane: Mapping[str, dict[str, Any]],
     grok_tty_map: Mapping[str, list[dict[str, str]]],
     pi_node_ttys: set[str],
@@ -1471,6 +1631,10 @@ def _resolve_single_raw_pane(
     mcode_tty_map: Mapping[str, dict[str, str]] | None = None,
     mcode_sqlite_cache: dict[Path, list[dict[str, Any]]] | None = None,
     tty_args_map: Mapping[str, str] | None = None,
+    claude_bg_snapshot: claude_bg.ClaudeBgSnapshot | None = None,
+    capture_pane: Callable[[str], str] | None = None,
+    process_tty_lookup: Callable[[int], str] | None = None,
+    verify_claude_tty: bool = False,
 ) -> LivePaneSession:
     cmd = pane.current_command
     act_rec = _parse_activity_record(pane.activity_record)
@@ -1490,6 +1654,7 @@ def _resolve_single_raw_pane(
     dsh_rec: dict[str, Any] | None = None
     mcode_row: dict[str, Any] | None = None
     mcode_data_root: Path | None = None
+    bg_unconfirmed = False
 
     # 1. Antigravity CLI
     if cmd == "agy":
@@ -1611,15 +1776,74 @@ def _resolve_single_raw_pane(
     # 3. Claude Code
     elif is_claude_command(cmd):
         agent = "claude"
-        cl = claude_by_target.get(pane.claude_target) or claude_by_pane.get(pane.pane_id)
-        if cl and cl.get("session_id"):
-            sid = cl["session_id"]
-            authority = "claude_sessions"
-            if cl.get("cwd"):
-                cwd = cl["cwd"]
-        elif reg_rec.get("tool") in {"c", "claude"} and reg_rec.get("sid"):
-            sid = reg_rec["sid"]
-            authority = "registry"
+        bg_attach: claude_bg.ClaudeAttachEntry | None = None
+        bg_binding: claude_bg.ClaudeBgBinding | None = None
+        if claude_bg_snapshot is not None:
+            tty_lookup = (
+                claude_bg.default_process_tty
+                if process_tty_lookup is None
+                else process_tty_lookup
+            )
+            _, bg_attach = claude_bg.find_pane_bg_attach(
+                claude_bg_snapshot,
+                pane_id=pane.pane_id,
+                tmux_target=pane.claude_target,
+                pane_tty=pane.pane_tty,
+                process_tty_lookup=tty_lookup,
+            )
+            if bg_attach is not None:
+                prev_bg: Mapping[str, Any] | None = None
+                if isinstance(act_rec, dict):
+                    cand_bg = act_rec.get("claude_bg")
+                    if isinstance(cand_bg, Mapping) and cand_bg:
+                        prev_bg = cand_bg
+                    else:
+                        cand_prior = act_rec.get("claude_bg_prior")
+                        if isinstance(cand_prior, Mapping) and cand_prior:
+                            prev_bg = cand_prior
+                bg_binding = claude_bg.resolve_pane_bg_binding(
+                    claude_bg_snapshot,
+                    pane_id=pane.pane_id,
+                    tmux_target=pane.claude_target,
+                    pane_tty=pane.pane_tty,
+                    pane_title=pane.pane_title,
+                    capture_pane=capture_pane,
+                    previous_binding=prev_bg,
+                    process_tty_lookup=tty_lookup,
+                )
+        if bg_binding is not None and bg_binding.session_id:
+            sid = bg_binding.session_id
+            authority = "claude_bg"
+            if bg_binding.cwd:
+                cwd = bg_binding.cwd
+            if bg_binding.name:
+                title = bg_binding.name.strip()
+            if bg_binding.transcript_path:
+                tp = Path(bg_binding.transcript_path).expanduser()
+                if tp.is_file():
+                    active_path = str(tp)
+        elif bg_attach is not None:
+            # Actively attached to a bg job, but the bound job is unconfirmed/ambiguous.
+            # Never fall back to the stale parked foreground interactive session.
+            sid = ""
+            authority = ""
+            bg_unconfirmed = True
+        else:
+            cl = _select_claude_foreground_session(
+                pane,
+                claude_by_target,
+                claude_by_pane,
+                tty_lookup=process_tty_lookup,
+                verify_tty=verify_claude_tty,
+            )
+            if cl and cl.get("session_id"):
+                sid = cl["session_id"]
+                authority = "claude_sessions"
+                if cl.get("cwd"):
+                    cwd = cl["cwd"]
+            elif reg_rec.get("tool") in {"c", "claude"} and reg_rec.get("sid"):
+                sid = reg_rec["sid"]
+                authority = "registry"
 
     # 4. Kimi Code
     elif _is_kimi_cmd(cmd):
@@ -1739,7 +1963,12 @@ def _resolve_single_raw_pane(
 
     if agent:
         stored = agent_identity.PaneIdentity.from_record_json(pane.ident_record)
-        sid_compatible = not sid or not (stored and stored.session_id) or (stored.session_id == sid)
+        if bg_unconfirmed:
+            sid_compatible = False
+        elif authority == "claude_bg":
+            sid_compatible = bool(stored and stored.session_id and stored.session_id == sid)
+        else:
+            sid_compatible = not sid or not (stored and stored.session_id) or (stored.session_id == sid)
         stored_valid = (
             stored is not None
             and stored.harness == agent
@@ -1760,7 +1989,16 @@ def _resolve_single_raw_pane(
         if agent == "antigravity":
             raw_mid, raw_disp, raw_eff, raw_src = agent_identity.extract_agy_identity(agy_rt)
         elif agent == "claude":
-            if stored_valid and stored is not None and stored.source == "claude_statusline" and stored.model_id:
+            if bg_unconfirmed:
+                pass
+            elif authority == "claude_bg":
+                tpath = active_path or _claude_transcript_path(sid, cwd, environment, home)
+                raw_mid, raw_disp, raw_eff, raw_src = agent_identity.extract_claude_identity(
+                    transcript_path=tpath,
+                    process_args="",
+                    home=home,
+                )
+            elif stored_valid and stored is not None and stored.source == "claude_statusline" and stored.model_id:
                 raw_mid, raw_disp, raw_eff, raw_src = (
                     stored.model_id,
                     stored.model_display,
@@ -1889,6 +2127,8 @@ def _resolve_raw_panes(
     pgrep_runner: Callable[[list[str]], list[int]] | None = None,
     lsof_runner: Callable[[list[str]], str] | None = None,
     ps_runner: Callable[[list[str]], str] | None = None,
+    capture_pane: Callable[[str], str] | None = None,
+    process_tty_lookup: Callable[[int], str] | None = None,
 ) -> list[LivePaneSession]:
     if not raw_panes:
         return []
@@ -1911,6 +2151,41 @@ def _resolve_raw_panes(
     claude_by_target, claude_by_pane = (
         _load_claude_sessions(env, resolved_home, exists_fn) if claude_panes else ({}, {})
     )
+    claude_bg_snapshot = (
+        claude_bg.load_claude_bg_snapshot(env, home=resolved_home, process_exists=exists_fn)
+        if claude_panes
+        else None
+    )
+    verify_claude_tty = (process_tty_lookup is not None) or (exists_fn is _default_process_exists)
+    claude_tty_cache: dict[int, str] = {}
+    if claude_panes and process_tty_lookup is None and exists_fn is _default_process_exists:
+        candidate_pids: set[int] = set()
+        for p in claude_panes:
+            for cand in _claude_candidate_list(claude_by_target, p.claude_target):
+                pid_val = cand.get("pid")
+                if type(pid_val) is int and pid_val > 0:
+                    candidate_pids.add(pid_val)
+            for cand in _claude_candidate_list(claude_by_pane, p.pane_id):
+                pid_val = cand.get("pid")
+                if type(pid_val) is int and pid_val > 0:
+                    candidate_pids.add(pid_val)
+        if claude_bg_snapshot is not None:
+            candidate_pids.update(claude_bg_snapshot.attaches_by_pid.keys())
+        if candidate_pids:
+            claude_tty_cache.update(_batch_process_ttys(candidate_pids))
+    base_claude_tty_lookup = (
+        claude_bg.default_process_tty
+        if process_tty_lookup is None
+        else process_tty_lookup
+    )
+
+    def _cached_claude_tty_lookup(pid: int) -> str:
+        if pid not in claude_tty_cache:
+            try:
+                claude_tty_cache[pid] = base_claude_tty_lookup(pid)
+            except (OSError, subprocess.SubprocessError):
+                claude_tty_cache[pid] = ""
+        return claude_tty_cache[pid]
     dsh_by_pane = (
         _load_dsh_sessions(node_or_dsh, env, resolved_home, exists_fn) if node_or_dsh else {}
     )
@@ -1924,7 +2199,14 @@ def _resolve_raw_panes(
     needs_registry = bool(pi_explicit or mcode_explicit or non_dsh_nodes) or any(
         len(codex_tty_map.get(p.short_tty, [])) != 1 for p in codex_panes
     ) or any(
-        p.claude_target not in claude_by_target and p.pane_id not in claude_by_pane
+        _select_claude_foreground_session(
+            p,
+            claude_by_target,
+            claude_by_pane,
+            tty_lookup=_cached_claude_tty_lookup,
+            verify_tty=verify_claude_tty,
+        )
+        is None
         for p in claude_panes
     ) or any(
         not ((_parse_activity_record(p.activity_record) or {}).get("session") or {}).get("id")
@@ -1978,6 +2260,10 @@ def _resolve_raw_panes(
             mcode_tty_map=mcode_tty_map,
             mcode_sqlite_cache=mcode_sqlite_cache,
             tty_args_map=tty_args_map,
+            claude_bg_snapshot=claude_bg_snapshot,
+            capture_pane=capture_pane,
+            process_tty_lookup=_cached_claude_tty_lookup,
+            verify_claude_tty=verify_claude_tty,
             environment=env,
             home=resolved_home,
             process_exists=exists_fn,
@@ -2001,12 +2287,15 @@ def list_live_panes(
     lsof_runner: Callable[[list[str]], str] | None = None,
     process_exists: Callable[[int], bool] | None = None,
     ps_runner: Callable[[list[str]], str] | None = None,
+    capture_pane: Callable[[str], str] | None = None,
+    process_tty_lookup: Callable[[int], str] | None = None,
 ) -> list[LivePaneSession]:
     """Resolve live tmux panes to their current authoritative AI session IDs."""
     env = dict(os.environ if environment is None else environment)
     resolved_home = (home or Path(env.get("HOME", str(Path.home())))).expanduser()
     exists_fn = process_exists or _default_process_exists
     raw_panes = list_raw_panes(target=target, window_id=window_id, environment=env, tmux_runner=tmux_runner)
+    effective_capture = capture_pane or _make_capture_pane(env, tmux_runner=tmux_runner)
     return _resolve_raw_panes(
         raw_panes,
         only_agents=only_agents,
@@ -2016,6 +2305,8 @@ def list_live_panes(
         pgrep_runner=pgrep_runner,
         lsof_runner=lsof_runner,
         ps_runner=ps_runner,
+        capture_pane=effective_capture,
+        process_tty_lookup=process_tty_lookup,
     )
 
 
@@ -2025,6 +2316,9 @@ def sync_live_pane_identities(
     home: Path | None = None,
     socket_name: str | None = None,
     tmux_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
+    process_exists: Callable[[int], bool] | None = None,
+    capture_pane: Callable[[str], str] | None = None,
+    process_tty_lookup: Callable[[int], str] | None = None,
 ) -> bool:
     """Reconcile `@aipane-ident-*` tmux pane options across all live panes.
 
@@ -2054,12 +2348,19 @@ def sync_live_pane_identities(
     if not raw_panes:
         return False
 
+    effective_capture = capture_pane or _make_capture_pane(
+        env,
+        base_cmd=base_cmd,
+        tmux_runner=tmux_runner,
+    )
     live = _resolve_raw_panes(
         raw_panes,
         only_agents=False,
         env=env,
         resolved_home=resolved_home,
-        exists_fn=_default_process_exists,
+        exists_fn=process_exists or _default_process_exists,
+        capture_pane=effective_capture,
+        process_tty_lookup=process_tty_lookup,
     )
     raw_by_id = {p.pane_id: p for p in raw_panes}
     pane_windows = {p.pane_id: p.window_id for p in live}

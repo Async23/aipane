@@ -26,6 +26,7 @@ __all__ = (
     "MacOSNotificationAdapter",
     "Notification",
     "NotificationResult",
+    "focus_claude_bg_job",
 )
 
 
@@ -517,10 +518,18 @@ class AgentNotifications:
         adapter: NotificationAdapter,
         environment: Mapping[str, str] | None = None,
         choose_sound: Callable[[tuple[str, ...]], str] | None = None,
+        tmux_panes_loader: Callable[[Mapping[str, str]], list[dict[str, object]]] | None = None,
+        capture_pane: Callable[[str], str] | None = None,
+        process_exists: Callable[[int], bool] | None = None,
+        process_tty_lookup: Callable[[int], str] | None = None,
     ) -> None:
         self.adapter = adapter
         self.environment = dict(environment or os.environ)
         self.choose_sound = choose_sound or secrets.choice
+        self.tmux_panes_loader = tmux_panes_loader
+        self.capture_pane = capture_pane
+        self.process_exists = process_exists
+        self.process_tty_lookup = process_tty_lookup
 
     def handle(
         self,
@@ -1229,13 +1238,76 @@ class AgentNotifications:
             # immediate hooks. Delayed idle/permission notifications would repeat them.
             return None
 
+        tmux_pane = self.environment.get("TMUX_PANE", "").strip()
+        bg_job_id = ""
+        bg_binding = None
+        bg_pane: dict[str, object] | None = None
+        bg_worker = None
+        if not tmux_pane:
+            claude_bg_mod = _claude_bg_module()
+            bg_snapshot = claude_bg_mod.load_claude_bg_snapshot(
+                self.environment,
+                process_exists=self.process_exists,
+            )
+            bg_job_id = claude_bg_mod.job_id_from_hook(
+                payload,
+                environment=self.environment,
+                snapshot=bg_snapshot,
+            )
+            if bg_job_id:
+                bg_worker = bg_snapshot.workers_by_job.get(bg_job_id)
+                if bg_worker is None:
+                    low_job_id = bg_job_id.lower()
+                    for key, candidate in bg_snapshot.workers_by_job.items():
+                        if key.lower() == low_job_id:
+                            bg_worker = candidate
+                            break
+                bg_binding, bg_pane = _resolve_claude_bg_attached_pane(
+                    bg_job_id,
+                    snapshot=bg_snapshot,
+                    environment=self.environment,
+                    tmux_panes_loader=self.tmux_panes_loader,
+                    capture_pane=self.capture_pane,
+                    process_tty_lookup=self.process_tty_lookup,
+                )
+
+        canonical_job_id = (
+            bg_binding.job_id
+            if bg_binding is not None
+            else (bg_worker.job_id if bg_worker is not None else bg_job_id)
+        )
         cwd = str(payload.get("cwd") or self.environment.get("PWD") or "")
-        thread_title, prompt = _claude_transcript_content(payload)
+        if not cwd:
+            if bg_binding is not None and bg_binding.cwd:
+                cwd = bg_binding.cwd
+            elif bg_worker is not None and bg_worker.cwd:
+                cwd = bg_worker.cwd
+        transcript_payload: Mapping[str, object] = payload
+        if not payload.get("transcript_path"):
+            bg_transcript = (
+                (bg_binding.transcript_path if bg_binding is not None else "")
+                or (bg_worker.transcript_path if bg_worker is not None else "")
+            )
+            if bg_transcript:
+                transcript_payload = {**payload, "transcript_path": bg_transcript}
+        thread_title, prompt = _claude_transcript_content(transcript_payload)
+        if not thread_title:
+            bg_name = (
+                (bg_binding.name if bg_binding is not None else "")
+                or (bg_worker.name if bg_worker is not None else "")
+            )
+            if bg_name:
+                thread_title = bg_name
         title = thread_title or self.environment.get("CLAUDE_NOTIFY_TITLE", "Claude Code")
         if not thread_title and cwd:
             title = _project_title(cwd, title)
         title = _short_display_text(_first_plain_line(title), 48)
-        coordinate = _tmux_coordinate(self.environment)
+        if tmux_pane:
+            coordinate = _tmux_coordinate(self.environment)
+        elif bg_pane is not None:
+            coordinate = _pane_coordinate(bg_pane)
+        else:
+            coordinate = ""
         if coordinate:
             title = f"{coordinate} · {title}"
         if event.lower() != "stop":
@@ -1246,18 +1318,30 @@ class AgentNotifications:
             _first_plain_line(message) or _first_plain_line(fallback), 140, "..."
         )
         session_id = _compact(payload.get("session_id"))
-        if session_id:
+        group_identity = session_id or canonical_job_id
+        if group_identity:
             # Other panes must not replace this session's notification.
-            group += "-" + hashlib.sha256(session_id.encode()).hexdigest()[:16]
+            group += "-" + hashlib.sha256(group_identity.encode()).hexdigest()[:16]
         action = ""
+        pane_id = tmux_pane
         home = Path(
             self.environment.get("HOME", str(Path.home()))
         ).expanduser()
-        focus_script = home / ".claude" / "hooks" / "focus-tmux.sh"
-        if _executable(focus_script):
-            target = _tmux_focus_target(self.environment)
-            if any(target):
-                action = shlex.join([str(focus_script), *target])
+        focus_script = _claude_focus_script(self.environment, home)
+        if tmux_pane:
+            if _executable(focus_script):
+                target = _tmux_focus_target(self.environment)
+                if any(target):
+                    action = shlex.join([str(focus_script), *target])
+        elif canonical_job_id:
+            if bg_pane is not None:
+                pane_id = str(bg_pane.get("pane_id") or "")
+            if bg_pane is not None or _executable(focus_script):
+                action = _build_claude_bg_focus_action(
+                    canonical_job_id,
+                    self.environment,
+                    home=home,
+                )
         return Notification(
             title=title,
             subtitle=subtitle,
@@ -1267,6 +1351,7 @@ class AgentNotifications:
             event=event,
             group=group,
             action=action,
+            pane_id=pane_id,
         )
 
     def _grok_notification(self, payload: dict[str, object]) -> Notification:
@@ -3258,3 +3343,352 @@ def _tmux_coordinate(environment: Mapping[str, str]) -> str:
     if not all(part.isdecimal() for part in (session_id, window_index, pane_index)):
         return ""
     return f"{session_id}:{window_index}:{pane_index}"
+
+
+_CLAUDE_BG_PANE_SEP = "\x1f"
+_CLAUDE_BG_PANE_FORMAT = _CLAUDE_BG_PANE_SEP.join(
+    (
+        "#{pane_id}",
+        "#{session_id}",
+        "#{session_name}",
+        "#{window_id}",
+        "#{window_index}",
+        "#{pane_index}",
+        "#{pane_active}",
+        "#{window_active}",
+        "#{pane_current_command}",
+        "#{pane_tty}",
+        "#{pane_title}",
+        "#{@tmux-window-wrap-activity-record}",
+    )
+)
+
+
+def _claude_bg_module():
+    lib_dir = str(Path(__file__).resolve().parent)
+    if lib_dir not in sys.path:
+        sys.path.insert(0, lib_dir)
+    import claude_bg
+
+    return claude_bg
+
+
+def _claude_tmux_command(environment: Mapping[str, str]) -> list[str]:
+    configured = environment.get("AIPANE_TMUX") or environment.get("TMUX_BIN")
+    if configured:
+        return shlex.split(configured)
+    for candidate in ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux"):
+        if Path(candidate).exists():
+            return [candidate]
+    return ["tmux"]
+
+
+def _claude_focus_script(environment: Mapping[str, str], home: Path) -> Path:
+    default_script = home / ".claude" / "hooks" / "focus-tmux.sh"
+    if _executable(default_script):
+        return default_script
+    cfg = _claude_bg_module().claude_config_dir(environment, home=home)
+    alt_script = cfg / "hooks" / "focus-tmux.sh"
+    if alt_script != default_script and _executable(alt_script):
+        return alt_script
+    return default_script
+
+
+def _claude_notify_executable(home: Path) -> Path:
+    local_bin = home / ".local" / "bin" / "aipane-claude-notify"
+    if _executable(local_bin):
+        return local_bin
+    return Path(__file__).resolve().parents[1] / "bin" / "aipane-claude-notify"
+
+
+def _build_claude_bg_focus_action(
+    job_id: str,
+    environment: Mapping[str, str],
+    *,
+    home: Path,
+) -> str:
+    notify_bin = _claude_notify_executable(home)
+    if not _executable(notify_bin):
+        return ""
+    args = [str(notify_bin), "--focus-bg", job_id]
+    raw_config_dir = environment.get("CLAUDE_CONFIG_DIR", "").strip()
+    if raw_config_dir:
+        args.extend(["--config-dir", raw_config_dir])
+    return shlex.join(args)
+
+
+def _pane_coordinate(pane: Mapping[str, object]) -> str:
+    session_id = str(pane.get("session_id") or "").strip().removeprefix("$")
+    window_index = str(pane.get("window_index") or "").strip()
+    pane_index = str(pane.get("pane_index") or "").strip()
+    if not all(part.isdecimal() for part in (session_id, window_index, pane_index)):
+        return ""
+    return f"{session_id}:{window_index}:{pane_index}"
+
+
+def _list_tmux_panes_for_claude_bg(
+    environment: Mapping[str, str],
+) -> list[dict[str, object]]:
+    command = _claude_tmux_command(environment)
+    if not command:
+        return []
+    try:
+        result = subprocess.run(
+            [*command, "list-panes", "-a", "-F", _CLAUDE_BG_PANE_FORMAT],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+            env=dict(environment),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    panes: list[dict[str, object]] = []
+    for line in result.stdout.splitlines():
+        if not line:
+            continue
+        parts = line.split(_CLAUDE_BG_PANE_SEP, 11)
+        if len(parts) < 11 or not parts[0]:
+            continue
+        pane_id, session_id, session_name, window_id, window_index, pane_index = parts[:6]
+        panes.append(
+            {
+                "pane_id": pane_id,
+                "session_id": session_id,
+                "session_name": session_name,
+                "window_id": window_id,
+                "window_index": window_index,
+                "pane_index": pane_index,
+                "pane_active": parts[6] == "1",
+                "window_active": parts[7] == "1",
+                "current_command": parts[8],
+                "pane_tty": parts[9],
+                "pane_title": parts[10],
+                "activity_record": parts[11] if len(parts) > 11 else "",
+                "tmux_target": f"{session_name}:{window_id}.{pane_id}",
+            }
+        )
+    return panes
+
+
+def _make_tmux_capture_pane(environment: Mapping[str, str]) -> Callable[[str], str]:
+    command = _claude_tmux_command(environment)
+    env_copy = dict(environment)
+
+    def _capture(pane_id: str) -> str:
+        if not pane_id or not command:
+            return ""
+        try:
+            result = subprocess.run(
+                [*command, "capture-pane", "-p", "-t", pane_id],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=2,
+                env=env_copy,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return result.stdout or ""
+
+    return _capture
+
+
+def _bg_previous_bindings(
+    panes: list[dict[str, object]],
+) -> dict[str, Mapping[str, object]]:
+    prev: dict[str, Mapping[str, object]] = {}
+    for pane in panes:
+        raw_act = pane.get("activity_record")
+        rec: Mapping[str, object] | None = None
+        if isinstance(raw_act, Mapping):
+            rec = raw_act
+        elif isinstance(raw_act, str) and raw_act.strip():
+            try:
+                parsed = json.loads(raw_act)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, Mapping):
+                rec = parsed
+        if rec is None:
+            continue
+        bg = rec.get("claude_bg")
+        if not isinstance(bg, Mapping) or not bg:
+            bg = rec.get("claude_bg_prior")
+        if not isinstance(bg, Mapping) or not bg:
+            continue
+        pane_id = str(pane.get("pane_id") or "").strip()
+        if pane_id:
+            prev[pane_id] = bg
+    return prev
+
+
+def _bg_pane_priority(pane: Mapping[str, object]) -> tuple[int, int]:
+    pane_active = bool(pane.get("pane_active"))
+    window_active = bool(pane.get("window_active"))
+    return (
+        1 if (window_active and pane_active) else 0,
+        1 if window_active else 0,
+    )
+
+
+def _resolve_claude_bg_attached_pane(
+    job_id: str,
+    *,
+    snapshot: object,
+    environment: Mapping[str, str],
+    tmux_panes_loader: Callable[[Mapping[str, str]], list[dict[str, object]]] | None = None,
+    capture_pane: Callable[[str], str] | None = None,
+    process_tty_lookup: Callable[[int], str] | None = None,
+) -> tuple[object | None, dict[str, object] | None]:
+    raw_panes = (
+        tmux_panes_loader(environment)
+        if tmux_panes_loader is not None
+        else _list_tmux_panes_for_claude_bg(environment)
+    )
+    if not raw_panes:
+        return None, None
+    panes: list[dict[str, object]] = []
+    for item in raw_panes:
+        if not isinstance(item, Mapping):
+            continue
+        pane = dict(item)
+        if not (pane.get("tmux_target") or pane.get("claude_target") or pane.get("target")):
+            sess = str(pane.get("session_name") or "").strip()
+            win = str(pane.get("window_id") or "").strip()
+            pid = str(pane.get("pane_id") or "").strip()
+            if sess and win and pid:
+                pane["tmux_target"] = f"{sess}:{win}.{pid}"
+        panes.append(pane)
+    if not panes:
+        return None, None
+
+    claude_bg_mod = _claude_bg_module()
+    previous_bindings = _bg_previous_bindings(panes)
+    effective_capture = capture_pane or _make_tmux_capture_pane(environment)
+    tty_cache: dict[int, str] = {}
+    base_tty_lookup = (
+        claude_bg_mod.default_process_tty
+        if process_tty_lookup is None
+        else process_tty_lookup
+    )
+
+    def _cached_tty_lookup(pid: int) -> str:
+        if pid not in tty_cache:
+            try:
+                tty_cache[pid] = base_tty_lookup(pid)
+            except (OSError, subprocess.SubprocessError):
+                tty_cache[pid] = ""
+        return tty_cache[pid]
+
+    bindings = claude_bg_mod.find_attached_panes_for_job(
+        snapshot,
+        job_id,
+        panes,
+        capture_pane=effective_capture,
+        previous_bindings=previous_bindings,
+        process_tty_lookup=_cached_tty_lookup,
+    )
+    if not bindings:
+        return None, None
+
+    pane_by_id = {
+        str(p.get("pane_id") or "").strip(): p
+        for p in panes
+        if str(p.get("pane_id") or "").strip()
+    }
+    matched: list[tuple[object, dict[str, object]]] = []
+    for binding in bindings:
+        pane = pane_by_id.get(binding.pane_id)
+        if pane is not None:
+            matched.append((binding, pane))
+    if not matched:
+        return None, None
+    return max(matched, key=lambda pair: _bg_pane_priority(pair[1]))
+
+
+def focus_claude_bg_job(
+    job_id: str,
+    *,
+    environment: Mapping[str, str] | None = None,
+    config_dir: str | Path | None = None,
+    tmux_panes_loader: Callable[[Mapping[str, str]], list[dict[str, object]]] | None = None,
+    capture_pane: Callable[[str], str] | None = None,
+    process_exists: Callable[[int], bool] | None = None,
+    process_tty_lookup: Callable[[int], str] | None = None,
+    run_command: Callable[[list[str], float], bool] | None = None,
+) -> bool:
+    """Focus a live tmux pane currently attached to Claude background `job_id`.
+
+    Checks live attachments at click time; returns False without switching focus
+    if no pane is currently attached to `job_id`.
+    """
+    cleaned_job_id = str(job_id or "").strip()
+    if not cleaned_job_id:
+        return False
+    env = dict(os.environ if environment is None else environment)
+    if config_dir is not None and str(config_dir).strip():
+        env["CLAUDE_CONFIG_DIR"] = str(Path(str(config_dir).strip()).expanduser())
+
+    claude_bg_mod = _claude_bg_module()
+    snapshot = claude_bg_mod.load_claude_bg_snapshot(
+        env,
+        process_exists=process_exists,
+    )
+    _, preferred_pane = _resolve_claude_bg_attached_pane(
+        cleaned_job_id,
+        snapshot=snapshot,
+        environment=env,
+        tmux_panes_loader=tmux_panes_loader,
+        capture_pane=capture_pane,
+        process_tty_lookup=process_tty_lookup,
+    )
+    if preferred_pane is None:
+        return False
+
+    session_name = str(preferred_pane.get("session_name") or "").strip()
+    window_id = str(preferred_pane.get("window_id") or "").strip()
+    pane_id = str(preferred_pane.get("pane_id") or "").strip()
+    window_index = str(preferred_pane.get("window_index") or "").strip()
+    if not any((session_name, window_id, pane_id, window_index)):
+        return False
+
+    def _exec(cmd: list[str], timeout: float) -> bool:
+        if run_command is not None:
+            try:
+                return bool(run_command(cmd, timeout))
+            except Exception:
+                return False
+        try:
+            proc = subprocess.run(
+                cmd,
+                check=False,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout,
+                env=env,
+            )
+            return proc.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    home = Path(env.get("HOME", str(Path.home()))).expanduser()
+    focus_script = _claude_focus_script(env, home)
+    if _executable(focus_script):
+        return _exec([str(focus_script), session_name, window_id, pane_id, window_index], 5.0)
+
+    tmux_cmd = _claude_tmux_command(env)
+    if tmux_cmd and pane_id:
+        target_win = (
+            f"{session_name}:{window_index}"
+            if (session_name and window_index)
+            else window_id
+        )
+        if target_win:
+            _exec([*tmux_cmd, "switch-client", "-t", target_win], 3.0)
+            _exec([*tmux_cmd, "select-window", "-t", target_win], 3.0)
+        return _exec([*tmux_cmd, "select-pane", "-t", pane_id], 3.0)
+    return False

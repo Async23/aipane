@@ -16,7 +16,35 @@ if str(LIB_DIR) not in sys.path:
 from agent_notifications import (  # noqa: E402
     AgentNotifications,
     MacOSNotificationAdapter,
+    focus_claude_bg_job,
 )
+
+
+def _parse_focus_bg_args(argv: list[str]) -> tuple[bool, str, str]:
+    is_focus_bg = False
+    job_id = ""
+    config_dir = ""
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--focus-bg":
+            is_focus_bg = True
+            if idx + 1 < len(argv) and not argv[idx + 1].startswith("--"):
+                job_id = argv[idx + 1]
+                idx += 2
+                continue
+        elif arg.startswith("--focus-bg="):
+            is_focus_bg = True
+            job_id = arg.split("=", 1)[1]
+        elif arg == "--config-dir":
+            if idx + 1 < len(argv):
+                config_dir = argv[idx + 1]
+                idx += 2
+                continue
+        elif arg.startswith("--config-dir="):
+            config_dir = arg.split("=", 1)[1]
+        idx += 1
+    return is_focus_bg, job_id.strip(), config_dir.strip()
 
 
 def read_payload() -> dict[str, object] | None:
@@ -30,14 +58,33 @@ def read_payload() -> dict[str, object] | None:
     return payload if isinstance(payload, dict) else None
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
     environment = os.environ.copy()
+    is_focus_bg, job_id, config_dir = _parse_focus_bg_args(args)
+    if is_focus_bg:
+        if job_id:
+            try:
+                focus_claude_bg_job(
+                    job_id,
+                    environment=environment,
+                    config_dir=config_dir or None,
+                )
+            except Exception as error:
+                print(
+                    json.dumps(
+                        {"event": "notify_focus_bg_error", "error": type(error).__name__}
+                    ),
+                    file=sys.stderr,
+                )
+        return 0
+
     payload = read_payload()
     if payload is None:
         return 0
     payload["_fallback_message"] = (
-        sys.argv[1]
-        if len(sys.argv) > 1
+        args[0]
+        if args
         else environment.get("CLAUDE_NOTIFY_MESSAGE") or "任务已完成"
     )
     preview = environment.get("CLAUDE_NOTIFY_DRY_RUN", "").lower() in {
