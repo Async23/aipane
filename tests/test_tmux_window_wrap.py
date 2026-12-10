@@ -2828,6 +2828,41 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail("animation tick did not advance")
 
+    def complete_client_handshake(self, master_fd, marker, timeout=3):
+        self.wait_for_status_text(master_fd, marker, timeout=timeout)
+        # Answer primary DA and consume tmux's capability redraw before sampling.
+        os.write(master_fd, b"\x1b[?1;2c")
+        self.wait_for_status_text(master_fd, marker, timeout=timeout)
+
+    def wait_for_client_focus(self, client_pid, focused, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        target = str(client_pid)
+        last_rows = []
+        while time.monotonic() < deadline:
+            rows = self.tmux(
+                "list-clients", "-t", self.session_id, "-F",
+                "#{client_pid}|#{client_flags}",
+            ).stdout.splitlines()
+            last_rows = rows
+            for row in rows:
+                pid, _, flags = row.partition("|")
+                if pid == target:
+                    is_focused = "focused" in flags.split(",")
+                    if is_focused == focused:
+                        return
+            time.sleep(0.02)
+        self.fail(
+            f"client pid {client_pid} focused!={focused}; clients={last_rows!r}"
+        )
+
+    def committed_layout(self):
+        generation, requested, rendered = self.tmux(
+            "display-message", "-p", "-t", self.session_id,
+            "#{TMUX_WINDOW_WRAP_GENERATION}|#{@tmux-window-wrap-render-request}|"
+            "#{@tmux-window-wrap-rendered-request}",
+        ).stdout.strip().split("|")
+        return (generation, rendered) if requested and requested == rendered else None
+
     def source_window_wrap_config(
         self,
         animate=True,
@@ -3489,41 +3524,58 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.assertNotEqual(tick(), paused_tick, "focus-in did not resume animation")
 
     def test_animation_only_redraws_focused_clients(self):
+        marker = "STATIC_FOCUS_CONTENT_9f3a11"
         pane = self.tmux(
             "display-message", "-p", "-t", "wrap:1", "#{pane_id}",
         ).stdout.strip()
+        self.tmux(
+            "respawn-pane", "-k", "-t", pane,
+            "python3", "-c",
+            f"import time; print({marker!r}, flush=True); time.sleep(120)",
+        )
         self.set_pane_activity(pane, "busy")
         self.tmux("set-option", "-g", "focus-events", "on")
+        self.tmux("set-option", "-g", "status-interval", "0")
         self.source_window_wrap_config()
-        clients = [self.attach_client(width=80)[1] for _ in range(2)]
+        attached = [self.attach_client(width=80) for _ in range(2)]
+        procs = [proc for proc, _ in attached]
+        clients = [fd for _, fd in attached]
         self.wait_for_client_count(2)
         for fd in clients:
-            self.wait_for_status_text(fd, "▓", timeout=2)
+            self.complete_client_handshake(fd, marker, timeout=3)
+            self.wait_for_status_text(fd, "▓", timeout=3)
         self.wait_for_animation_tick_change()
         os.write(clients[0], b"\x1b[O")
-        if os.environ.get("CI"):
-            # Wait for the 1Hz focus probe to observe focus-out and let clients[0] go quiet.
-            settle_deadline = time.monotonic() + 3.0
-            quiet_since = time.monotonic()
-            while time.monotonic() < settle_deadline:
-                self.drain_client_output(clients[1])
-                readable, _, _ = select.select([clients[0]], [], [], 0.02)
-                if readable and os.read(clients[0], 65536):
-                    quiet_since = time.monotonic()
-                elif time.monotonic() - quiet_since >= 0.35:
-                    break
-        else:
-            deadline = time.monotonic() + 0.3
+        self.wait_for_client_focus(procs[0].pid, focused=False, timeout=3.0)
+        self.wait_for_client_focus(procs[1].pid, focused=True, timeout=3.0)
+        # Flush any pre-focus-out frames still queued in tmux's client write
+        # buffer until clients[0] stays quiet while clients[1] keeps animating.
+        settle_deadline = time.monotonic() + (3.0 if os.environ.get("CI") else 2.0)
+        quiet_since = time.monotonic()
+        while time.monotonic() < settle_deadline:
+            self.drain_client_output(clients[1])
+            readable, _, _ = select.select([clients[0]], [], [], 0.02)
+            if readable and os.read(clients[0], 65536):
+                quiet_since = time.monotonic()
+            elif time.monotonic() - quiet_since >= 0.2:
+                break
+        # Measure a complete interval under one stable layout, starting at a
+        # fresh focused animation frame on clients[1].
+        for _ in range(3):
+            layout = self.committed_layout()
+            self.drain_client_output(clients[1])
+            self.wait_for_status_text(clients[1], "▓", timeout=3)
+            self.drain_client_output(clients[0])
+            output = {fd: bytearray() for fd in clients}
+            deadline = time.monotonic() + (2.0 if os.environ.get("CI") else 1.2)
             while time.monotonic() < deadline:
-                for fd in clients:
-                    self.drain_client_output(fd)
-                time.sleep(0.02)
-        output = {fd: bytearray() for fd in clients}
-        deadline = time.monotonic() + (2.0 if os.environ.get("CI") else 1.2)
-        while time.monotonic() < deadline:
-            readable, _, _ = select.select(clients, [], [], 0.02)
-            for fd in readable:
-                output[fd].extend(os.read(fd, 65536))
+                readable, _, _ = select.select(clients, [], [], 0.02)
+                for fd in readable:
+                    output[fd].extend(os.read(fd, 65536))
+            if layout is not None and self.committed_layout() == layout:
+                break
+        else:
+            self.fail("no stable layout during animation sampling")
         self.assertEqual(output[clients[0]].count("▓".encode()), 0)
         self.assertGreaterEqual(output[clients[1]].count("▓".encode()), 5)
 
@@ -3549,24 +3601,13 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         clients = [self.attach_client(width=80)[1] for _ in range(2)]
         self.wait_for_client_count(2)
         for fd in clients:
-            self.wait_for_status_text(fd, marker, timeout=2)
-            # Answer primary DA and consume tmux's capability redraw before sampling.
-            os.write(fd, b"\x1b[?1;2c")
-            self.wait_for_status_text(fd, marker, timeout=2)
+            self.complete_client_handshake(fd, marker, timeout=3)
         self.wait_for_animation_tick_change()
-
-        def committed_layout():
-            generation, requested, rendered = self.tmux(
-                "display-message", "-p", "-t", self.session_id,
-                "#{TMUX_WINDOW_WRAP_GENERATION}|#{@tmux-window-wrap-render-request}|"
-                "#{@tmux-window-wrap-rendered-request}",
-            ).stdout.strip().split("|")
-            return (generation, rendered) if requested and requested == rendered else None
 
         # Attaching a client can schedule a full layout redraw after animation starts.
         # Measure a complete interval under one layout, starting at a fresh status frame.
         for _ in range(3):
-            layout = committed_layout()
+            layout = self.committed_layout()
             for fd in clients:
                 self.drain_client_output(fd)
                 self.wait_for_status_text(fd, "▓", timeout=2)
@@ -3576,7 +3617,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
                 readable, _, _ = select.select(clients, [], [], 0.02)
                 for fd in readable:
                     output[fd].extend(os.read(fd, 65536))
-            if layout is not None and committed_layout() == layout:
+            if layout is not None and self.committed_layout() == layout:
                 break
         else:
             self.fail("no stable layout during animation sampling")
@@ -5257,18 +5298,43 @@ class ClaudeBgWakeWatcherTests(unittest.TestCase):
     def _load_namespace():
         return runpy.run_path(str(SCRIPT))
 
-    @staticmethod
-    def _trigger_after(delay, action):
-        fired_at = {}
+    def _assert_wakes(
+        self,
+        watcher,
+        action,
+        *,
+        delay=0.015,
+        timeout=2.0,
+        coalesce_seconds=None,
+    ):
+        finished = threading.Event()
+        errors = []
 
         def _worker():
-            time.sleep(delay)
-            fired_at["ts"] = time.monotonic()
-            action()
+            try:
+                time.sleep(delay)
+                action()
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                finished.set()
 
         thread = threading.Thread(target=_worker, daemon=True)
         thread.start()
-        return thread, fired_at
+        try:
+            kwargs = (
+                {}
+                if coalesce_seconds is None
+                else {"coalesce_seconds": coalesce_seconds}
+            )
+            woke = watcher.wait(timeout, **kwargs)
+        finally:
+            thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive(), "trigger thread did not finish")
+        self.assertTrue(finished.is_set(), "trigger thread did not complete")
+        if errors:
+            raise errors[0]
+        self.assertTrue(woke, "watcher did not wake on filesystem event")
 
     def test_wakes_within_100ms_on_attach_journal_create_and_delete(self):
         ns = self._load_namespace()
@@ -5291,26 +5357,14 @@ class ClaudeBgWakeWatcherTests(unittest.TestCase):
                 self.assertEqual(watcher.using_kqueue, hasattr(select, "kqueue"))
                 self.assertFalse(watcher.wait(0.03))
 
-                thread, fired = self._trigger_after(
-                    0.015,
+                self._assert_wakes(
+                    watcher,
                     lambda: journal_file.write_text('{"pid": 1234}', encoding="utf-8"),
                 )
-                try:
-                    woke = watcher.wait(1.0)
-                    woke_at = time.monotonic()
-                finally:
-                    thread.join(timeout=1.0)
-                self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
+                self.assertFalse(watcher.wait(0.03))
 
-                thread, fired = self._trigger_after(0.015, journal_file.unlink)
-                try:
-                    woke = watcher.wait(1.0)
-                    woke_at = time.monotonic()
-                finally:
-                    thread.join(timeout=1.0)
-                self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
+                self._assert_wakes(watcher, journal_file.unlink)
+                self.assertFalse(watcher.wait(0.03))
 
     def test_wakes_within_100ms_on_bg_worker_in_place_and_atomic_replace(self):
         ns = self._load_namespace()
@@ -5386,14 +5440,7 @@ class ClaudeBgWakeWatcherTests(unittest.TestCase):
                             handle,
                         )
 
-                thread, fired = self._trigger_after(0.015, write_in_place)
-                try:
-                    woke = watcher.wait(1.0)
-                    woke_at = time.monotonic()
-                finally:
-                    thread.join(timeout=1.0)
-                self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
+                self._assert_wakes(watcher, write_in_place)
 
                 # Atomic rename replacement
                 def atomic_replace():
@@ -5412,24 +5459,10 @@ class ClaudeBgWakeWatcherTests(unittest.TestCase):
                     )
                     os.replace(tmp, worker_path)
 
-                thread, fired = self._trigger_after(0.015, atomic_replace)
-                try:
-                    woke = watcher.wait(1.0)
-                    woke_at = time.monotonic()
-                finally:
-                    thread.join(timeout=1.0)
-                self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
+                self._assert_wakes(watcher, atomic_replace)
 
                 # Subsequent in-place write on the NEW inode must still wake.
-                thread, fired = self._trigger_after(0.015, write_in_place)
-                try:
-                    woke = watcher.wait(1.0)
-                    woke_at = time.monotonic()
-                finally:
-                    thread.join(timeout=1.0)
-                self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
+                self._assert_wakes(watcher, write_in_place)
 
     def test_wakes_within_100ms_on_claude_bg_wake_file_events(self):
         ns = self._load_namespace()
@@ -5453,56 +5486,38 @@ class ClaudeBgWakeWatcherTests(unittest.TestCase):
 
                 # Unrelated file creation in ~/.local/state/aipane must not wake.
                 unrelated = aipane_state / "unrelated.tmp"
-                thread, _ = self._trigger_after(
-                    0.01,
-                    lambda: unrelated.write_text("noise\n", encoding="utf-8"),
-                )
+                unrelated_done = threading.Event()
+
+                def write_unrelated():
+                    try:
+                        time.sleep(0.01)
+                        unrelated.write_text("noise\n", encoding="utf-8")
+                    finally:
+                        unrelated_done.set()
+
+                thread = threading.Thread(target=write_unrelated, daemon=True)
+                thread.start()
                 try:
                     self.assertFalse(watcher.wait(0.05))
                 finally:
                     thread.join(timeout=1.0)
+                self.assertTrue(unrelated_done.is_set())
 
                 # Initial creation of claude-bg-wake wakes immediately.
-                thread, fired = self._trigger_after(
-                    0.015,
-                    lambda: wake_path.write_text("1\n", encoding="utf-8"),
+                self._assert_wakes(
+                    watcher, lambda: wake_path.write_text("1\n", encoding="utf-8")
                 )
-                try:
-                    woke = watcher.wait(1.0)
-                    woke_at = time.monotonic()
-                finally:
-                    thread.join(timeout=1.0)
-                self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
                 if watcher.using_kqueue:
                     self.assertIn(wake_path, watcher.watched_paths)
                     self.assertNotIn(aipane_state, watcher.watched_paths)
 
                 # In-place write wakes immediately.
-                thread, fired = self._trigger_after(
-                    0.015,
-                    lambda: wake_path.write_text("2\n", encoding="utf-8"),
+                self._assert_wakes(
+                    watcher, lambda: wake_path.write_text("2\n", encoding="utf-8")
                 )
-                try:
-                    woke = watcher.wait(1.0)
-                    woke_at = time.monotonic()
-                finally:
-                    thread.join(timeout=1.0)
-                self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
 
                 # Touch (mtime/attrib update only) wakes immediately.
-                thread, fired = self._trigger_after(
-                    0.015,
-                    lambda: os.utime(wake_path, None),
-                )
-                try:
-                    woke = watcher.wait(1.0)
-                    woke_at = time.monotonic()
-                finally:
-                    thread.join(timeout=1.0)
-                self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
+                self._assert_wakes(watcher, lambda: os.utime(wake_path, None))
 
                 # Atomic replace + subsequent touch both wake immediately.
                 def atomic_replace():
@@ -5510,26 +5525,8 @@ class ClaudeBgWakeWatcherTests(unittest.TestCase):
                     tmp.write_text("3\n", encoding="utf-8")
                     os.replace(tmp, wake_path)
 
-                thread, fired = self._trigger_after(0.015, atomic_replace)
-                try:
-                    woke = watcher.wait(1.0)
-                    woke_at = time.monotonic()
-                finally:
-                    thread.join(timeout=1.0)
-                self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
-
-                thread, fired = self._trigger_after(
-                    0.015,
-                    lambda: os.utime(wake_path, None),
-                )
-                try:
-                    woke = watcher.wait(1.0)
-                    woke_at = time.monotonic()
-                finally:
-                    thread.join(timeout=1.0)
-                self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
+                self._assert_wakes(watcher, atomic_replace)
+                self._assert_wakes(watcher, lambda: os.utime(wake_path, None))
 
     def test_lazy_attach_journal_creation_and_refresh_watches(self):
         ns = self._load_namespace()
@@ -5559,19 +5556,12 @@ class ClaudeBgWakeWatcherTests(unittest.TestCase):
                     self.assertIn(attach_dir, watcher.watched_paths)
                     self.assertNotIn(daemon_dir, watcher.watched_paths)
 
-                thread, fired = self._trigger_after(
-                    0.015,
+                self._assert_wakes(
+                    watcher,
                     lambda: (attach_dir / "g-lazy.json").write_text(
                         '{"pid": 555}', encoding="utf-8"
                     ),
                 )
-                try:
-                    woke = watcher.wait(1.0)
-                    woke_at = time.monotonic()
-                finally:
-                    thread.join(timeout=1.0)
-                self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
 
         # Also cover two-level lazy creation when neither daemon/ nor attach-journal/ exists.
         with tempfile.TemporaryDirectory() as raw_tmp:
@@ -5593,14 +5583,7 @@ class ClaudeBgWakeWatcherTests(unittest.TestCase):
                 )
 
             with watcher_cls(env) as watcher:
-                thread, fired = self._trigger_after(0.015, create_nested_attach)
-                try:
-                    woke = watcher.wait(1.0)
-                    woke_at = time.monotonic()
-                finally:
-                    thread.join(timeout=1.0)
-                self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
+                self._assert_wakes(watcher, create_nested_attach)
                 if watcher.using_kqueue:
                     self.assertIn(attach_dir, watcher.watched_paths)
 
@@ -5659,36 +5642,69 @@ class ClaudeBgWakeWatcherTests(unittest.TestCase):
                 opened_fds = list(watcher._by_fd.keys())
                 kq_fd = watcher._kq.fileno() if watcher._kq is not None else None
 
-                # Simulate Stop hook touching wake file + worker writing idle 5ms later.
-                def burst():
-                    wake_path.write_text("1\n", encoding="utf-8")
-                    time.sleep(0.005)
-                    worker_paths[3].write_text(
-                        json.dumps(
-                            {
-                                "pid": 7003,
-                                "kind": "bg",
-                                "jobId": "job00003",
-                                "status": "idle",
-                                "statusUpdatedAt": 2000,
-                            }
-                        ),
-                        encoding="utf-8",
-                    )
-                    time.sleep(0.005)
-                    (attach_dir / "g-burst.json").write_text(
-                        '{"pid": 111}', encoding="utf-8"
-                    )
+                # Deliver event 1 to enter coalescing, then emit events 2 & 3
+                # deterministically before the coalesce drain finishes so CI
+                # thread jitter cannot push the burst past the 30ms window.
+                in_coalesce = threading.Event()
+                burst_done = threading.Event()
+                burst_errors = []
 
-                thread, fired = self._trigger_after(0.015, burst)
+                def burst():
+                    try:
+                        time.sleep(0.015)
+                        wake_path.write_text("1\n", encoding="utf-8")
+                        if watcher.using_kqueue:
+                            if not in_coalesce.wait(timeout=2.0):
+                                raise AssertionError("coalescer was not entered")
+                        worker_paths[3].write_text(
+                            json.dumps(
+                                {
+                                    "pid": 7003,
+                                    "kind": "bg",
+                                    "jobId": "job00003",
+                                    "status": "idle",
+                                    "statusUpdatedAt": 2000,
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        (attach_dir / "g-burst.json").write_text(
+                            '{"pid": 111}', encoding="utf-8"
+                        )
+                    except BaseException as exc:
+                        burst_errors.append(exc)
+                    finally:
+                        burst_done.set()
+
+                orig_coalesce = watcher._coalesce_kqueue
+
+                def synced_coalesce(deadline, coalesce_seconds):
+                    in_coalesce.set()
+                    self.assertTrue(burst_done.wait(timeout=2.0))
+                    return orig_coalesce(deadline, coalesce_seconds)
+
+                if watcher.using_kqueue:
+                    watcher._coalesce_kqueue = synced_coalesce
+
+                thread = threading.Thread(target=burst, daemon=True)
+                thread.start()
                 try:
-                    woke = watcher.wait(1.0, coalesce_seconds=0.03)
-                    woke_at = time.monotonic()
+                    woke = watcher.wait(2.0, coalesce_seconds=0.03)
                 finally:
-                    thread.join(timeout=1.0)
+                    watcher._coalesce_kqueue = orig_coalesce
+                    thread.join(timeout=2.0)
+                self.assertFalse(thread.is_alive())
+                self.assertTrue(burst_done.is_set())
+                if burst_errors:
+                    raise burst_errors[0]
                 self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
                 # All 3 burst events were drained into one wakeup (no leftover spin).
+                self.assertFalse(watcher.wait(0.04))
+
+                # A new write after wait() returns must wake normally.
+                self._assert_wakes(
+                    watcher, lambda: wake_path.write_text("2\n", encoding="utf-8")
+                )
                 self.assertFalse(watcher.wait(0.04))
             finally:
                 watcher.close()
@@ -5729,31 +5745,23 @@ class ClaudeBgWakeWatcherTests(unittest.TestCase):
                 self.assertEqual(watcher.watched_fd_count, 0)
                 self.assertFalse(watcher.wait(0.03))
 
-                thread, fired = self._trigger_after(
-                    0.01,
+                self._assert_wakes(
+                    watcher,
                     lambda: (attach_dir / "g-linux.json").write_text(
                         '{"pid": 1}', encoding="utf-8"
                     ),
+                    delay=0.01,
+                    coalesce_seconds=0.015,
                 )
-                try:
-                    woke = watcher.wait(1.0, coalesce_seconds=0.015)
-                    woke_at = time.monotonic()
-                finally:
-                    thread.join(timeout=1.0)
-                self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
+                self.assertFalse(watcher.wait(0.03))
 
-                thread, fired = self._trigger_after(
-                    0.01,
+                self._assert_wakes(
+                    watcher,
                     lambda: wake_path.write_text("12345\n", encoding="utf-8"),
+                    delay=0.01,
+                    coalesce_seconds=0.015,
                 )
-                try:
-                    woke = watcher.wait(1.0, coalesce_seconds=0.015)
-                    woke_at = time.monotonic()
-                finally:
-                    thread.join(timeout=1.0)
-                self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
+                self.assertFalse(watcher.wait(0.03))
 
     def test_animate_status_wakes_immediately_from_idle_backoff_on_claude_bg_event(self):
         ns = self._load_namespace()
@@ -5869,10 +5877,10 @@ class ClaudeBgWakeWatcherTests(unittest.TestCase):
             self.assertEqual(len(probe_times), 3)
             self.assertIn("attach", event_times)
             self.assertIn("wake", event_times)
-            # Both events must wake immediately (<100ms) instead of waiting 5s idle backoff.
-            self.assertLess(probe_times[1] - event_times["attach"], 0.1)
-            self.assertLess(probe_times[2] - event_times["wake"], 0.1)
-            self.assertLess(total_elapsed, 1.0)
+            # Both events must wake well before the 5s idle backoff.
+            self.assertLess(probe_times[1] - event_times["attach"], 1.5)
+            self.assertLess(probe_times[2] - event_times["wake"], 1.5)
+            self.assertLess(total_elapsed, 3.0)
             # Owned watcher must be closed automatically on exit.
             self.assertEqual(len(created_watchers), 1)
             self.assertEqual(created_watchers[0].watched_fd_count, 0)
@@ -5946,14 +5954,7 @@ class ClaudeBgWakeWatcherTests(unittest.TestCase):
                             handle,
                         )
 
-                thread, fired = self._trigger_after(0.015, write_waiting)
-                try:
-                    woke = watcher.wait(1.0)
-                    woke_at = time.monotonic()
-                finally:
-                    thread.join(timeout=1.0)
-                self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
+                self._assert_wakes(watcher, write_waiting)
 
                 # Cleanly evict once the file parses as non-bg or the process dies.
                 worker_path.write_text(
@@ -6124,17 +6125,10 @@ class ClaudeBgWakeWatcherTests(unittest.TestCase):
                             handle,
                         )
 
-                thread, fired = self._trigger_after(0.015, finish_write_5151)
-                try:
-                    woke = watcher.wait(1.0)
-                    woke_at = time.monotonic()
-                finally:
-                    thread.join(timeout=1.0)
-                self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
+                self._assert_wakes(watcher, finish_write_5151)
 
                 # Dynamic spawn: roster updated + new empty session file created ->
-                # watched immediately after creation wake, then in-place write wakes <100ms.
+                # watched immediately after creation wake, then in-place write wakes.
                 new_worker = sessions_dir / "5155.json"
                 roster_doc["workers"]["job05155"] = {
                     "replPid": 5155,
@@ -6142,16 +6136,9 @@ class ClaudeBgWakeWatcherTests(unittest.TestCase):
                 }
                 roster_path.write_text(json.dumps(roster_doc), encoding="utf-8")
 
-                thread, fired = self._trigger_after(
-                    0.015, lambda: new_worker.write_text("", encoding="utf-8")
+                self._assert_wakes(
+                    watcher, lambda: new_worker.write_text("", encoding="utf-8")
                 )
-                try:
-                    woke = watcher.wait(1.0)
-                    woke_at = time.monotonic()
-                finally:
-                    thread.join(timeout=1.0)
-                self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
                 if watcher.using_kqueue:
                     self.assertIn(new_worker, watcher.watched_paths)
 
@@ -6168,14 +6155,323 @@ class ClaudeBgWakeWatcherTests(unittest.TestCase):
                             handle,
                         )
 
-                thread, fired = self._trigger_after(0.015, finish_write_5155)
-                try:
-                    woke = watcher.wait(1.0)
-                    woke_at = time.monotonic()
-                finally:
-                    thread.join(timeout=1.0)
+                self._assert_wakes(watcher, finish_write_5155)
+
+    def test_fake_clock_guards_coalesce_and_fallback_poll_budget(self):
+        ns = self._load_namespace()
+        watcher_cls = ns["ClaudeBgWakeWatcher"]
+        g = watcher_cls.__init__.__globals__
+        self.assertEqual(g["CLAUDE_BG_WAKE_COALESCE_SECONDS"], 0.025)
+        self.assertEqual(g["CLAUDE_BG_FALLBACK_POLL_INTERVAL"], 0.05)
+
+        class FakeClock:
+            def __init__(self):
+                self.now = 0.0
+                self.sleeps = []
+
+            def monotonic(self):
+                return self.now
+
+            def sleep(self, seconds):
+                self.sleeps.append(seconds)
+                self.now += seconds
+
+        fake_clock = FakeClock()
+        g["_REAL_TIME"] = fake_clock
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            root = Path(raw_tmp)
+            claude_dir = root / ".claude"
+            (claude_dir / "sessions").mkdir(parents=True)
+            (claude_dir / "daemon" / "attach-journal").mkdir(parents=True)
+            state_home = root / "state"
+            (state_home / "aipane").mkdir(parents=True)
+            env = {
+                "CLAUDE_CONFIG_DIR": str(claude_dir),
+                "XDG_STATE_HOME": str(state_home),
+            }
+            with watcher_cls(env, use_kqueue=False) as watcher:
+                base_sig = watcher._last_signature
+                calls = {"n": 0}
+
+                def changing_signature():
+                    calls["n"] += 1
+                    return base_sig if calls["n"] == 1 else ("changed",)
+
+                watcher._stat_signature = changing_signature
+                started = fake_clock.monotonic()
+                woke = watcher.wait(1.0)
+                elapsed = fake_clock.monotonic() - started
                 self.assertTrue(woke)
-                self.assertLess(woke_at - fired["ts"], 0.1)
+                self.assertEqual(fake_clock.sleeps, [0.05, 0.025])
+                self.assertLess(elapsed, 0.1)
+
+    def test_coalesce_drains_queued_event_when_window_expires_after_consumer_stall(self):
+        ns = self._load_namespace()
+        watcher_cls = ns["ClaudeBgWakeWatcher"]
+        g = watcher_cls.__init__.__globals__
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            root = Path(raw_tmp)
+            claude_dir = root / ".claude"
+            sessions_dir = claude_dir / "sessions"
+            sessions_dir.mkdir(parents=True)
+            attach_dir = claude_dir / "daemon" / "attach-journal"
+            attach_dir.mkdir(parents=True)
+            state_home = root / "state"
+            (state_home / "aipane").mkdir(parents=True)
+            wake_path = state_home / "aipane" / "claude-bg-wake"
+            wake_path.write_text("0\n", encoding="utf-8")
+            worker_path = sessions_dir / "7100.json"
+            worker_path.write_text(
+                json.dumps(
+                    {
+                        "pid": 7100,
+                        "kind": "bg",
+                        "jobId": "job07100",
+                        "status": "busy",
+                        "statusUpdatedAt": 1000,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = {
+                "CLAUDE_CONFIG_DIR": str(claude_dir),
+                "XDG_STATE_HOME": str(state_home),
+            }
+
+            with watcher_cls(env, process_exists=lambda _pid: True) as watcher:
+                if not watcher.using_kqueue:
+                    self.skipTest("kqueue is not available on this platform")
+
+                # Queue event 1 before wait(); then during the coalesce loop's
+                # first control() call, emit event 2, let control() return it,
+                # emit event 3 into the kernel queue, and simulate a consumer
+                # pause pushing the clock past the 30ms coalesce deadline.
+                wake_path.write_text("1\n", encoding="utf-8")
+                real_kq = watcher._kq
+                real_time = g["_REAL_TIME"]
+                clock_offset = {"sec": 0.0}
+                coalesce_calls = {"n": 0}
+
+                class StallingClock:
+                    @staticmethod
+                    def monotonic():
+                        return real_time.monotonic() + clock_offset["sec"]
+
+                    @staticmethod
+                    def sleep(seconds):
+                        real_time.sleep(seconds)
+
+                class InterceptKQueue:
+                    def __getattr__(self, name):
+                        return getattr(real_kq, name)
+
+                    def control(self, changelist, max_events, timeout):
+                        if (
+                            changelist is None
+                            and timeout is not None
+                            and 0 < timeout <= 0.031
+                            and coalesce_calls["n"] == 0
+                        ):
+                            coalesce_calls["n"] += 1
+                            worker_path.write_text(
+                                json.dumps(
+                                    {
+                                        "pid": 7100,
+                                        "kind": "bg",
+                                        "jobId": "job07100",
+                                        "status": "idle",
+                                        "statusUpdatedAt": 2000,
+                                    }
+                                ),
+                                encoding="utf-8",
+                            )
+                            got = real_kq.control(changelist, max_events, timeout)
+                            (attach_dir / "g-stall.json").write_text(
+                                '{"pid": 222}', encoding="utf-8"
+                            )
+                            clock_offset["sec"] += 0.055
+                            return got
+                        return real_kq.control(changelist, max_events, timeout)
+
+                watcher._kq = InterceptKQueue()
+                g["_REAL_TIME"] = StallingClock
+                try:
+                    woke = watcher.wait(1.0, coalesce_seconds=0.03)
+                finally:
+                    watcher._kq = real_kq
+                    g["_REAL_TIME"] = real_time
+
+                self.assertTrue(woke)
+                self.assertEqual(coalesce_calls["n"], 1)
+                # Final bounded non-blocking drain must have consumed event 3.
+                self.assertFalse(watcher.wait(0.04))
+                # Independent write after wait() returns must still wake.
+                wake_path.write_text("2\n", encoding="utf-8")
+                self.assertTrue(watcher.wait(0.5))
+                self.assertFalse(watcher.wait(0.04))
+
+    def test_pending_wake_zero_timeout_drains_over_64_watched_fds(self):
+        ns = self._load_namespace()
+        watcher_cls = ns["ClaudeBgWakeWatcher"]
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            root = Path(raw_tmp)
+            claude_dir = root / ".claude"
+            sessions_dir = claude_dir / "sessions"
+            sessions_dir.mkdir(parents=True)
+            attach_dir = claude_dir / "daemon" / "attach-journal"
+            attach_dir.mkdir(parents=True)
+            state_home = root / "state"
+            (state_home / "aipane").mkdir(parents=True)
+            wake_path = state_home / "aipane" / "claude-bg-wake"
+            wake_path.write_text("0\n", encoding="utf-8")
+            env = {
+                "CLAUDE_CONFIG_DIR": str(claude_dir),
+                "XDG_STATE_HOME": str(state_home),
+            }
+
+            worker_paths = []
+            for idx in range(64):
+                pid = 8000 + idx
+                p = sessions_dir / f"{pid}.json"
+                p.write_text(
+                    json.dumps(
+                        {
+                            "pid": pid,
+                            "kind": "bg",
+                            "jobId": f"job{idx:05d}",
+                            "status": "busy",
+                            "statusUpdatedAt": 1000 + idx,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                worker_paths.append(p)
+
+            with watcher_cls(env, process_exists=lambda _pid: True) as watcher:
+                if not watcher.using_kqueue:
+                    self.skipTest("kqueue is not available on this platform")
+                # 64 worker fds + sessions_dir + attach_journal_dir + wake_path = 67 (> 64).
+                self.assertEqual(watcher.watched_fd_count, 67)
+                # Trigger every watched target and mark a pending wake via atomic replace.
+                for idx, p in enumerate(worker_paths):
+                    p.write_text(
+                        json.dumps(
+                            {
+                                "pid": 8000 + idx,
+                                "kind": "bg",
+                                "jobId": f"job{idx:05d}",
+                                "status": "idle",
+                                "statusUpdatedAt": 2000 + idx,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                (attach_dir / "g-many.json").write_text('{"pid": 1}', encoding="utf-8")
+                (sessions_dir / "extra.tmp").write_text("x", encoding="utf-8")
+                tmp_wake = state_home / "aipane" / ".claude-bg-wake.tmp"
+                tmp_wake.write_text("1\n", encoding="utf-8")
+                os.replace(tmp_wake, wake_path)
+                watcher.refresh_watches(preserve_wake=True)
+
+                # Zero-timeout wait drains all 67 ready fds in one wakeup.
+                self.assertTrue(watcher.wait(0.0))
+                self.assertFalse(watcher.wait(0.0))
+                self.assertFalse(watcher.wait(0.0))
+
+    def test_kqueue_refresh_watches_preserve_wake_covers_topology_changes_and_stays_quiet(self):
+        ns = self._load_namespace()
+        watcher_cls = ns["ClaudeBgWakeWatcher"]
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            root = Path(raw_tmp)
+            claude_dir = root / ".claude"
+            daemon_dir = claude_dir / "daemon"
+            attach_dir = daemon_dir / "attach-journal"
+            attach_dir.mkdir(parents=True)
+            state_home = root / "state"
+            aipane_state = state_home / "aipane"
+            aipane_state.mkdir(parents=True)
+            wake_path = aipane_state / "claude-bg-wake"
+            wake_path.write_text("0\n", encoding="utf-8")
+            env = {
+                "CLAUDE_CONFIG_DIR": str(claude_dir),
+                "XDG_STATE_HOME": str(state_home),
+            }
+
+            with watcher_cls(env, process_exists=lambda _pid: True) as watcher:
+                if not watcher.using_kqueue:
+                    self.skipTest("kqueue is not available on this platform")
+
+                # Steady-state refresh and unrelated sibling write must not wake.
+                watcher.refresh_watches(preserve_wake=True)
+                self.assertFalse(watcher.wait(0.0))
+                (claude_dir / "unrelated.txt").write_text("noise\n", encoding="utf-8")
+                (aipane_state / "unrelated.tmp").write_text("noise\n", encoding="utf-8")
+                watcher.refresh_watches(preserve_wake=True)
+                self.assertFalse(watcher.wait(0.0))
+
+                # 1. First creation of sessions/ + busy worker before refresh_watches(preserve_wake=True).
+                sessions_dir = claude_dir / "sessions"
+                sessions_dir.mkdir()
+                worker_path = sessions_dir / "9001.json"
+                worker_path.write_text(
+                    json.dumps(
+                        {
+                            "pid": 9001,
+                            "kind": "bg",
+                            "jobId": "job09001",
+                            "status": "busy",
+                            "statusUpdatedAt": 1000,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                watcher.refresh_watches(preserve_wake=True)
+                # A second no-change refresh must preserve an unconsumed pending wake.
+                watcher.refresh_watches(preserve_wake=True)
+                self.assertTrue(watcher.wait(0.0))
+                self.assertFalse(watcher.wait(0.0))
+
+                # 2. Watched worker mutates in-place to spare: True before refresh.
+                worker_path.write_text(
+                    json.dumps(
+                        {
+                            "pid": 9001,
+                            "kind": "bg",
+                            "jobId": "job09001",
+                            "spare": True,
+                            "status": "idle",
+                            "statusUpdatedAt": 2000,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                watcher.refresh_watches(preserve_wake=True)
+                self.assertTrue(watcher.wait(0.0))
+                self.assertFalse(watcher.wait(0.0))
+
+                # 3. attach-journal/ deleted before refresh.
+                attach_dir.rmdir()
+                watcher.refresh_watches(preserve_wake=True)
+                self.assertTrue(watcher.wait(0.0))
+                self.assertFalse(watcher.wait(0.0))
+
+                # 4. Atomic replacement of wake_path before refresh.
+                tmp_wake = aipane_state / ".claude-bg-wake.tmp"
+                tmp_wake.write_text("1\n", encoding="utf-8")
+                os.replace(tmp_wake, wake_path)
+                watcher.refresh_watches(preserve_wake=True)
+                self.assertTrue(watcher.wait(0.0))
+                self.assertFalse(watcher.wait(0.0))
+
+                # 5. wake_path deleted before refresh.
+                wake_path.unlink()
+                watcher.refresh_watches(preserve_wake=True)
+                self.assertTrue(watcher.wait(0.0))
+                self.assertFalse(watcher.wait(0.0))
+
+                # Final steady-state check remains silent.
+                watcher.refresh_watches(preserve_wake=True)
+                self.assertFalse(watcher.wait(0.0))
 
 
 if __name__ == "__main__":

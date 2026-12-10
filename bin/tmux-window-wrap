@@ -1877,8 +1877,7 @@ class ClaudeBgWakeWatcher:
             self._last_signature = new_signature
             return
 
-        had_wake = self.wake_path in self._by_path
-        had_journal = self.attach_journal_dir in self._by_path
+        before_direct = self._direct_watch_snapshot()
         desired = self._desired_watches(discovered_workers)
 
         for path, entry in list(self._by_path.items()):
@@ -1892,8 +1891,6 @@ class ClaudeBgWakeWatcher:
                 self._close_entry(entry)
                 continue
             if (st.st_dev, st.st_ino) != (entry.dev, entry.ino):
-                if preserve_wake and (entry.kinds & self._DIRECT_KINDS):
-                    self._pending_wake = True
                 self._close_entry(entry)
                 continue
             frozen_kinds = frozenset(target_kinds)
@@ -1904,11 +1901,31 @@ class ClaudeBgWakeWatcher:
             if path not in self._by_path:
                 self._open_watch(path, kinds)
 
-        if preserve_wake:
-            if (not had_wake and self.wake_path in self._by_path) or (
-                not had_journal and self.attach_journal_dir in self._by_path
-            ):
-                self._pending_wake = True
+        if preserve_wake and self._direct_watch_snapshot() != before_direct:
+            self._pending_wake = True
+
+    def _direct_watch_snapshot(self):
+        return {
+            path: (entry.kinds & self._DIRECT_KINDS, entry.dev, entry.ino)
+            for path, entry in self._by_path.items()
+            if entry.kinds & self._DIRECT_KINDS
+        }
+
+    def _kqueue_max_events(self):
+        return max(64, len(self._by_fd) + 8)
+
+    def _drain_kqueue_nonblocking(self):
+        if self._kq is None or self._closed:
+            return
+        max_events = self._kqueue_max_events()
+        for _ in range(3):
+            try:
+                self._kq.control(None, max_events, 0.0)
+                return
+            except InterruptedError:
+                continue
+            except OSError:
+                return
 
     def _classify_events(self, events):
         relevant = False
@@ -1962,18 +1979,16 @@ class ClaudeBgWakeWatcher:
         now = _REAL_TIME.monotonic()
         window = min(coalesce_seconds, max(0.0, deadline - now))
         if window <= 0:
-            try:
-                self._kq.control(None, 64, 0.0)
-            except (InterruptedError, OSError):
-                pass
+            self._drain_kqueue_nonblocking()
             return
         coalesce_deadline = now + window
         while not self._closed and self._kq is not None:
             rem = coalesce_deadline - _REAL_TIME.monotonic()
             if rem <= 0:
+                self._drain_kqueue_nonblocking()
                 break
             try:
-                more = self._kq.control(None, 64, rem)
+                more = self._kq.control(None, self._kqueue_max_events(), rem)
             except InterruptedError:
                 continue
             except OSError:
@@ -2034,7 +2049,7 @@ class ClaudeBgWakeWatcher:
             first_poll = False
             wait_for = max(0.0, remaining)
             try:
-                events = self._kq.control(None, 64, wait_for)
+                events = self._kq.control(None, self._kqueue_max_events(), wait_for)
             except InterruptedError:
                 if _REAL_TIME.monotonic() >= deadline:
                     return False

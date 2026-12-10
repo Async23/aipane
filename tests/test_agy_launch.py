@@ -489,13 +489,32 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
         self.addCleanup(cleanup)
         return proc, master
 
-    def read_until(self, proc, master, marker: bytes, timeout: float = 6.0) -> bytes:
+    def read_until(
+        self,
+        proc,
+        master,
+        marker: bytes,
+        *more_markers: bytes,
+        timeout: float = 6.0,
+    ) -> bytes:
+        markers = (marker, *more_markers)
         buf = b""
         tail = b""
         deadline = time.monotonic() + timeout
-        while marker not in buf or (marker == b"NATIVE=" and b"\n" not in buf.partition(b"NATIVE=")[2]):
+
+        def missing_markers() -> list[bytes]:
+            missing = [m for m in markers if m not in buf]
+            if b"NATIVE=" in markers and b"NATIVE=" not in missing:
+                if b"\n" not in buf.partition(b"NATIVE=")[2]:
+                    missing.append(b"NATIVE=\\n")
+            return missing
+
+        while True:
+            missing = missing_markers()
+            if not missing:
+                return buf
             if time.monotonic() >= deadline:
-                self.fail(f"timed out waiting for {marker!r}; tail={buf[-600:]!r}")
+                self.fail(f"timed out waiting for {missing!r}; tail={buf[-600:]!r}")
             if select.select([master], [], [], 0.05)[0]:
                 try:
                     chunk = os.read(master, 65536)
@@ -510,6 +529,12 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
                 buf += chunk
             elif proc.poll() is not None:
                 break
+        missing = missing_markers()
+        if missing:
+            self.fail(
+                f"process exited before showing {missing!r} (rc={proc.poll()}); "
+                f"tail={buf[-600:]!r}"
+            )
         return buf
 
     def native_from_pty(self, output: bytes) -> dict:
@@ -703,16 +728,13 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
         self.read_until(proc, master, b"gemini-4-neon-xhigh")
         # Type "opus low" -> auto expands to flat variants and matches Claude Opus 5.5 (Low).
         os.write(master, b"opus low")
-        self.read_until(proc, master, "全部变体".encode())
-        self.read_until(proc, master, b"claude-opus-5-5-low")
+        self.read_until(proc, master, "全部变体".encode(), b"claude-opus-5-5-low")
         # Esc clears query and collapses back to family view.
         os.write(master, b"\x1b")
-        self.read_until(proc, master, "模型家族".encode())
-        self.read_until(proc, master, b"9/9")
+        self.read_until(proc, master, "模型家族".encode(), b"9/9")
         # Type "neon xh" -> auto expands and immediately launches gemini-4-neon-xhigh on Enter.
         os.write(master, b"neon xh")
-        self.read_until(proc, master, "全部变体".encode())
-        self.read_until(proc, master, b"gemini-4-neon-xhigh")
+        self.read_until(proc, master, "全部变体".encode(), b"gemini-4-neon-xhigh")
         os.write(master, b"\r")
         out = self.read_until(proc, master, b"NATIVE=")
         self.assertEqual(proc.wait(timeout=4), 0)
@@ -740,8 +762,7 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
         os.write(master, b"\x1b")
         self.read_until(proc, master, b"9/9")
         os.write(master, b"orchestrator carbon")
-        self.read_until(proc, master, "全部变体".encode())
-        self.read_until(proc, master, b"1/27")
+        self.read_until(proc, master, "全部变体".encode(), b"1/27")
         os.write(master, b"\r")
         out = self.read_until(proc, master, b"NATIVE=")
         self.assertEqual(proc.wait(timeout=4), 0)
@@ -784,8 +805,9 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
         os.write(master, b"\x1b[B")
         self.read_until(proc, master, b"gemini-4-carbon-medium")
         os.write(master, b"\x14")  # Ctrl+T
-        flat_screen = self.read_until(proc, master, "全部变体".encode())
-        self.read_until(proc, master, b"gemini-4-carbon-medium")
+        flat_screen = self.read_until(
+            proc, master, "全部变体".encode(), b"gemini-4-carbon-medium"
+        )
         self.assertNotIn("←/→ 调档".encode(), flat_screen)
         # Esc #1 clears query while staying in manual flat view.
         os.write(master, b"\x1b")
@@ -793,8 +815,7 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
         self.assertIn("Esc 返回".encode(), flat_empty)
         # Esc #2 collapses manual flat view back to family view instead of aborting.
         os.write(master, b"\x1b")
-        self.read_until(proc, master, "模型家族".encode())
-        self.read_until(proc, master, b"9/9")
+        self.read_until(proc, master, "模型家族".encode(), b"9/9")
         # Esc #3 aborts cleanly with exit 130 and no leading blank newline.
         os.write(master, b"\x1b")
         tail = self.read_until(proc, master, "已取消启动。".encode())
@@ -807,12 +828,10 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
         self.read_until(proc, master, b"gemini-4-neon-xhigh")
         # Type "gemini 4 low neon" -> auto-expands to flat view on Gemini 4 Neon (Low) (1/27).
         os.write(master, b"gemini 4 low neon")
-        self.read_until(proc, master, "全部变体".encode())
-        self.read_until(proc, master, b"1/27")
+        self.read_until(proc, master, "全部变体".encode(), b"1/27")
         # Ctrl+T returns to family view (adopting Neon's highlighted Low effort) while query remains active.
         os.write(master, b"\x14")
-        self.read_until(proc, master, "模型家族".encode())
-        self.read_until(proc, master, b"gemini-4-neon-low")
+        self.read_until(proc, master, "模型家族".encode(), b"gemini-4-neon-low")
         # Backspace 5 times -> "gemini 4 low" (still contains effort token "low"!):
         # must stay in family view instead of snapping back into flat view.
         os.write(master, b"\x7f\x7f\x7f\x7f\x7f")
@@ -936,8 +955,7 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
         os.write(master, b"\x1b[B")  # move from Neon (row 1) to Carbon (row 2)
         self.read_until(proc, master, b"gemini-4-carbon-high")
         os.write(master, b"\x14")  # Ctrl+T -> flat view pinned on Carbon (High)
-        self.read_until(proc, master, b"27/27")
-        self.read_until(proc, master, b"gemini-4-carbon-high")
+        self.read_until(proc, master, b"27/27", b"gemini-4-carbon-high")
         os.write(master, b"\r")
         out = self.read_until(proc, master, b"NATIVE=")
         self.assertEqual(proc.wait(timeout=4), 0)

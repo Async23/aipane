@@ -1,6 +1,7 @@
 import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+import socketserver
 import sys
 from threading import Thread
 import unittest
@@ -8,6 +9,16 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "lib"))
 from cliproxy_efforts import picker_routes
+
+
+class _LocalHTTPServer(HTTPServer):
+    def server_bind(self):
+        # Skip HTTPServer.server_bind()'s socket.getfqdn() lookup, which can
+        # stall on loopback-only test runners with unresolvable hostnames.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
 
 class GatewayEffortTests(unittest.TestCase):
@@ -33,7 +44,7 @@ class GatewayEffortTests(unittest.TestCase):
             def log_message(self, *args):
                 pass
 
-        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+        with _LocalHTTPServer(("127.0.0.1", 0), Handler) as server:
             worker = Thread(target=server.handle_request, daemon=True)
             worker.start()
             base = f"http://127.0.0.1:{server.server_port}/gateway/v1"

@@ -479,7 +479,22 @@ class TestInspectImageHeader(unittest.TestCase):
         return p
 
     def test_pure_stdlib_no_pil_import(self) -> None:
-        self.assertNotIn("PIL", sys.modules)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; "
+                    f"sys.path.insert(0, {str(SCRIPTS_DIR)!r}); "
+                    "import intake; "
+                    "assert 'PIL' not in sys.modules, 'PIL imported by intake'"
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_png_ihdr_phys_and_sha256(self) -> None:
         # 5669 pixels/meter ~= 143.99 DPI (Retina 2x)
