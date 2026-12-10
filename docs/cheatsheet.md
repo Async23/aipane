@@ -15,6 +15,7 @@ also send complete prefix+key chords.
 | `Cmd+Opt+Shift+Y` | in-place spatial multi-pane AI session copy pick in current window (`1-9`/click/`Space`, `o` others, `a` all, `c` clear, `f` toggle cyan `agent:sid` / magenta raw `sid`, `Enter` copy) |
 | `Cmd+T` | new window |
 | `Cmd+W` | kill pane; centered confirm when the last pane runs an AI Tool |
+| `Cmd+Opt+W` | in-place spatial multi-pane close pick in current window (`1-9`/click/`Space`, `Tab`/`Shift+Tab` cursor, `o` others, `s` shells, `a` all, `i` invert, `c` clear, `Enter` close safe subset / arm confirm for AI, unknown, or full window, `y` confirm, `n` back, `Esc`/`q` cancel; last pane falls back to AI-guarded window close) |
 | `Cmd+D` / `Cmd+Shift+D` | split L-R / T-B |
 | `Cmd+[` / `Cmd+]` | prev / next pane |
 | `Cmd+Shift+[` / `]` | prev / next window |
@@ -163,6 +164,7 @@ unchanged; numbers beyond the buffer select its final line.
 | `prefix Q` / `Cmd+Opt+P` | interactive session & pane picker popup (`Live`/`Active`/`History`/`All`; `Enter` jump or resume, `^O` inject, `^Y` copy, `^X` close) |
 | `prefix y` / `Cmd+Opt+Y` | copy current pane's AI session ref (`<agent>:<id>`) to clipboard |
 | `prefix Y` / `Cmd+Opt+Shift+Y` | in-place spatial multi-pane AI session copy pick (`1-9`/click/`Space`, `o` others, `a` all, `c` clear, `f` toggle cyan `agent:sid` / magenta raw `sid`, `Enter` copy, `Esc`/`q` cancel) |
+| `prefix X` / `Cmd+Opt+W` | in-place spatial multi-pane close pick (`1-9`/click/`Space`, `Tab`/`Shift+Tab` cursor, `o` others, `s` shells, `a` all, `i` invert, `c` clear, `Enter` close safe / arm confirm for AI, unknown, or full window, `y` confirm, `n` back, `Esc`/`q` cancel) |
 | double-click pane top bar | zoom / unzoom that pane |
 | double-click status window label | zoom / unzoom that window's pane |
 | right-click pane top bar | pane menu (zoom, copy AI session ref / raw ID without changing focus, split, AI-guarded close) |

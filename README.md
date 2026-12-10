@@ -187,7 +187,7 @@ Terminal shell tuned for many AI CLI panes. **Not** loaded by `init.zsh`. Person
 
 | Piece | What it does |
 |-------|----------------|
-| Ghostty Cmd bridge | `Cmd+S` prefix; one-shot `Cmd+T/W/D/[]/…`; `Cmd+I` renames in a centered popup; `Cmd+Opt+P` opens session & pane picker; `Cmd+Opt+Y` copies current pane's AI session ref (`<agent>:<id>`); `Cmd+Opt+Shift+Y` enters in-place multi-pane session copy pick |
+| Ghostty Cmd bridge | `Cmd+S` prefix; one-shot `Cmd+T/W/D/[]/…`; `Cmd+I` renames in a centered popup; `Cmd+Opt+P` opens session & pane picker; `Cmd+Opt+Y` copies current pane's AI session ref (`<agent>:<id>`); `Cmd+Opt+Shift+Y` enters in-place multi-pane session copy pick; `Cmd+Opt+W` enters in-place multi-pane close pick |
 | Shift+Enter | Newline for Codex/other CLIs under tmux (`→` Ctrl+J) |
 | tmux workstation | repeated-digit window jump, zoom-aware nav, per-pane broadcast + numeric sync-pick, pane top bar, 256-colour palette (`prefix P`), vi copy-mode |
 | window-wrap | status window labels wrap up to 3 lines with subscript agent count & activity pulse |
@@ -229,6 +229,7 @@ If Ghostty is already running, reload config with **Cmd+Shift+,** (`reload_confi
 | `bin/tmux-rename-window-popup` | centered stable-target window rename UI |
 | `bin/tmux-session-picker` | interactive AI session & pane picker popup (`Cmd+Opt+P` / `prefix+Q`) |
 | `bin/tmux-session-pick` | in-place spatial multi-pane AI session copy pick (`Cmd+Opt+Shift+Y` / `prefix+Y`, `f` toggles `agent:sid` / raw `sid`) |
+| `bin/tmux-close-pick` | in-place spatial multi-pane close pick (`Cmd+Opt+W` / `prefix+X`, 2-step confirm for AI/unknown/full window) |
 | `bin/tmux-close-window-popup` | centered stable-target window close confirmation |
 | `bin/tmux-colour-palette` | indexed terminal colour palette (`0–255`, screenshots in [`docs/ghostty-tmux-workstation.md`](docs/ghostty-tmux-workstation.md)) |
 | `bin/tmux-window-jump` | repeated-digit exact-index window selector |

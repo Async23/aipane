@@ -49,6 +49,8 @@ class GhosttyFragmentTests(unittest.TestCase):
         self.assertIn("keybind = super+alt+p=text:\\x00Q", text)
         self.assertIn("keybind = super+alt+y=text:\\x00y", text)
         self.assertIn("keybind = super+alt+shift+y=text:\\x00Y", text)
+        self.assertIn("keybind = super+alt+w=unbind", text)
+        self.assertIn("keybind = super+alt+w=text:\\x00X", text)
         self.assertIn("keybind = cmd+t=text:\\x00c", text)
         self.assertIn("keybind = cmd+d=text:\\x00|", text)
         self.assertIn("keybind = cmd+b=text:\\x00T", text)
@@ -853,7 +855,8 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
         self.assertIn("window_zoomed_flag", text)
         self.assertIn("bind v copy-mode", text)
         self.assertIn("bind P display-popup", text)
-        self.assertIn("bind Q if-shell", text)
+        self.assertIn("bind Q {", text)
+        self.assertIn('if-shell \'test -x "$HOME/.local/bin/tmux-session-picker"\'', text)
         self.assertIn("tmux-session-picker", text)
         self.assertIn("AIPANE_PICKER_ORIGIN_PANE=#{pane_id}", text)
         self.assertIn("bind y run-shell", text)
@@ -864,13 +867,22 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
         self.assertIn("bind -n M-MouseDown3Border display-menu", text)
         self.assertIn("unbind A", text)
         self.assertNotIn("bind A display-popup", text)
-        self.assertIn("bind , run-shell -C", text)
+        self.assertIn("bind , {", text)
+        self.assertIn("run-shell -C 'display-popup", text)
         self.assertIn("AIPANE_RENAME_WINDOW_TARGET=#{window_id}", text)
         self.assertIn("-w 52 -h 5", text)
         self.assertIn('-T "#[align=centre] Rename window #I "', text)
         self.assertIn("tmux-rename-window-popup", text)
         self.assertIn("tmux-colour-palette", text)
         self.assertIn("tmux-shot-capture", text)
+        self.assertIn("set -goq @aipane-pane-border-idle 'colour7'", text)
+        self.assertIn("set -goq @aipane-pane-border-active-idle 'blue'", text)
+        self.assertIn("set -g @aipane-close-picking", text)
+        self.assertIn("set -g @aipane-close-status", text)
+        self.assertIn("set -g @aipane-status-pills", text)
+        self.assertIn('set -g status-right "#{E:@aipane-status-pills}', text)
+        self.assertIn("tmux-close-pick", text)
+        self.assertIn("AIPANE_CLOSE_PICK_", text)
         self.assertIn("display-menu", text)
         self.assertIn("-x C -y C", text)
         self.assertNotIn('confirm-before -p "Close last pane', text)
@@ -974,8 +986,29 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
             ).stdout
-            self.assertRegex(keys, re.compile(r"prefix\s+B\s+.*tmux-pane-sync.*synchronize-panes"))
-            self.assertRegex(keys, re.compile(r"prefix\s+e\s+.*tmux-pane-sync.*edit"))
+            self.assertRegex(keys, re.compile(r"prefix\s+B\s+.*AIPANE_CLOSE_PICK_.*tmux-pane-sync.*synchronize-panes"))
+            self.assertRegex(keys, re.compile(r"prefix\s+e\s+.*AIPANE_CLOSE_PICK_.*tmux-pane-sync.*edit"))
+            self.assertRegex(
+                keys,
+                re.compile(
+                    r"prefix\s+x\s+.*@aipane-close-draft.*#\{window_id\}\|\*.*AIPANE_CLOSE_PICK_.*tmux-close-pick.*cancel"
+                ),
+            )
+            self.assertRegex(
+                keys,
+                re.compile(
+                    r"prefix\s+y\s+.*AIPANE_CLOSE_PICK_.*tmux-close-pick.*cancel --quiet --expected.*aipane-sessions.*yank"
+                ),
+            )
+            self.assertRegex(
+                keys,
+                re.compile(
+                    r"prefix\s+X\s+.*@aipane-close-draft.*#\{window_id\}\|\*.*AIPANE_CLOSE_PICK_"
+                    r".*AIPANE_CLOSE_PICK_.*tmux-close-pick.*cancel --quiet --expected"
+                    r".*AIPANE_SESSION_PICK_.*tmux-session-pick.*cancel --quiet"
+                    r".*@aipane-close-window-command.*AIPANE_SYNC_PICK_.*AIPANE_SESSION_PICK_.*tmux-close-pick.*enter"
+                ),
+            )
             sync_pick_keys = subprocess.run(
                 ["tmux", "-L", socket, "list-keys", "-T", "sync-pick"],
                 check=True,
@@ -990,7 +1023,7 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
             self.assertRegex(sync_pick_keys, re.compile(r"sync-pick\s+MouseDown3Border\s+.*switch-client -T sync-pick"))
             self.assertRegex(sync_pick_keys, re.compile(r"sync-pick\s+M-MouseDown3Border\s+.*switch-client -T sync-pick"))
             self.assertRegex(sync_pick_keys, re.compile(r"sync-pick\s+Any\s+.*switch-client -T sync-pick"))
-            self.assertRegex(keys, re.compile(r"prefix\s+Y\s+.*tmux-session-pick.*enter"))
+            self.assertRegex(keys, re.compile(r"prefix\s+Y\s+.*AIPANE_CLOSE_PICK_.*tmux-session-pick.*enter"))
             session_pick_keys = subprocess.run(
                 ["tmux", "-L", socket, "list-keys", "-T", "session-pick"],
                 check=True,
@@ -1011,6 +1044,143 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
             self.assertRegex(session_pick_keys, re.compile(r"session-pick\s+MouseDown3Border\s+.*switch-client -T session-pick"))
             self.assertRegex(session_pick_keys, re.compile(r"session-pick\s+M-MouseDown3Border\s+.*switch-client -T session-pick"))
             self.assertRegex(session_pick_keys, re.compile(r"session-pick\s+Any\s+.*switch-client -T session-pick"))
+            close_pick_keys = subprocess.run(
+                ["tmux", "-L", socket, "list-keys", "-T", "close-pick"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            for digit in range(1, 10):
+                self.assertRegex(
+                    close_pick_keys,
+                    re.compile(rf"close-pick\s+{digit}\s+.*switch-client -T close-pick.*pick-index {digit}"),
+                )
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+Space\s+.*switch-client -T close-pick.*pick-cursor"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+Tab\s+.*switch-client -T close-pick.*cursor-next"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+BTab\s+.*switch-client -T close-pick.*cursor-prev"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+o\s+.*switch-client -T close-pick.*pick-others"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+s\s+.*switch-client -T close-pick.*pick-shells"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+a\s+.*switch-client -T close-pick.*pick-all"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+i\s+.*switch-client -T close-pick.*pick-invert"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+c\s+.*switch-client -T close-pick.*pick-clear"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+MouseDown1Pane\s+.*switch-client -T close-pick.*pick-pane"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+MouseDown1Border\s+.*switch-client -T close-pick.*pick-pane"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+DoubleClick1Border\s+.*switch-client -T close-pick"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+MouseDown3Border\s+.*switch-client -T close-pick"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+M-MouseDown3Border\s+.*switch-client -T close-pick"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+WheelUpPane\s+.*switch-client -T close-pick"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+WheelDownPane\s+.*switch-client -T close-pick"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+MouseDown1Status\s+.*cancel --quiet.*switch-client -t ="))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+Enter\s+.*submit"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+y\s+.*confirm"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+n\s+.*back"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+Escape\s+.*cancel"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+q\s+.*cancel"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+C-c\s+.*cancel"))
+            self.assertRegex(close_pick_keys, re.compile(r"close-pick\s+Any\s+.*switch-client -T close-pick"))
+
+            idle_border = subprocess.run(
+                ["tmux", "-L", socket, "show-options", "-gqv", "@aipane-pane-border-idle"],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            active_idle_border = subprocess.run(
+                ["tmux", "-L", socket, "show-options", "-gqv", "@aipane-pane-border-active-idle"],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            self.assertEqual(idle_border, "colour7")
+            self.assertEqual(active_idle_border, "blue")
+            status_pills = subprocess.run(
+                ["tmux", "-L", socket, "show-options", "-gqv", "@aipane-status-pills"],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip()
+            self.assertEqual(
+                status_pills,
+                "#{E:@aipane-close-status}#{E:@aipane-session-status}#{E:@aipane-sync-status}",
+            )
+            self.assertEqual(
+                subprocess.run(
+                    ["tmux", "-L", socket, "display-message", "-p", "#{E:pane-border-style}"],
+                    check=True, capture_output=True, text=True,
+                ).stdout.strip(),
+                "fg=colour7",
+            )
+            self.assertEqual(
+                subprocess.run(
+                    ["tmux", "-L", socket, "display-message", "-p", "#{E:pane-active-border-style}"],
+                    check=True, capture_output=True, text=True,
+                ).stdout.strip(),
+                "fg=blue",
+            )
+            subprocess.run(
+                ["tmux", "-L", socket, "set-option", "-g", "@aipane-pane-border-idle", "colour240"],
+                check=True, capture_output=True, text=True,
+            )
+            subprocess.run(
+                ["tmux", "-L", socket, "set-option", "-g", "@aipane-pane-border-active-idle", "colour39"],
+                check=True, capture_output=True, text=True,
+            )
+            self.assertEqual(
+                subprocess.run(
+                    ["tmux", "-L", socket, "display-message", "-p", "#{E:pane-border-style}"],
+                    check=True, capture_output=True, text=True,
+                ).stdout.strip(),
+                "fg=colour240",
+            )
+            self.assertEqual(
+                subprocess.run(
+                    ["tmux", "-L", socket, "display-message", "-p", "#{E:pane-active-border-style}"],
+                    check=True, capture_output=True, text=True,
+                ).stdout.strip(),
+                "fg=colour39",
+            )
+            hooks = (
+                subprocess.run(
+                    ["tmux", "-L", socket, "show-hooks", "-g"],
+                    check=True, capture_output=True, text=True,
+                ).stdout
+                + "\n"
+                + subprocess.run(
+                    ["tmux", "-L", socket, "show-hooks", "-gw"],
+                    check=True, capture_output=True, text=True,
+                ).stdout
+            )
+            for hook_name in (
+                "after-select-window[7396]",
+                "after-new-window[7396]",
+                "after-select-pane[7396]",
+                "after-split-window[7396]",
+                "after-resize-pane[7396]",
+                "window-layout-changed[7396]",
+                "pane-exited[7396]",
+                "after-kill-pane[7396]",
+                "client-session-changed[7396]",
+                "client-detached[7396]",
+            ):
+                self.assertIn(hook_name, hooks)
+            for hook_name in (
+                "after-select-window[7396]",
+                "after-new-window[7396]",
+                "after-select-pane[7396]",
+                "after-split-window[7396]",
+                "after-resize-pane[7396]",
+                "pane-exited[7396]",
+                "after-kill-pane[7396]",
+                "client-session-changed[7396]",
+            ):
+                matching_lines = [
+                    line for line in hooks.splitlines() if line.startswith(hook_name)
+                ]
+                self.assertTrue(matching_lines, f"missing hook line for {hook_name}")
+                self.assertIn("--expected", matching_lines[0], f"{hook_name} must pass --expected")
+            for hook_name in ("pane-exited[7396]", "after-kill-pane[7396]"):
+                matching_lines = [
+                    line for line in hooks.splitlines() if line.startswith(hook_name)
+                ]
+                self.assertIn(
+                    "@aipane-close-token",
+                    matching_lines[0],
+                    f"{hook_name} must capture @aipane-close-token",
+                )
             self.assertRegex(
                 keys,
                 re.compile(r"prefix\s+T\s+.*status.*run-shell -b -c /.*set-option status off"),
@@ -1032,6 +1202,13 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
             self.assertRegex(keys, rf"(?m)prefix\s+\)\s+switch-client -n{cycle_order}$")
             self.assertRegex(keys, rf"(?m)prefix\s+s\s+choose-tree -Zs -O {tree_order}$")
             self.assertRegex(keys, re.compile(r"prefix\s+Q\s+.*display-popup"))
+            self.assertRegex(
+                keys,
+                re.compile(
+                    r"prefix\s+Q\s+.*AIPANE_CLOSE_PICK_.*tmux-close-pick.*cancel --quiet --expected"
+                    r".*display-popup.*tmux-session-picker"
+                ),
+            )
             for digit in range(10):
                 self.assertRegex(
                     keys,
@@ -1048,6 +1225,13 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                     r".*align=centre"
                     r".*AIPANE_RENAME_WINDOW_TARGET=#\{window_id\}"
                     r".*tmux-rename-window-popup"
+                ),
+            )
+            self.assertRegex(
+                keys,
+                re.compile(
+                    r"prefix\s+,\s+.*AIPANE_CLOSE_PICK_.*tmux-close-pick.*cancel --quiet --expected"
+                    r".*run-shell -C.*display-popup.*tmux-rename-window-popup"
                 ),
             )
             root_keys = subprocess.run(
@@ -1100,6 +1284,582 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                 check=False,
                 capture_output=True,
             )
+
+    def test_close_pick_hooks_and_bindings_wiring_live(self):
+        socket = f"ws-close-wiring-{os.getpid()}-{id(self)}"
+        child_pid = None
+        master_fd = None
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            fake_home = tmp / "home"
+            bin_dir = fake_home / ".local" / "bin"
+            bin_dir.mkdir(parents=True)
+            log_file = tmp / "calls.jsonl"
+
+            def install_logger(name: str, extra: str = "") -> Path:
+                script = bin_dir / name
+                script.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    f"{extra}"
+                    f"with open({str(log_file)!r}, 'a', encoding='utf-8') as fh:\n"
+                    f"    fh.write(json.dumps({{'bin': {name!r}, 'argv': sys.argv[1:]}}) + '\\n')\n",
+                    encoding="utf-8",
+                )
+                script.chmod(0o755)
+                return script
+
+            install_logger("tmux-close-pick", extra="import time; time.sleep(0.03)\n")
+            install_logger("tmux-session-pick", extra="import time; time.sleep(0.05)\n")
+            install_logger("aipane-sessions")
+            install_logger("tmux-rename-window-popup")
+            install_logger("tmux-session-picker")
+
+            environment = os.environ.copy()
+            environment.pop("TMUX", None)
+            environment.pop("TMUX_PANE", None)
+            environment["TERM"] = "xterm-256color"
+            environment["HOME"] = str(fake_home)
+
+            def tmux(*args: str, check: bool = True):
+                return subprocess.run(
+                    ["tmux", "-L", socket, *args],
+                    check=check,
+                    capture_output=True,
+                    text=True,
+                    env=environment,
+                )
+
+            def drain_pty() -> None:
+                if master_fd is None:
+                    return
+                while True:
+                    try:
+                        if not os.read(master_fd, 65536):
+                            break
+                    except BlockingIOError:
+                        break
+
+            def read_calls() -> list[dict]:
+                if not log_file.exists():
+                    return []
+                lines = [
+                    line for line in log_file.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                return [json.loads(line) for line in lines]
+
+            def clear_calls() -> None:
+                if log_file.exists():
+                    log_file.unlink()
+
+            def wait_until(predicate, timeout: float = 3.0) -> bool:
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    drain_pty()
+                    if predicate():
+                        return True
+                    time.sleep(0.02)
+                return predicate()
+
+            try:
+                tmux(
+                    "-f", "/dev/null", "new-session", "-d", "-s", "s1",
+                    "-x", "100", "-y", "30", "sleep 120",
+                )
+                tmux("new-session", "-d", "-s", "s2", "sleep 120")
+                tmux("source-file", str(TMUX_WS))
+
+                child_pid, master_fd = pty.fork()
+                if child_pid == 0:
+                    termios.tcsetwinsize(0, (30, 100))
+                    os.execvpe(
+                        "tmux",
+                        ["tmux", "-L", socket, "attach-session", "-t", "s1"],
+                        environment,
+                    )
+                os.set_blocking(master_fd, False)
+
+                client_info = ""
+                for _ in range(100):
+                    client_info = tmux(
+                        "list-clients", "-F", "#{client_pid} #{client_name}"
+                    ).stdout.strip()
+                    if client_info:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(client_info, "tmux client did not attach")
+                client_pid, client_name = client_info.splitlines()[0].split(" ", 1)
+
+                w1 = tmux(
+                    "display-message", "-p", "-t", "s1", "#{window_id}"
+                ).stdout.strip()
+                s1_id = tmux(
+                    "display-message", "-p", "-t", "s1", "#{session_id}"
+                ).stdout.strip()
+                expected_val = f"{w1}|tok9876|{s1_id}"
+                tmux("set-environment", "-gh", f"AIPANE_CLOSE_PICK_{client_pid}", expected_val)
+
+                # 1. All 6 async [7396] hooks expand --expected to the literal env value
+                #    (preserving '|' and '$0' without shell expansion).
+                # 1a. after-new-window[7396] (via Cmd+T -> prefix+c)
+                clear_calls()
+                tmux("switch-client", "-c", client_name, "-T", "prefix")
+                tmux("send-keys", "-K", "-c", client_name, "c")
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            c["bin"] == "tmux-close-pick"
+                            and c["argv"] == [
+                                "cancel", "--quiet", "--expected", expected_val,
+                                client_pid, client_name,
+                            ]
+                            for c in read_calls()
+                        )
+                    ),
+                    f"after-new-window[7396] did not pass expanded --expected: {read_calls()}",
+                )
+
+                w2 = tmux(
+                    "display-message", "-p", "-t", "s1", "#{window_id}"
+                ).stdout.strip()
+                self.assertNotEqual(w2, w1)
+
+                # 1b. after-select-window[7396]
+                clear_calls()
+                tmux("select-window", "-t", w1)
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            c["bin"] == "tmux-close-pick"
+                            and c["argv"] == [
+                                "cancel", "--quiet", "--expected", expected_val,
+                                client_pid, client_name,
+                            ]
+                            for c in read_calls()
+                        )
+                    ),
+                    f"after-select-window[7396] did not pass expanded --expected: {read_calls()}",
+                )
+
+                # 1c. after-split-window[7396]
+                clear_calls()
+                tmux("split-window", "-h", "-t", w1, "sleep 120")
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            c["bin"] == "tmux-close-pick"
+                            and c["argv"] == [
+                                "cancel", "--quiet", "--no-restore-zoom",
+                                "--expected", expected_val, client_pid, client_name,
+                            ]
+                            for c in read_calls()
+                        )
+                    ),
+                    f"after-split-window[7396] did not pass expanded --expected: {read_calls()}",
+                )
+
+                # 1d. after-select-pane[7396]
+                clear_calls()
+                tmux("select-pane", "-t", f"{w1}.1")
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            c["bin"] == "tmux-close-pick"
+                            and c["argv"] == [
+                                "cancel", "--quiet", "--no-restore-zoom",
+                                "--expected", expected_val, client_pid, client_name,
+                            ]
+                            for c in read_calls()
+                        )
+                    ),
+                    f"after-select-pane[7396] did not pass expanded --expected: {read_calls()}",
+                )
+
+                # 1e. after-resize-pane[7396]
+                clear_calls()
+                tmux("resize-pane", "-t", f"{w1}.1", "-R", "2")
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            c["bin"] == "tmux-close-pick"
+                            and c["argv"] == [
+                                "cancel", "--quiet", "--no-restore-zoom",
+                                "--expected", expected_val, client_pid, client_name,
+                            ]
+                            for c in read_calls()
+                        )
+                    ),
+                    f"after-resize-pane[7396] did not pass expanded --expected: {read_calls()}",
+                )
+
+                # 1f. client-session-changed[7396]
+                clear_calls()
+                tmux("switch-client", "-c", client_name, "-t", "s2")
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            c["bin"] == "tmux-close-pick"
+                            and c["argv"] == [
+                                "cancel", "--quiet", "--expected", expected_val,
+                                client_pid, client_name,
+                            ]
+                            for c in read_calls()
+                        )
+                    ),
+                    f"client-session-changed[7396] did not pass expanded --expected: {read_calls()}",
+                )
+                # Clear env before navigating back to s1/w1 so async navigation hooks
+                # do not fire and race with the bind y assertions below.
+                tmux("set-environment", "-gu", f"AIPANE_CLOSE_PICK_{client_pid}")
+                tmux("switch-client", "-c", client_name, "-t", "s1")
+                tmux("select-window", "-t", w1)
+                time.sleep(0.1)
+
+                # 1g. pane-exited[7396] expands @aipane-close-token into --expected
+                #     (and omits --expected when @aipane-close-token is unset).
+                win_tok = "tok|win$0"
+                exit_pane = tmux(
+                    "split-window", "-h", "-P", "-F", "#{pane_id}",
+                    "-t", w1, "sh -c 'read _'",
+                ).stdout.strip()
+                tmux("set-option", "-w", "-t", w1, "@aipane-close-draft", " ")
+                tmux("set-option", "-w", "-t", w1, "@aipane-close-token", win_tok)
+                clear_calls()
+                tmux("send-keys", "-t", exit_pane, "Enter")
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            c["bin"] == "tmux-close-pick"
+                            and c["argv"] == [
+                                "cancel-window", "--quiet", "--no-restore-zoom",
+                                "--expected", win_tok, w1,
+                            ]
+                            for c in read_calls()
+                        )
+                    ),
+                    f"pane-exited[7396] did not pass expanded --expected token: {read_calls()}",
+                )
+
+                exit_pane_no_tok = tmux(
+                    "split-window", "-h", "-P", "-F", "#{pane_id}",
+                    "-t", w1, "sh -c 'read _'",
+                ).stdout.strip()
+                tmux("set-option", "-wu", "-t", w1, "@aipane-close-token")
+                clear_calls()
+                tmux("send-keys", "-t", exit_pane_no_tok, "Enter")
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            c["bin"] == "tmux-close-pick"
+                            and c["argv"] == [
+                                "cancel-window", "--quiet", "--no-restore-zoom", w1,
+                            ]
+                            for c in read_calls()
+                        )
+                    ),
+                    f"pane-exited[7396] fallback without token failed: {read_calls()}",
+                )
+
+                # 1h. after-kill-pane[7396] expands @aipane-close-token into --expected
+                kill_tok = "tok|kill$0"
+                kill_pane = tmux(
+                    "split-window", "-h", "-P", "-F", "#{pane_id}",
+                    "-t", w1, "sleep 120",
+                ).stdout.strip()
+                tmux("set-option", "-w", "-t", w1, "@aipane-close-draft", " ")
+                tmux("set-option", "-w", "-t", w1, "@aipane-close-token", kill_tok)
+                clear_calls()
+                tmux("kill-pane", "-t", kill_pane)
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            c["bin"] == "tmux-close-pick"
+                            and c["argv"] == [
+                                "cancel-window", "--quiet", "--no-restore-zoom",
+                                "--expected", kill_tok, w1,
+                            ]
+                            for c in read_calls()
+                        )
+                    ),
+                    f"after-kill-pane[7396] did not pass expanded --expected token: {read_calls()}",
+                )
+                tmux("set-option", "-wu", "-t", w1, "@aipane-close-draft")
+                tmux("set-option", "-wu", "-t", w1, "@aipane-close-token")
+
+                # 2. bind y cancels active close-pick (with --expected) before yanking;
+                #    when close-pick is inactive it only runs aipane-sessions yank.
+                active_pane = tmux(
+                    "display-message", "-p", "-t", w1, "#{pane_id}"
+                ).stdout.strip()
+                tmux("set-environment", "-gh", f"AIPANE_CLOSE_PICK_{client_pid}", expected_val)
+                clear_calls()
+                tmux("switch-client", "-c", client_name, "-T", "prefix")
+                tmux("send-keys", "-K", "-c", client_name, "y")
+                self.assertTrue(
+                    wait_until(lambda: len(read_calls()) >= 2),
+                    f"bind y with active close-pick did not log cancel + yank: {read_calls()}",
+                )
+                calls = read_calls()
+                self.assertEqual(
+                    calls,
+                    [
+                        {
+                            "bin": "tmux-close-pick",
+                            "argv": [
+                                "cancel", "--quiet", "--expected", expected_val,
+                                client_pid, client_name,
+                            ],
+                        },
+                        {"bin": "aipane-sessions", "argv": ["yank", active_pane]},
+                    ],
+                )
+
+                tmux("set-environment", "-gu", f"AIPANE_CLOSE_PICK_{client_pid}")
+                clear_calls()
+                tmux("switch-client", "-c", client_name, "-T", "prefix")
+                tmux("send-keys", "-K", "-c", client_name, "y")
+                self.assertTrue(
+                    wait_until(lambda: len(read_calls()) >= 1),
+                    f"bind y without close-pick did not log yank: {read_calls()}",
+                )
+                time.sleep(0.1)
+                self.assertEqual(
+                    read_calls(),
+                    [{"bin": "aipane-sessions", "argv": ["yank", active_pane]}],
+                )
+
+                # 3. bind x only cancels close-pick when AIPANE_CLOSE_PICK_<pid> belongs
+                #    to the CURRENT window AND @aipane-close-draft is active on it.
+                tmux("select-window", "-t", w2)
+                tmux("split-window", "-h", "-t", w2, "sleep 120")
+                self.assertEqual(
+                    tmux("display-message", "-p", "-t", w2, "#{window_panes}").stdout.strip(),
+                    "2",
+                )
+                # Stale env points at w1 (and even if another client has draft on w2),
+                # prefix+x on w2 must NOT cancel close-pick; it must kill a pane immediately.
+                tmux("set-environment", "-gh", f"AIPANE_CLOSE_PICK_{client_pid}", expected_val)
+                tmux("set-option", "-w", "-t", w2, "@aipane-close-draft", " %99 ")
+                clear_calls()
+                tmux("switch-client", "-c", client_name, "-T", "prefix")
+                tmux("send-keys", "-K", "-c", client_name, "x")
+                self.assertTrue(
+                    wait_until(
+                        lambda: tmux(
+                            "display-message", "-p", "-t", w2, "#{window_panes}"
+                        ).stdout.strip() == "1"
+                    ),
+                    "bind x on another window was hijacked by stale AIPANE_CLOSE_PICK env",
+                )
+                self.assertEqual(
+                    [
+                        c for c in read_calls()
+                        if c["bin"] == "tmux-close-pick" and c["argv"][:1] == ["cancel"]
+                    ],
+                    [],
+                )
+                tmux("set-option", "-wu", "-t", w2, "@aipane-close-draft")
+
+                # On w1 where env matches w1 AND @aipane-close-draft is active,
+                # prefix+x must cancel close-pick without killing a pane.
+                tmux("set-environment", "-gu", f"AIPANE_CLOSE_PICK_{client_pid}")
+                tmux("select-window", "-t", w1)
+                tmux("set-environment", "-gh", f"AIPANE_CLOSE_PICK_{client_pid}", expected_val)
+                tmux("set-option", "-w", "-t", w1, "@aipane-close-draft", " ")
+                clear_calls()
+                tmux("switch-client", "-c", client_name, "-T", "prefix")
+                tmux("send-keys", "-K", "-c", client_name, "x")
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            c["bin"] == "tmux-close-pick"
+                            and c["argv"] == ["cancel", client_pid, client_name]
+                            for c in read_calls()
+                        )
+                    ),
+                    f"bind x on active close-pick window did not cancel draft: {read_calls()}",
+                )
+                self.assertEqual(
+                    tmux("display-message", "-p", "-t", w1, "#{window_panes}").stdout.strip(),
+                    "2",
+                )
+                tmux("set-option", "-wu", "-t", w1, "@aipane-close-draft")
+                tmux("set-environment", "-gu", f"AIPANE_CLOSE_PICK_{client_pid}")
+
+                # 4. bind X on a 1-pane window cancels active AIPANE_SESSION_PICK_<pid>
+                #    synchronously before running @aipane-close-window-command.
+                tmux("select-window", "-t", w2)
+                self.assertEqual(
+                    tmux("display-message", "-p", "-t", w2, "#{window_panes}").stdout.strip(),
+                    "1",
+                )
+                close_cmd_script = install_logger("close-window-hook")
+                tmux("set-option", "-g", "@aipane-close-window-command", str(close_cmd_script))
+                tmux("set-environment", "-gh", f"AIPANE_SESSION_PICK_{client_pid}", f"{w2}|stok")
+                clear_calls()
+                tmux("switch-client", "-c", client_name, "-T", "prefix")
+                tmux("send-keys", "-K", "-c", client_name, "X")
+                self.assertTrue(
+                    wait_until(lambda: len(read_calls()) >= 2),
+                    f"1-pane bind X did not cancel session-pick and run close command: {read_calls()}",
+                )
+                calls = read_calls()
+                self.assertEqual(
+                    calls[0],
+                    {
+                        "bin": "tmux-session-pick",
+                        "argv": ["cancel", "--quiet", client_pid, client_name],
+                    },
+                )
+                self.assertEqual(calls[1]["bin"], "close-window-hook")
+                tmux("set-environment", "-gu", f"AIPANE_SESSION_PICK_{client_pid}")
+
+                # 4b. bind X on a 1-pane window with a stale other-window AIPANE_CLOSE_PICK_<pid>
+                #     cancels the stale pick synchronously and falls through to
+                #     @aipane-close-window-command (even if another client holds @aipane-close-draft).
+                tmux("set-environment", "-gh", f"AIPANE_CLOSE_PICK_{client_pid}", expected_val)
+                tmux("set-option", "-w", "-t", w2, "@aipane-close-draft", " %99 ")
+                clear_calls()
+                tmux("switch-client", "-c", client_name, "-T", "prefix")
+                tmux("send-keys", "-K", "-c", client_name, "X")
+                self.assertTrue(
+                    wait_until(lambda: len(read_calls()) >= 2),
+                    f"1-pane bind X with stale other-window close-pick failed: {read_calls()}",
+                )
+                calls = read_calls()
+                self.assertEqual(
+                    calls[0],
+                    {
+                        "bin": "tmux-close-pick",
+                        "argv": [
+                            "cancel", "--quiet", "--expected", expected_val,
+                            client_pid, client_name,
+                        ],
+                    },
+                )
+                self.assertEqual(calls[1]["bin"], "close-window-hook")
+                self.assertNotEqual(
+                    tmux("display-message", "-p", "-c", client_name, "#{client_key_table}").stdout.strip(),
+                    "close-pick",
+                )
+
+                # When AIPANE_CLOSE_PICK_<pid> matches the CURRENT 1-pane window AND
+                # @aipane-close-draft is active on it, bind X enters close-pick toggle path
+                # rather than running @aipane-close-window-command.
+                w2_pick_val = f"{w2}|tokw2|{s1_id}"
+                tmux("set-environment", "-gh", f"AIPANE_CLOSE_PICK_{client_pid}", w2_pick_val)
+                tmux("set-option", "-w", "-t", w2, "@aipane-close-draft", " ")
+                clear_calls()
+                tmux("switch-client", "-c", client_name, "-T", "prefix")
+                tmux("send-keys", "-K", "-c", client_name, "X")
+                self.assertTrue(
+                    wait_until(
+                        lambda: any(
+                            c["bin"] == "tmux-close-pick"
+                            and c["argv"] == ["enter", w2, client_pid, client_name, s1_id]
+                            for c in read_calls()
+                        )
+                    ),
+                    f"1-pane bind X with active current-window close-pick did not call enter: {read_calls()}",
+                )
+                self.assertEqual(
+                    [c for c in read_calls() if c["bin"] == "close-window-hook"],
+                    [],
+                )
+                tmux("switch-client", "-c", client_name, "-T", "root")
+                tmux("set-option", "-wu", "-t", w2, "@aipane-close-draft")
+                tmux("set-environment", "-gu", f"AIPANE_CLOSE_PICK_{client_pid}")
+
+                # 5. bind , (Cmd+I rename popup) and bind Q (Cmd+Opt+P session picker)
+                #    cancel active close-pick synchronously before opening their popups.
+                tmux("set-environment", "-gh", f"AIPANE_CLOSE_PICK_{client_pid}", expected_val)
+                clear_calls()
+                tmux("switch-client", "-c", client_name, "-T", "prefix")
+                tmux("send-keys", "-K", "-c", client_name, ",")
+                self.assertTrue(
+                    wait_until(lambda: len(read_calls()) >= 2),
+                    f"bind , with active close-pick did not log cancel + popup: {read_calls()}",
+                )
+                self.assertEqual(
+                    read_calls()[:2],
+                    [
+                        {
+                            "bin": "tmux-close-pick",
+                            "argv": [
+                                "cancel", "--quiet", "--expected", expected_val,
+                                client_pid, client_name,
+                            ],
+                        },
+                        {"bin": "tmux-rename-window-popup", "argv": []},
+                    ],
+                )
+
+                clear_calls()
+                tmux("switch-client", "-c", client_name, "-T", "prefix")
+                tmux("send-keys", "-K", "-c", client_name, "Q")
+                self.assertTrue(
+                    wait_until(lambda: len(read_calls()) >= 2),
+                    f"bind Q with active close-pick did not log cancel + popup: {read_calls()}",
+                )
+                self.assertEqual(
+                    read_calls()[:2],
+                    [
+                        {
+                            "bin": "tmux-close-pick",
+                            "argv": [
+                                "cancel", "--quiet", "--expected", expected_val,
+                                client_pid, client_name,
+                            ],
+                        },
+                        {"bin": "tmux-session-picker", "argv": []},
+                    ],
+                )
+
+                # Without active close-pick, bind , and bind Q only open their popups.
+                tmux("set-environment", "-gu", f"AIPANE_CLOSE_PICK_{client_pid}")
+                clear_calls()
+                tmux("switch-client", "-c", client_name, "-T", "prefix")
+                tmux("send-keys", "-K", "-c", client_name, ",")
+                self.assertTrue(
+                    wait_until(lambda: len(read_calls()) >= 1),
+                    f"bind , without close-pick did not open popup: {read_calls()}",
+                )
+                time.sleep(0.1)
+                self.assertEqual(
+                    read_calls(),
+                    [{"bin": "tmux-rename-window-popup", "argv": []}],
+                )
+
+                clear_calls()
+                tmux("switch-client", "-c", client_name, "-T", "prefix")
+                tmux("send-keys", "-K", "-c", client_name, "Q")
+                self.assertTrue(
+                    wait_until(lambda: len(read_calls()) >= 1),
+                    f"bind Q without close-pick did not open popup: {read_calls()}",
+                )
+                time.sleep(0.1)
+                self.assertEqual(
+                    read_calls(),
+                    [{"bin": "tmux-session-picker", "argv": []}],
+                )
+            finally:
+                tmux("kill-server", check=False)
+                if master_fd is not None:
+                    os.close(master_fd)
+                if child_pid is not None:
+                    try:
+                        os.kill(child_pid, signal.SIGHUP)
+                    except ProcessLookupError:
+                        pass
+                    for _ in range(50):
+                        if os.waitpid(child_pid, os.WNOHANG)[0]:
+                            break
+                        time.sleep(0.02)
+                    else:
+                        os.kill(child_pid, signal.SIGKILL)
+                        os.waitpid(child_pid, 0)
 
     def test_pane_border_marks_input_off_independently_of_broadcast(self):
         socket = f"ws-input-off-{os.getpid()}-{id(self)}"
@@ -3076,11 +3836,15 @@ class DocsPointerTests(unittest.TestCase):
         self.assertIn("conf/tmux-workstation.conf", doc)
         self.assertIn("conf/tmux-window-wrap.conf", doc)
         self.assertIn("bin/tmux-rename-window-popup", doc)
+        self.assertIn("bin/tmux-close-pick", doc)
         self.assertIn("bin/tmux-colour-palette", doc)
         self.assertIn("bin/aipane-doctor", doc)
         self.assertIn("aipane-doctor", README.read_text(encoding="utf-8"))
         self.assertIn("aipane-doctor", README_CN.read_text(encoding="utf-8"))
+        self.assertIn("tmux-close-pick", README.read_text(encoding="utf-8"))
+        self.assertIn("tmux-close-pick", README_CN.read_text(encoding="utf-8"))
         self.assertIn("`Cmd+Opt+P`", doc)
+        self.assertIn("`Cmd+Opt+W`", doc)
 
         cheatsheet = CHEATSHEET.read_text(encoding="utf-8")
         self.assertIn("| `Cmd+S` | prefix only |", cheatsheet)
@@ -3088,6 +3852,7 @@ class DocsPointerTests(unittest.TestCase):
         self.assertIn("| `Cmd+Opt+P` | interactive session & pane picker popup", cheatsheet)
         self.assertIn("| `Cmd+Opt+Y` | copy current pane's AI session ref (`<agent>:<id>`) to clipboard |", cheatsheet)
         self.assertIn("| `Cmd+Opt+Shift+Y` | in-place spatial multi-pane AI session copy pick", cheatsheet)
+        self.assertIn("| `Cmd+Opt+W` | in-place spatial multi-pane close pick", cheatsheet)
         self.assertIn("| `Cmd+I` | centered popup rename window |", cheatsheet)
         self.assertIn("| `Cmd+B` | toggle tmux statusline |", cheatsheet)
         self.assertIn(

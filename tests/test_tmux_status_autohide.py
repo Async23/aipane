@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 import pty
 import select
+import shlex
 import signal
 import subprocess
 import tempfile
@@ -13,6 +16,7 @@ import termios
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 TMUX_WS = ROOT / "conf" / "tmux-workstation.conf"
@@ -194,6 +198,10 @@ class TmuxStatusAutohideTests(unittest.TestCase):
 
     def global_autohide_mode(self) -> str:
         return self.global_env("AIPANE_STATUS_AUTOHIDE_GLOBAL")
+
+    def run_autohide(self, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+        cmd = shlex.join([str(self.home / ".local" / "bin" / "tmux-status-autohide"), *args])
+        return self.tmux("run-shell", "-c", "/", cmd, check=check)
 
     def test_default_off_global_toggle_and_restart_persistence(self) -> None:
         self.start_attached(auto_hide=False, with_wrap=True, extra_windows=1)
@@ -546,6 +554,312 @@ class TmuxStatusAutohideTests(unittest.TestCase):
         self.assertEqual(self.global_autohide_mode(), "pinned")
         self.assertNotEqual(self.status_of("main"), "off")
         self.assertNotEqual(self.status_of("other"), "off")
+
+    def test_pick_hold_from_hidden_unset_and_peeking_with_idempotent_release(self) -> None:
+        sid = self.start_attached(auto_hide=True, timeout_ms=450, extra_windows=2)
+        snum = sid.lstrip("$")
+        self.assertEqual(self.status_of("main"), "off")
+        hidden_state = self.state_of(sid)
+        self.assertTrue(hidden_state.startswith("hidden|"))
+
+        # Existing drag/menu holds must remain no-ops from hidden.
+        self.run_autohide("hold", "drag", sid)
+        self.run_autohide("hold", "menu", sid)
+        self.assertEqual(self.state_of(sid), hidden_state)
+        self.assertEqual(self.status_of("main"), "off")
+
+        # hold pick from hidden immediately wakes statusline and holds visible.
+        self.run_autohide("hold", "pick", sid)
+        self.assertNotEqual(self.status_of("main"), "off")
+        first_hold = self.state_of(sid)
+        self.assertTrue(first_hold.startswith("hold|"))
+        self.assertTrue(first_hold.endswith("|pick"))
+
+        # Idempotent double hold pick converges cleanly without duplicating reason.
+        self.run_autohide("hold", "pick", sid)
+        second_hold = self.state_of(sid)
+        self.assertTrue(second_hold.startswith("hold|"))
+        self.assertTrue(second_hold.endswith("|pick"))
+        self.assertNotEqual(first_hold, second_hold)
+        time.sleep(0.65)
+        self.drain()
+        self.assertNotEqual(self.status_of("main"), "off")
+        self.assertEqual(self.state_of(sid), second_hold)
+
+        # Single release pick transitions to peeking and hides after expiry.
+        self.run_autohide("release", "pick", sid)
+        self.assertTrue(self.state_of(sid).startswith("peeking|"))
+        self.assertTrue(self.wait_until(lambda: self.status_of("main") == "off", timeout=2.0))
+        hidden_after_release = self.state_of(sid)
+        self.assertTrue(hidden_after_release.startswith("hidden|"))
+
+        # Idempotent double release pick is a clean no-op.
+        self.run_autohide("release", "pick", sid)
+        self.assertEqual(self.state_of(sid), hidden_after_release)
+        self.assertEqual(self.status_of("main"), "off")
+
+        # hold pick from unset session env wakes statusline (drag/menu still no-op).
+        self.tmux("set-environment", "-gu", f"AIPANE_STATUS_AUTOHIDE_{snum}")
+        self.assertEqual(self.state_of(sid), "")
+        self.run_autohide("hold", "drag", sid)
+        self.run_autohide("hold", "menu", sid)
+        self.assertEqual(self.state_of(sid), "")
+        self.assertEqual(self.status_of("main"), "off")
+
+        self.run_autohide("hold", "pick", sid)
+        self.assertEqual(self.state_of(sid), "hold|1|pick")
+        self.assertNotEqual(self.status_of("main"), "off")
+        self.run_autohide("release", "pick", sid)
+        self.assertTrue(self.state_of(sid).startswith("peeking|"))
+        self.assertTrue(self.wait_until(lambda: self.status_of("main") == "off", timeout=2.0))
+
+        # hold pick from peeking cancels pending expire timer and keeps visible.
+        self.tmux("select-window", "-t", "main:=2")
+        self.assertTrue(self.wait_until(lambda: self.state_of(sid).startswith("peeking|")))
+        self.run_autohide("hold", "pick", sid)
+        self.assertTrue(self.state_of(sid).endswith("|pick"))
+        time.sleep(0.65)
+        self.drain()
+        self.assertNotEqual(self.status_of("main"), "off")
+        self.assertTrue(self.state_of(sid).endswith("|pick"))
+
+        self.run_autohide("release", "pick", sid)
+        self.assertTrue(self.state_of(sid).startswith("peeking|"))
+        self.assertTrue(self.wait_until(lambda: self.status_of("main") == "off", timeout=2.0))
+
+    def test_pick_hold_coexists_with_other_holds_and_respects_pinned_or_off(self) -> None:
+        sid = self.start_attached(auto_hide=True, timeout_ms=450, extra_windows=2)
+
+        # Coexistence with menu hold: releasing pick keeps hold active until menu releases.
+        self.run_autohide("peek", sid)
+        self.assertTrue(self.state_of(sid).startswith("peeking|"))
+        self.run_autohide("hold", "menu", sid)
+        self.assertTrue(self.state_of(sid).endswith("|menu"))
+        self.run_autohide("hold", "pick", sid)
+        self.assertTrue(self.state_of(sid).endswith("|menu,pick"))
+
+        self.run_autohide("release", "pick", sid)
+        self.assertTrue(self.state_of(sid).startswith("hold|"))
+        self.assertTrue(self.state_of(sid).endswith("|menu"))
+        time.sleep(0.65)
+        self.drain()
+        self.assertNotEqual(self.status_of("main"), "off")
+        self.assertTrue(self.state_of(sid).endswith("|menu"))
+
+        self.run_autohide("release", "menu", sid)
+        self.assertTrue(self.state_of(sid).startswith("peeking|"))
+        self.assertTrue(self.wait_until(lambda: self.status_of("main") == "off", timeout=2.0))
+
+        # Coexistence with drag hold: releasing drag keeps pick hold active.
+        self.run_autohide("peek", sid)
+        self.run_autohide("hold", "drag", sid)
+        self.run_autohide("hold", "pick", sid)
+        self.assertTrue(self.state_of(sid).endswith("|drag,pick"))
+        self.run_autohide("release", "drag", sid)
+        self.assertTrue(self.state_of(sid).endswith("|pick"))
+        time.sleep(0.65)
+        self.drain()
+        self.assertNotEqual(self.status_of("main"), "off")
+        self.run_autohide("release", "pick", sid)
+        self.assertTrue(self.wait_until(lambda: self.status_of("main") == "off", timeout=2.0))
+
+        # Global pinned mode: hold pick and release pick are no-ops.
+        self.run_autohide("toggle", sid)
+        pinned_state = self.state_of(sid)
+        self.assertTrue(pinned_state.startswith("pinned|"))
+        self.assertEqual(self.global_autohide_mode(), "pinned")
+        self.run_autohide("hold", "pick", sid)
+        self.assertEqual(self.state_of(sid), pinned_state)
+        self.run_autohide("release", "pick", sid)
+        self.assertEqual(self.state_of(sid), pinned_state)
+
+        # Per-session pinned state (even without global env) is also a no-op.
+        self.state_file.unlink(missing_ok=True)
+        self.tmux("set-environment", "-gu", "AIPANE_STATUS_AUTOHIDE_GLOBAL")
+        self.run_autohide("hold", "pick", sid)
+        self.assertEqual(self.state_of(sid), pinned_state)
+
+        # Auto-hide disabled: hold pick is a no-op and does not wake manual off status.
+        self.tmux("set-option", "-g", "@aipane-status-auto-hide", "off")
+        self.tmux("source-file", str(TMUX_WS))
+        self.assertEqual(self.state_of(sid), "")
+        self.tmux("set-option", "-t", "main", "status", "off")
+        self.run_autohide("hold", "pick", sid)
+        self.assertEqual(self.status_of("main"), "off")
+        self.assertEqual(self.state_of(sid), "")
+
+    def test_prune_releases_orphaned_or_detached_pick_hold_and_keeps_active(self) -> None:
+        sid1 = self.start_attached(auto_hide=True, timeout_ms=450, extra_windows=1)
+        sid2 = self.tmux(
+            "new-session", "-d", "-P", "-F", "#{session_id}",
+            "-s", "other", "-x", "100", "-y", "30", "sleep 120",
+        ).stdout.strip()
+        self.assertTrue(self.wait_until(lambda: self.status_of("other") == "off"))
+
+        win_main = self.tmux("display-message", "-p", "-t", "main", "#{window_id}").stdout.strip()
+        win_other = self.tmux("display-message", "-p", "-t", "other", "#{window_id}").stdout.strip()
+
+        # Active picker in attached session `main`: prune keeps pick hold visible.
+        self.tmux("set-environment", "-gh", "AIPANE_CLOSE_PICK_99999", f"{win_main}|tok1|{sid1}")
+        self.run_autohide("hold", "pick", sid1)
+        self.assertTrue(self.state_of(sid1).endswith("|pick"))
+        self.run_autohide("prune")
+        self.assertTrue(self.state_of(sid1).endswith("|pick"))
+        time.sleep(0.65)
+        self.drain()
+        self.assertNotEqual(self.status_of("main"), "off")
+
+        # Picker env belongs to a different session (`other`): prune releases pick on `main`.
+        self.tmux("set-environment", "-gh", "AIPANE_CLOSE_PICK_99999", f"{win_other}|tok2|{sid2}")
+        self.run_autohide("prune")
+        self.assertTrue(self.state_of(sid1).startswith("peeking|"))
+        self.assertTrue(self.wait_until(lambda: self.status_of("main") == "off", timeout=2.0))
+
+        # Linked window shared by `main` and `other`: picker owned by `other` must NOT
+        # keep an orphaned pick hold alive on `main`.
+        self.tmux("link-window", "-d", "-s", win_other, "-t", "main")
+        linked_entries = set(
+            self.tmux("list-windows", "-a", "-F", "#{window_id} #{session_id}").stdout.splitlines()
+        )
+        self.assertIn(f"{win_other} {sid1}", linked_entries)
+        self.assertIn(f"{win_other} {sid2}", linked_entries)
+        self.tmux("set-environment", "-gh", "AIPANE_CLOSE_PICK_99999", f"{win_other}|tok_linked|{sid2}")
+        self.run_autohide("hold", "pick", sid1)
+        self.assertTrue(self.state_of(sid1).endswith("|pick"))
+        self.run_autohide("prune")
+        self.assertTrue(self.state_of(sid1).startswith("peeking|"))
+        self.assertTrue(self.wait_until(lambda: self.status_of("main") == "off", timeout=2.0))
+
+        # No AIPANE_CLOSE_PICK_* env at all: prune releases orphaned pick hold on `main`.
+        self.tmux("set-environment", "-gu", "AIPANE_CLOSE_PICK_99999")
+        self.run_autohide("hold", "pick", sid1)
+        self.assertTrue(self.state_of(sid1).endswith("|pick"))
+        self.run_autohide("prune")
+        self.assertTrue(self.state_of(sid1).startswith("peeking|"))
+        self.assertTrue(self.wait_until(lambda: self.status_of("main") == "off", timeout=2.0))
+
+        # Detached session (`other`, attached=0) holding pick is released by prune
+        # even if a stale AIPANE_CLOSE_PICK_* points to that session.
+        self.tmux("set-environment", "-gh", "AIPANE_CLOSE_PICK_88888", f"{win_other}|tok3|{sid2}")
+        self.run_autohide("hold", "pick", sid2)
+        self.assertNotEqual(self.status_of("other"), "off")
+        self.assertTrue(self.state_of(sid2).endswith("|pick"))
+        self.run_autohide("prune")
+        self.assertTrue(self.state_of(sid2).startswith("peeking|"))
+        self.assertTrue(self.wait_until(lambda: self.status_of("other") == "off", timeout=2.0))
+
+
+class TmuxStatusAutohidePruneQueryTests(unittest.TestCase):
+    @staticmethod
+    def _load_module():
+        loader = importlib.machinery.SourceFileLoader("tmux_status_autohide_mod", str(AUTOHIDE_BIN))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        return module
+
+    def test_prune_3field_pick_releases_linked_window_other_session_with_zero_list_windows(self) -> None:
+        mod = self._load_module()
+        calls: list[tuple[str, ...]] = []
+
+        def fake_run_tmux(*args: str) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            if args[:2] == ("list-windows", "-a"):
+                # Both $1 and $2 share linked window @1.
+                return subprocess.CompletedProcess(["tmux", *args], 0, "@1 $1\n@1 $2\n", "")
+            return subprocess.CompletedProcess(["tmux", *args], 0, "", "")
+
+        # Session $1 (A) and $2 (B) share linked window @1; only $2 owns the picker.
+        # Prune must release orphaned pick on $1, keep $2, and make zero list-windows calls.
+        with (
+            mock.patch.object(
+                mod,
+                "list_live_sessions",
+                return_value=[("$1", "1", "on"), ("$2", "1", "on")],
+            ),
+            mock.patch.object(
+                mod,
+                "get_global_env_map",
+                return_value={
+                    "AIPANE_STATUS_AUTOHIDE_GLOBAL": "hidden",
+                    "AIPANE_STATUS_AUTOHIDE_1": "hold|3|pick",
+                    "AIPANE_STATUS_AUTOHIDE_2": "hold|4|pick",
+                    "AIPANE_CLOSE_PICK_123": "@1|tok|$2",
+                },
+            ),
+            mock.patch.object(mod, "is_enabled", return_value=True),
+            mock.patch.object(mod, "run_tmux", side_effect=fake_run_tmux),
+            mock.patch.object(mod, "cmd_release") as release_mock,
+        ):
+            self.assertEqual(mod.cmd_prune(), 0)
+            self.assertFalse(any(call and call[0] == "list-windows" for call in calls))
+            release_mock.assert_called_once_with("pick", "$1")
+
+    def test_prune_legacy_2field_fallback_queries_list_windows_at_most_once(self) -> None:
+        mod = self._load_module()
+
+        # Normal prune without any pick hold must make zero list-windows calls.
+        calls: list[tuple[str, ...]] = []
+
+        def fake_run_tmux(*args: str) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            return subprocess.CompletedProcess(["tmux", *args], 0, "", "")
+
+        with (
+            mock.patch.object(mod, "list_live_sessions", return_value=[("$1", "1", "off")]),
+            mock.patch.object(
+                mod,
+                "get_global_env_map",
+                return_value={
+                    "AIPANE_STATUS_AUTOHIDE_GLOBAL": "hidden",
+                    "AIPANE_STATUS_AUTOHIDE_1": "hidden|2|",
+                    "AIPANE_CLOSE_PICK_123": "@1|tok|$1",
+                },
+            ),
+            mock.patch.object(mod, "is_enabled", return_value=True),
+            mock.patch.object(mod, "run_tmux", side_effect=fake_run_tmux),
+            mock.patch.object(mod, "cmd_release") as release_mock,
+        ):
+            self.assertEqual(mod.cmd_prune(), 0)
+            self.assertFalse(any(call and call[0] == "list-windows" for call in calls))
+            release_mock.assert_not_called()
+
+        # Legacy 2-field AIPANE_CLOSE_PICK_* with multiple attached sessions holding pick
+        # falls back to at most one list-windows call.
+        calls.clear()
+
+        def fake_run_tmux_with_windows(*args: str) -> subprocess.CompletedProcess[str]:
+            calls.append(args)
+            if args[:2] == ("list-windows", "-a"):
+                return subprocess.CompletedProcess(["tmux", *args], 0, "@1 $1\n@2 $2\n", "")
+            return subprocess.CompletedProcess(["tmux", *args], 0, "", "")
+
+        with (
+            mock.patch.object(
+                mod,
+                "list_live_sessions",
+                return_value=[("$1", "1", "on"), ("$2", "1", "on")],
+            ),
+            mock.patch.object(
+                mod,
+                "get_global_env_map",
+                return_value={
+                    "AIPANE_STATUS_AUTOHIDE_GLOBAL": "hidden",
+                    "AIPANE_STATUS_AUTOHIDE_1": "hold|3|pick",
+                    "AIPANE_STATUS_AUTOHIDE_2": "hold|4|pick",
+                    "AIPANE_CLOSE_PICK_123": "@1|tok",
+                },
+            ),
+            mock.patch.object(mod, "is_enabled", return_value=True),
+            mock.patch.object(mod, "run_tmux", side_effect=fake_run_tmux_with_windows),
+            mock.patch.object(mod, "cmd_release") as release_mock,
+        ):
+            self.assertEqual(mod.cmd_prune(), 0)
+            list_window_calls = [call for call in calls if call and call[0] == "list-windows"]
+            self.assertEqual(len(list_window_calls), 1)
+            self.assertEqual(list_window_calls[0], ("list-windows", "-a", "-F", "#{window_id} #{session_id}"))
+            release_mock.assert_called_once_with("pick", "$2")
 
 
 if __name__ == "__main__":

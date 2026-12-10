@@ -1,0 +1,1697 @@
+#!/usr/bin/env python3
+"""In-place, no-popup spatial multi-pane close controller for tmux.
+
+Provides direct spatial selection (1-9 / mouse click / Tab+Space cursor) with a
+fail-safe two-phase confirmation state machine:
+  - Enforces one active close-pick owner per tmux window.
+  - Classifies every pane by combining live_sessions and tmux-window-wrap
+    pane-agent-status: dead -> agent -> none -> unknown (fail-safe risky).
+  - Closes verified non-AI/dead subsets on a single Enter when >= 1 pane
+    survives; requires explicit Enter -> y two-step confirm whenever any AI or
+    unknown pane is selected OR when all panes in the window are selected.
+  - Re-verifies pane membership, classification, AI session identity, activity
+    escalation, and full-window invariants before executing any kill; aborts
+    cleanly without killing anything on drift.
+  - Tears down all pick state before executing kills so tmux pane/layout hooks
+    cannot re-enter, and holds/releases tmux-status-autohide cleanly.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
+
+ROOT = Path(__file__).resolve().parents[1]
+LIB_DIR = ROOT / "lib"
+if str(LIB_DIR) not in sys.path:
+    sys.path.insert(0, str(LIB_DIR))
+
+import live_sessions  # noqa: E402
+
+WINDOW_ID_RE = re.compile(r"^@[0-9]+$")
+PANE_ID_RE = re.compile(r"^%[0-9]+$")
+SESSION_ID_RE = re.compile(r"^\$[0-9]+$")
+CLIENT_PID_RE = re.compile(r"^[0-9]+$")
+SEP = "\x1f"
+
+PHASE_DRAFT = "draft"
+PHASE_CONFIRM = "confirm"
+RISKY_KINDS = frozenset({"agent", "unknown"})
+PLAIN_SHELL_KINDS = frozenset({"none", "dead"})
+GENERIC_AGENT_WRAPPERS = frozenset(
+    {
+        "",
+        "sh",
+        "bash",
+        "zsh",
+        "fish",
+        "dash",
+        "ksh",
+        "tcsh",
+        "csh",
+        "node",
+        "nodejs",
+        "bun",
+        "deno",
+    }
+)
+
+_CACHED_SERVER_KEY: str | None = None
+_CACHED_TMUX_ENV_VALUE: str | None = None
+
+
+@dataclass(frozen=True)
+class PaneInfo:
+    pane_id: str
+    index: str
+    active: bool
+    zoomed: bool
+    dead: bool
+    cmd: str
+    activity: str  # "", "busy", or "waiting"
+
+
+@dataclass(frozen=True)
+class ClassifiedPane:
+    pane_id: str
+    index: str
+    kind: str  # "agent" | "none" | "unknown" | "dead"
+    agent: str
+    sid: str
+    cmd: str
+    tag: str
+    activity: str
+
+    @property
+    def is_risky(self) -> bool:
+        return self.kind in RISKY_KINDS
+
+    @property
+    def is_plain_shell(self) -> bool:
+        return self.kind in PLAIN_SHELL_KINDS
+
+    def snapshot_dict(self) -> dict[str, str]:
+        return {
+            "kind": self.kind,
+            "agent": self.agent,
+            "sid": self.sid,
+            "cmd": self.cmd,
+        }
+
+
+def _tmux_cmd() -> list[str]:
+    if os.environ.get("AIPANE_TMUX"):
+        return shlex.split(os.environ["AIPANE_TMUX"]) or ["tmux"]
+    return [os.environ.get("AIPANE_TMUX_BIN", "tmux")]
+
+
+def _live_env() -> dict[str, str]:
+    env = dict(os.environ)
+    if not env.get("AIPANE_TMUX") and env.get("AIPANE_TMUX_BIN"):
+        env["AIPANE_TMUX"] = shlex.join(_tmux_cmd())
+    return env
+
+
+def _extract_socket_name() -> str | None:
+    cmd = _tmux_cmd()
+    for idx, arg in enumerate(cmd[1:], start=1):
+        if arg == "-L" and idx + 1 < len(cmd):
+            return cmd[idx + 1]
+        if arg.startswith("-L") and len(arg) > 2:
+            return arg[2:]
+    return None
+
+
+def _uses_explicit_tmux_socket() -> bool:
+    cmd = _tmux_cmd()
+    return any(
+        arg in {"-L", "-S"} or arg.startswith("-L") or arg.startswith("-S")
+        for arg in cmd[1:]
+    )
+
+
+def run_tmux(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [*_tmux_cmd(), *args],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
+def run_tmux_batch(commands: list[list[str]]) -> subprocess.CompletedProcess[str] | None:
+    if not commands:
+        return None
+    argv: list[str] = []
+    for idx, cmd in enumerate(commands):
+        if idx > 0:
+            argv.append(";")
+        argv.extend(cmd)
+    return run_tmux(*argv)
+
+
+def _server_digest() -> str:
+    global _CACHED_SERVER_KEY
+    tmux_env = os.environ.get("TMUX", "")
+    aipane_tmux = os.environ.get("AIPANE_TMUX", "")
+    if tmux_env:
+        sock_from_env = tmux_env.split(",", 2)[0]
+        if not aipane_tmux:
+            key_src = sock_from_env
+        else:
+            sock_name = _extract_socket_name()
+            if sock_name and Path(sock_from_env).name == sock_name:
+                key_src = sock_from_env
+            else:
+                if _CACHED_SERVER_KEY is None:
+                    res = run_tmux("display-message", "-p", "#{socket_path}")
+                    sock = res.stdout.strip() if res.returncode == 0 else ""
+                    _CACHED_SERVER_KEY = sock or aipane_tmux
+                key_src = _CACHED_SERVER_KEY
+    elif aipane_tmux:
+        if _CACHED_SERVER_KEY is None:
+            res = run_tmux("display-message", "-p", "#{socket_path}")
+            sock = res.stdout.strip() if res.returncode == 0 else ""
+            _CACHED_SERVER_KEY = sock or aipane_tmux
+        key_src = _CACHED_SERVER_KEY
+    else:
+        key_src = f"uid-{os.getuid()}"
+    return hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:12]
+
+
+def _child_tmux_env() -> dict[str, str]:
+    """Environment for helper scripts (tmux-status-autohide / tmux-window-wrap).
+
+    Ensures TMUX targets the exact server configured via AIPANE_TMUX even when
+    invoked directly outside tmux run-shell (e.g., isolated tests).
+    """
+    global _CACHED_TMUX_ENV_VALUE
+    env = dict(os.environ)
+    need_resolve = not env.get("TMUX") and _uses_explicit_tmux_socket()
+    if env.get("TMUX") and _uses_explicit_tmux_socket():
+        sock_name = _extract_socket_name()
+        env_sock = env["TMUX"].split(",", 2)[0]
+        if not sock_name or Path(env_sock).name != sock_name:
+            need_resolve = True
+    if need_resolve:
+        if _CACHED_TMUX_ENV_VALUE is None:
+            res = run_tmux("display-message", "-p", "#{socket_path},#{pid},0")
+            val = res.stdout.strip() if res.returncode == 0 else ""
+            _CACHED_TMUX_ENV_VALUE = val if val and not val.startswith(",") else ""
+        if _CACHED_TMUX_ENV_VALUE:
+            env["TMUX"] = _CACHED_TMUX_ENV_VALUE
+    return env
+
+
+def _state_file_path() -> Path:
+    return Path(tempfile.gettempdir()) / f"aipane-close-pick-{_server_digest()}.json"
+
+
+@contextmanager
+def state_lock():
+    if fcntl is None:
+        yield
+        return
+    lock_path = Path(tempfile.gettempdir()) / f"aipane-close-pick-{_server_digest()}.lock"
+    with lock_path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _resolve_helper_bin(env_var: str, name: str) -> Path | None:
+    """Resolve helper binary: explicit env override -> ~/.local/bin -> ROOT/bin.
+
+    When the env override is explicitly set, honor it strictly (do not fall back
+    if unavailable) so callers and tests can simulate an unavailable helper.
+    """
+    override = os.environ.get(env_var, "").strip()
+    if override:
+        path = Path(override).expanduser()
+        return path if path.is_file() and os.access(path, os.X_OK) else None
+    for candidate in (Path.home() / ".local" / "bin" / name, ROOT / "bin" / name):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    return None
+
+
+def _resolve_agent_status_bin() -> Path | None:
+    """Resolve the pane-agent-status detector binary.
+
+    Precedence:
+      1. Explicit AIPANE_WINDOW_WRAP_BIN env var (strict, no fallback).
+      2. Tmux global option @aipane-agent-status-command if non-empty and
+         different from "tmux-window-wrap" (strict, no fallback).
+      3. Default fallback: ~/.local/bin/tmux-window-wrap ->
+         ROOT/bin/tmux-window-wrap -> shutil.which("tmux-window-wrap").
+    """
+    override = os.environ.get("AIPANE_WINDOW_WRAP_BIN", "").strip()
+    if override:
+        path = Path(override).expanduser()
+        return path if path.is_file() and os.access(path, os.X_OK) else None
+
+    opt_res = run_tmux("show-options", "-gqv", "@aipane-agent-status-command")
+    custom_cmd = opt_res.stdout.strip() if opt_res.returncode == 0 else ""
+    if custom_cmd and custom_cmd != "tmux-window-wrap":
+        if "/" in custom_cmd:
+            path = Path(custom_cmd).expanduser()
+            return path if path.is_file() and os.access(path, os.X_OK) else None
+        found = shutil.which(custom_cmd)
+        return Path(found) if found else None
+
+    for candidate in (
+        Path.home() / ".local" / "bin" / "tmux-window-wrap",
+        ROOT / "bin" / "tmux-window-wrap",
+    ):
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which("tmux-window-wrap")
+    return Path(found) if found else None
+
+
+def _autohide_action(action: str, session_id: str) -> None:
+    if not session_id or not SESSION_ID_RE.fullmatch(session_id):
+        return
+    helper = _resolve_helper_bin("AIPANE_STATUS_AUTOHIDE_BIN", "tmux-status-autohide")
+    if helper is None:
+        return
+    try:
+        subprocess.run(
+            [str(helper), action, "pick", session_id],
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=_child_tmux_env(),
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _invalidate_window_wrap() -> None:
+    helper = _resolve_helper_bin("AIPANE_WINDOW_WRAP_BIN", "tmux-window-wrap")
+    if helper is None:
+        return
+    argv = [str(helper), "invalidate"]
+    sock_name = _extract_socket_name()
+    if sock_name:
+        argv.extend(["--socket-name", sock_name])
+    try:
+        subprocess.run(
+            argv,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=_child_tmux_env(),
+            timeout=3,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def display_msg(client_name: str, text: str) -> None:
+    if client_name:
+        run_tmux("display-message", "-c", client_name, "--", text)
+    else:
+        run_tmux("display-message", "--", text)
+
+
+def refresh_client(client_name: str) -> None:
+    if client_name:
+        run_tmux("refresh-client", "-t", client_name, ";", "refresh-client", "-S", "-t", client_name)
+    else:
+        run_tmux("refresh-client", "-S")
+
+
+def switch_client_table(client_name: str, table: str) -> None:
+    if client_name:
+        run_tmux("switch-client", "-c", client_name, "-T", table)
+    else:
+        run_tmux("switch-client", "-T", table)
+
+
+def env_name(client_pid: str) -> str:
+    return f"AIPANE_CLOSE_PICK_{client_pid}"
+
+
+def get_global_env(name: str) -> str:
+    res = run_tmux("show-environment", "-gh", name)
+    if res.returncode != 0:
+        return ""
+    line = res.stdout.rstrip("\n")
+    prefix = f"{name}="
+    return line[len(prefix) :] if line.startswith(prefix) else ""
+
+
+def _entry_env_value(entry: dict[str, Any]) -> str:
+    return f"{entry.get('window_id') or ''}|{entry.get('token') or ''}|{entry.get('session_id') or ''}"
+
+
+def _matches_expected_env(current_value: str, expected: str) -> bool:
+    if not expected or not current_value:
+        return False
+    if current_value == expected:
+        return True
+    if expected.count("|") == 1 and current_value.startswith(f"{expected}|"):
+        return True
+    return False
+
+
+def load_store() -> dict[str, Any]:
+    path = _state_file_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("windows"), dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"windows": {}}
+
+
+def save_store(data: dict[str, Any]) -> None:
+    path = _state_file_path()
+    windows = data.get("windows")
+    if not isinstance(windows, dict) or not windows:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return
+    tmp = path.with_suffix(f".{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def list_live_clients() -> dict[str, str]:
+    """Return {client_pid: client_name} for attached tmux clients."""
+    res = run_tmux("list-clients", "-F", f"#{{client_pid}}{SEP}#{{client_name}}")
+    if res.returncode != 0:
+        return {}
+    out: dict[str, str] = {}
+    for line in res.stdout.splitlines():
+        parts = line.split(SEP, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            out[parts[0]] = parts[1]
+    return out
+
+
+def _pane_activity_state(dead: bool, cmd: str, activity_opt: str, waiting_opt: str) -> str:
+    """Match @aipane-pane-state in conf/tmux-workstation.conf."""
+    if dead or not cmd or not activity_opt or activity_opt != cmd:
+        return ""
+    return "waiting" if waiting_opt == cmd else "busy"
+
+
+def list_window_panes(window_id: str) -> list[PaneInfo]:
+    fmt = SEP.join(
+        (
+            "#{pane_id}",
+            "#{pane_index}",
+            "#{pane_active}",
+            "#{window_zoomed_flag}",
+            "#{pane_dead}",
+            "#{pane_current_command}",
+            "#{@tmux-window-wrap-activity}",
+            "#{@tmux-window-wrap-waiting}",
+        )
+    )
+    completed = run_tmux("list-panes", "-t", window_id, "-F", fmt)
+    if completed.returncode != 0:
+        return []
+    panes: list[PaneInfo] = []
+    for line in completed.stdout.splitlines():
+        parts = line.split(SEP)
+        if len(parts) != 8 or not parts[0]:
+            continue
+        dead = parts[4] == "1"
+        cmd = parts[5]
+        activity = _pane_activity_state(dead, cmd, parts[6], parts[7])
+        panes.append(
+            PaneInfo(
+                pane_id=parts[0],
+                index=parts[1],
+                active=parts[2] == "1",
+                zoomed=parts[3] == "1",
+                dead=dead,
+                cmd=cmd,
+                activity=activity,
+            )
+        )
+    return panes
+
+
+def get_window_option(window_id: str, name: str) -> str:
+    completed = run_tmux("show-options", "-wqv", "-t", window_id, name)
+    if completed.returncode != 0:
+        return ""
+    return completed.stdout.rstrip("\n")
+
+
+def resolve_window_session_id(window_id: str) -> str:
+    res = run_tmux("display-message", "-p", "-t", window_id, "#{session_id}")
+    if res.returncode != 0:
+        return ""
+    sid = res.stdout.strip()
+    return sid if SESSION_ID_RE.fullmatch(sid) else ""
+
+
+def window_layout_state(window_id: str) -> dict[str, str] | None:
+    fmt = SEP.join(
+        (
+            "#{window_width}x#{window_height}",
+            "#{window_layout}",
+            "#{P:#{pane_id} }",
+            "#{window_zoomed_flag}",
+        )
+    )
+    res = run_tmux("display-message", "-p", "-t", window_id, fmt)
+    fields = res.stdout.rstrip("\n").split(SEP)
+    if res.returncode != 0 or len(fields) != 4 or not fields[1]:
+        return None
+    size, layout, panes, zoom = fields
+    return {"size": size, "layout": layout, "panes": panes, "zoom": zoom}
+
+
+def _fallback_agent_tag(cmd: str) -> str:
+    low = (cmd or "").strip().lower()
+    if low in GENERIC_AGENT_WRAPPERS or low.startswith("python"):
+        return "agent"
+    return cmd.strip()
+
+
+def _probe_pane_agent_status(
+    pane_id: str,
+    helper: Path | None,
+    sock_name: str | None,
+    env: dict[str, str],
+) -> str:
+    if helper is None:
+        return "unknown"
+    argv = [str(helper), "pane-agent-status", "--pane", pane_id]
+    if sock_name:
+        argv.extend(["--socket-name", sock_name])
+    try:
+        res = subprocess.run(
+            argv,
+            check=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            env=env,
+            timeout=4,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    if res.returncode != 0:
+        return "unknown"
+    verdict = res.stdout.strip()
+    return verdict if verdict in {"agent", "none", "unknown"} else "unknown"
+
+
+def classify_window_panes(window_id: str, panes: list[PaneInfo]) -> dict[str, ClassifiedPane]:
+    """Classify every pane using both live_sessions and pane-agent-status.
+
+    Precedence:
+      1. pane_dead == "1" -> kind="dead", tag="dead" (safe non-AI)
+      2. live_sessions detects an agent (even without session_id) OR
+         pane-agent-status == "agent" -> kind="agent" (risky AI)
+      3. pane-agent-status == "none" -> kind="none", tag=pane_current_command (safe)
+      4. Otherwise -> kind="unknown", tag="unknown" (fail-safe risky)
+    """
+    live_error = False
+    live_by_id: dict[str, live_sessions.LivePaneSession] = {}
+    try:
+        live_list = live_sessions.list_live_panes(
+            window_id=window_id,
+            only_agents=False,
+            environment=_live_env(),
+        )
+        live_by_id = {item.pane_id: item for item in live_list}
+    except Exception:
+        live_error = True
+
+    result: dict[str, ClassifiedPane] = {}
+    need_probe: list[PaneInfo] = []
+
+    for pane in panes:
+        if pane.dead:
+            result[pane.pane_id] = ClassifiedPane(
+                pane_id=pane.pane_id,
+                index=pane.index,
+                kind="dead",
+                agent="",
+                sid="",
+                cmd=pane.cmd,
+                tag="dead",
+                activity="",
+            )
+            continue
+
+        live_item = live_by_id.get(pane.pane_id)
+        live_agent = (live_item.agent_alias or live_item.agent) if live_item is not None else ""
+        live_sid = live_item.session_id if live_item is not None else ""
+        if live_agent:
+            result[pane.pane_id] = ClassifiedPane(
+                pane_id=pane.pane_id,
+                index=pane.index,
+                kind="agent",
+                agent=live_agent,
+                sid=live_sid,
+                cmd=pane.cmd,
+                tag=live_agent,
+                activity=pane.activity,
+            )
+            continue
+
+        need_probe.append(pane)
+
+    if need_probe:
+        helper = _resolve_agent_status_bin()
+        sock_name = _extract_socket_name()
+        child_env = _child_tmux_env()
+        statuses: dict[str, str] = {}
+        if len(need_probe) == 1 or helper is None:
+            for pane in need_probe:
+                statuses[pane.pane_id] = _probe_pane_agent_status(
+                    pane.pane_id, helper, sock_name, child_env
+                )
+        else:
+            max_workers = min(6, len(need_probe))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = {
+                    pane.pane_id: pool.submit(
+                        _probe_pane_agent_status, pane.pane_id, helper, sock_name, child_env
+                    )
+                    for pane in need_probe
+                }
+                for pid, future in futures.items():
+                    try:
+                        statuses[pid] = future.result()
+                    except Exception:
+                        statuses[pid] = "unknown"
+
+        for pane in need_probe:
+            verdict = statuses.get(pane.pane_id, "unknown")
+            if verdict == "agent":
+                agent_tag = _fallback_agent_tag(pane.cmd)
+                result[pane.pane_id] = ClassifiedPane(
+                    pane_id=pane.pane_id,
+                    index=pane.index,
+                    kind="agent",
+                    agent=agent_tag,
+                    sid="",
+                    cmd=pane.cmd,
+                    tag=agent_tag,
+                    activity=pane.activity,
+                )
+            elif verdict == "none" and not live_error:
+                result[pane.pane_id] = ClassifiedPane(
+                    pane_id=pane.pane_id,
+                    index=pane.index,
+                    kind="none",
+                    agent="",
+                    sid="",
+                    cmd=pane.cmd,
+                    tag=pane.cmd or "shell",
+                    activity=pane.activity,
+                )
+            else:
+                result[pane.pane_id] = ClassifiedPane(
+                    pane_id=pane.pane_id,
+                    index=pane.index,
+                    kind="unknown",
+                    agent="",
+                    sid="",
+                    cmd=pane.cmd,
+                    tag="unknown",
+                    activity=pane.activity,
+                )
+
+    return result
+
+
+def parse_pane_id_list(raw: str, allowed_ids: set[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for token in raw.split():
+        if token in allowed_ids and token not in seen:
+            seen.add(token)
+            result.append(token)
+    return result
+
+
+def ordered_subset(panes: list[PaneInfo], selected: set[str]) -> list[str]:
+    return [pane.pane_id for pane in panes if pane.pane_id in selected]
+
+
+def format_draft_value(pane_ids: list[str]) -> str:
+    if not pane_ids:
+        return " "
+    return " " + " ".join(pane_ids) + " "
+
+
+def restore_zoom_if_needed(window_id: str, was_zoomed: int, origin_pane: str) -> None:
+    if was_zoomed != 1:
+        return
+    panes = list_window_panes(window_id)
+    if len(panes) < 2:
+        return
+    if panes[0].zoomed:
+        return
+    alive_ids = {p.pane_id for p in panes}
+    cmds: list[list[str]] = []
+    if origin_pane and origin_pane in alive_ids:
+        cmds.append(["select-pane", "-t", origin_pane])
+    cmds.append(["resize-pane", "-Z", "-t", window_id])
+    run_tmux_batch(cmds)
+
+
+def _clear_pane_tags(pane_ids: list[str], window_id: str) -> None:
+    targets: list[str] = []
+    seen: set[str] = set()
+    for pid in pane_ids:
+        if pid and PANE_ID_RE.fullmatch(pid) and pid not in seen:
+            seen.add(pid)
+            targets.append(pid)
+    if window_id and WINDOW_ID_RE.fullmatch(window_id):
+        for p in list_window_panes(window_id):
+            if p.pane_id not in seen:
+                seen.add(p.pane_id)
+                targets.append(p.pane_id)
+    # Unset individually so one dead/moved pane never aborts cleanup for the rest.
+    for pid in targets:
+        run_tmux("set-option", "-p", "-u", "-t", pid, "@aipane-close-tag")
+
+
+def _clear_window_options(window_id: str) -> None:
+    if not window_id or not WINDOW_ID_RE.fullmatch(window_id):
+        return
+    for opt in (
+        "@aipane-close-token",
+        "@aipane-close-summary",
+        "@aipane-close-phase",
+        "@aipane-close-cursor",
+        "@aipane-close-origin",
+        "@aipane-close-draft-count",
+        "@aipane-close-draft",
+    ):
+        run_tmux("set-option", "-wu", "-t", window_id, opt)
+
+
+def _session_has_active_pick(store: dict[str, Any], session_id: str) -> bool:
+    if not session_id:
+        return False
+    return any(
+        isinstance(other, dict) and str(other.get("session_id") or "") == session_id
+        for other in store["windows"].values()
+    )
+
+
+def _teardown_entry(
+    store: dict[str, Any],
+    entry: dict[str, Any],
+    *,
+    client_name_override: str = "",
+    restore_zoom: bool = True,
+    switch_to_root: bool = True,
+    refresh: bool = True,
+) -> None:
+    wid = str(entry.get("window_id") or "")
+    sid = str(entry.get("session_id") or "")
+    cpid = str(entry.get("client_pid") or "")
+    cname = client_name_override or str(entry.get("client_name") or "")
+    was_zoomed = int(entry.get("was_zoomed") or 0)
+    origin_pane = str(entry.get("origin_pane") or "")
+    tracked = list(entry.get("tracked_panes") or [])
+
+    # Remove from store and clear hook env/options FIRST so kill-pane/resize-pane
+    # cannot re-enter hooks.
+    store["windows"].pop(wid, None)
+    save_store(store)
+
+    if cpid and CLIENT_PID_RE.fullmatch(cpid):
+        run_tmux("set-environment", "-gu", env_name(cpid))
+    _clear_pane_tags(tracked, wid)
+    _clear_window_options(wid)
+
+    if switch_to_root and cname:
+        switch_client_table(cname, "root")
+    if sid and not _session_has_active_pick(store, sid):
+        _autohide_action("release", sid)
+    if restore_zoom and wid and was_zoomed:
+        restore_zoom_if_needed(wid, was_zoomed, origin_pane)
+    if refresh:
+        if cname:
+            refresh_client(cname)
+        else:
+            run_tmux("refresh-client", "-S")
+
+
+def _find_entry_for_client(store: dict[str, Any], client_pid: str) -> dict[str, Any] | None:
+    for entry in store["windows"].values():
+        if isinstance(entry, dict) and str(entry.get("client_pid") or "") == client_pid:
+            return entry
+    return None
+
+
+def _prune_dead_clients(store: dict[str, Any]) -> None:
+    live_clients = list_live_clients()
+    live_pids = set(live_clients.keys())
+    stale_entries = [
+        entry
+        for entry in list(store["windows"].values())
+        if isinstance(entry, dict) and str(entry.get("client_pid") or "") not in live_pids
+    ]
+    for entry in stale_entries:
+        _teardown_entry(store, entry, restore_zoom=True, switch_to_root=False)
+
+    # Also scrub any orphaned AIPANE_CLOSE_PICK_* env vars.
+    env_res = run_tmux("show-environment", "-gh")
+    if env_res.returncode == 0:
+        for line in env_res.stdout.splitlines():
+            if not line.startswith("AIPANE_CLOSE_PICK_") or "=" not in line:
+                continue
+            name = line.split("=", 1)[0]
+            pid = name.removeprefix("AIPANE_CLOSE_PICK_")
+            if pid not in live_pids or _find_entry_for_client(store, pid) is None:
+                run_tmux("set-environment", "-gu", name)
+
+
+def _format_confirm_summary(
+    selected: list[str],
+    panes: list[PaneInfo],
+    classified: dict[str, ClassifiedPane],
+    is_full_window: bool,
+) -> str:
+    ai_count = sum(1 for pid in selected if classified[pid].kind == "agent")
+    unknown_count = sum(1 for pid in selected if classified[pid].kind == "unknown")
+    busy_count = sum(1 for pid in selected if classified[pid].activity == "busy")
+    waiting_count = sum(1 for pid in selected if classified[pid].activity == "waiting")
+
+    details: list[str] = []
+    if ai_count:
+        details.append(f"{ai_count} AI")
+    if unknown_count:
+        details.append(f"{unknown_count} unknown")
+    if busy_count:
+        details.append(f"{busy_count} busy")
+    if waiting_count:
+        details.append(f"{waiting_count} waiting")
+
+    if is_full_window:
+        base = f"WINDOW {len(selected)}/{len(panes)}"
+    else:
+        unit = "pane" if len(selected) == 1 else "panes"
+        base = f"{len(selected)} {unit}"
+
+    if details:
+        return f"{base} ({', '.join(details)})"
+    return base
+
+
+def _execute_close(
+    store: dict[str, Any],
+    entry: dict[str, Any],
+    *,
+    client_name: str,
+    panes: list[PaneInfo],
+    selected: list[str],
+    classified: dict[str, ClassifiedPane],
+) -> int:
+    pick_wid = str(entry.get("window_id") or "")
+    was_zoomed = int(entry.get("was_zoomed") or 0)
+    origin_pane = str(entry.get("origin_pane") or "")
+    is_full_window = len(selected) == len(panes)
+    selected_set = set(selected)
+    ordered_kill_ids = [pid for pid in selected if pid != origin_pane]
+    if origin_pane in selected_set:
+        ordered_kill_ids.append(origin_pane)
+
+    # 1. Teardown ALL close-pick state FIRST (without restoring zoom yet) so
+    # pane-exited / after-kill-pane / window-layout-changed hooks never re-enter.
+    _teardown_entry(
+        store,
+        entry,
+        client_name_override=client_name,
+        restore_zoom=False,
+        switch_to_root=True,
+        refresh=False,
+    )
+
+    # 2. Execute kill atomically in one tmux batch locked to confirmed pane IDs.
+    # Full window never calls kill-window (an unselected pane added after confirm
+    # survives); partial subset guards every kill-pane against window_panes == 1
+    # so sibling exits during teardown never destroy the window without y.
+    if is_full_window:
+        kill_cmds = [
+            [
+                "if-shell",
+                "-F",
+                "-t",
+                pid,
+                f"#{{&&:#{{==:#{{pane_id}},{pid}}},#{{==:#{{window_id}},{pick_wid}}}}}",
+                f"kill-pane -t {pid}",
+            ]
+            for pid in ordered_kill_ids
+        ]
+    else:
+        kill_cmds = [
+            [
+                "if-shell",
+                "-F",
+                "-t",
+                pid,
+                f"#{{&&:#{{==:#{{pane_id}},{pid}}},#{{&&:#{{==:#{{window_id}},{pick_wid}}},#{{e|>:#{{window_panes}},1}}}}}}",
+                f"kill-pane -t {pid}",
+            ]
+            for pid in ordered_kill_ids
+        ]
+    run_tmux_batch(kill_cmds)
+
+    surviving = list_window_panes(pick_wid)
+    surviving_ids = {p.pane_id for p in surviving}
+    actually_closed = [pid for pid in selected if pid not in surviving_ids]
+    kept_selected = [pid for pid in selected if pid in surviving_ids]
+
+    # 3. Post-kill cleanup when window survived.
+    if not is_full_window and origin_pane not in selected_set:
+        if origin_pane and origin_pane in surviving_ids:
+            cmds: list[list[str]] = [["select-pane", "-t", origin_pane]]
+            if was_zoomed == 1 and len(surviving) >= 2 and not surviving[0].zoomed:
+                cmds.append(["resize-pane", "-Z", "-t", pick_wid])
+            run_tmux_batch(cmds)
+
+    _invalidate_window_wrap()
+
+    # 4. Refresh client and report concise result.
+    refresh_client(client_name)
+    closed_labels = [(classified[pid].index, classified[pid].tag) for pid in actually_closed]
+    if is_full_window and not surviving:
+        msg = f"Closed window ({len(selected)} panes)"
+    elif is_full_window:
+        if actually_closed:
+            parts = [f"#{idx} {tag}" for idx, tag in closed_labels[:4]]
+            more = f" +{len(closed_labels) - 4}" if len(closed_labels) > 4 else ""
+            unit = "pane" if len(actually_closed) == 1 else "panes"
+            msg = f"Closed {len(actually_closed)} {unit} ({', '.join(parts)}{more}); window kept (new pane added)"
+        else:
+            msg = "Close skipped (window panes changed)"
+    elif kept_selected:
+        if actually_closed:
+            parts = [f"#{idx} {tag}" for idx, tag in closed_labels[:4]]
+            more = f" +{len(closed_labels) - 4}" if len(closed_labels) > 4 else ""
+            unit = "pane" if len(actually_closed) == 1 else "panes"
+            msg = f"Closed {len(actually_closed)} {unit} ({', '.join(parts)}{more}); kept last pane to avoid closing window"
+        else:
+            msg = "Close stopped: kept last pane to avoid closing window"
+    else:
+        parts = [f"#{idx} {tag}" for idx, tag in closed_labels[:4]]
+        more = f" +{len(closed_labels) - 4}" if len(closed_labels) > 4 else ""
+        unit = "pane" if len(actually_closed) == 1 else "panes"
+        msg = f"Closed {len(actually_closed)} {unit} ({', '.join(parts)}{more})"
+    display_msg(client_name, msg)
+    return 0
+
+
+def cmd_enter(window_id: str, client_pid: str, client_name: str, session_id: str = "") -> int:
+    if not WINDOW_ID_RE.fullmatch(window_id) or not CLIENT_PID_RE.fullmatch(client_pid):
+        switch_client_table(client_name, "root")
+        return 2
+
+    store = load_store()
+    _prune_dead_clients(store)
+
+    # Re-pressing on the same window by the same client cancels cleanly + restores zoom.
+    existing_client = _find_entry_for_client(store, client_pid)
+    if existing_client is not None:
+        if str(existing_client.get("window_id")) == window_id:
+            _teardown_entry(store, existing_client, client_name_override=client_name, restore_zoom=True)
+            display_msg(client_name, "Close pick cancelled")
+            return 0
+        # Clean stale pick owned by this client in another window before starting a new one.
+        _teardown_entry(
+            store,
+            existing_client,
+            client_name_override=client_name,
+            restore_zoom=True,
+            switch_to_root=False,
+        )
+
+    # Single active close-pick owner per window.
+    existing_window = store["windows"].get(window_id)
+    if isinstance(existing_window, dict) and str(existing_window.get("client_pid") or "") != client_pid:
+        switch_client_table(client_name, "root")
+        display_msg(client_name, "Close pick already active in this window")
+        return 0
+
+    panes = list_window_panes(window_id)
+    if len(panes) < 2:
+        switch_client_table(client_name, "root")
+        display_msg(client_name, "Close pick needs at least 2 panes (use Cmd+W)")
+        return 0
+
+    resolved_sid = session_id if SESSION_ID_RE.fullmatch(session_id) else resolve_window_session_id(window_id)
+    was_zoomed = 1 if panes[0].zoomed else 0
+    origin_pane = next((p.pane_id for p in panes if p.active), panes[0].pane_id)
+    cursor_pane = origin_pane
+    tracked_panes = [p.pane_id for p in panes]
+
+    classified = classify_window_panes(window_id, panes)
+    snapshot = {pid: info.snapshot_dict() for pid, info in classified.items()}
+    token = secrets.token_hex(4)
+    env_val = f"{window_id}|{token}|{resolved_sid}"
+
+    # Unzoom BEFORE persisting pick state / env so after-resize-pane cannot self-cancel.
+    if was_zoomed:
+        run_tmux("resize-pane", "-Z", "-t", window_id)
+
+    # Set AIPANE_CLOSE_PICK_<pid> BEFORE calling autohide hold so a concurrent
+    # client-detached -> autohide prune never prematurely drops the pick hold.
+    run_tmux("set-environment", "-gh", env_name(client_pid), env_val)
+    autohide_held = False
+    try:
+        # Hold auto-hidden statusline visible before recording layout snapshot.
+        if resolved_sid:
+            _autohide_action("hold", resolved_sid)
+            autohide_held = True
+
+        entry = {
+            "window_id": window_id,
+            "session_id": resolved_sid,
+            "client_pid": client_pid,
+            "client_name": client_name,
+            "token": token,
+            "was_zoomed": was_zoomed,
+            "origin_pane": origin_pane,
+            "cursor_pane": cursor_pane,
+            "tracked_panes": tracked_panes,
+            "layout": window_layout_state(window_id),
+            "phase": PHASE_DRAFT,
+            "confirm_fingerprint": None,
+            "snapshot": snapshot,
+        }
+        store["windows"][window_id] = entry
+        save_store(store)
+    except Exception:
+        run_tmux("set-environment", "-gu", env_name(client_pid))
+        if autohide_held and resolved_sid and not _session_has_active_pick(store, resolved_sid):
+            _autohide_action("release", resolved_sid)
+        raise
+
+    cmds: list[list[str]] = [
+        ["set-option", "-w", "-t", window_id, "@aipane-close-token", token],
+        ["set-option", "-w", "-t", window_id, "@aipane-close-phase", PHASE_DRAFT],
+        ["set-option", "-wu", "-t", window_id, "@aipane-close-summary"],
+        ["set-option", "-w", "-t", window_id, "@aipane-close-origin", origin_pane],
+        ["set-option", "-w", "-t", window_id, "@aipane-close-cursor", cursor_pane],
+        ["set-option", "-w", "-t", window_id, "@aipane-close-draft", " "],
+        ["set-option", "-w", "-t", window_id, "@aipane-close-draft-count", "0"],
+    ]
+    for p in panes:
+        info = classified.get(p.pane_id)
+        tag = info.tag if info is not None else "unknown"
+        cmds.append(["set-option", "-p", "-t", p.pane_id, "@aipane-close-tag", tag])
+    if client_name:
+        cmds.append(["switch-client", "-c", client_name, "-T", "close-pick"])
+    else:
+        cmds.append(["switch-client", "-T", "close-pick"])
+    run_tmux_batch(cmds)
+    refresh_client(client_name)
+    return 0
+
+
+def _load_active_pick(
+    store: dict[str, Any],
+    window_id: str,
+    client_pid: str,
+    client_name: str,
+) -> tuple[dict[str, Any], list[PaneInfo], list[str]] | None:
+    entry = _find_entry_for_client(store, client_pid)
+    if entry is None or str(entry.get("window_id") or "") != window_id:
+        if entry is not None:
+            _teardown_entry(store, entry, client_name_override=client_name, restore_zoom=False)
+        else:
+            switch_client_table(client_name, "root")
+        return None
+    panes = list_window_panes(window_id)
+    if not panes:
+        _teardown_entry(store, entry, client_name_override=client_name, restore_zoom=False)
+        return None
+    alive_ids = {p.pane_id for p in panes}
+    draft = parse_pane_id_list(get_window_option(window_id, "@aipane-close-draft"), alive_ids)
+    return entry, panes, draft
+
+
+def cmd_pick_action(
+    action: str,
+    window_id: str,
+    client_pid: str,
+    client_name: str,
+    target_arg: str = "",
+) -> int:
+    store = load_store()
+    loaded = _load_active_pick(store, window_id, client_pid, client_name)
+    if loaded is None:
+        return 0
+    entry, panes, draft = loaded
+    pane_ids = [p.pane_id for p in panes]
+    alive_ids = set(pane_ids)
+    origin_pane = str(entry.get("origin_pane") or "")
+    cursor_pane = str(entry.get("cursor_pane") or origin_pane or panes[0].pane_id)
+    if cursor_pane not in alive_ids:
+        cursor_pane = origin_pane if origin_pane in alive_ids else panes[0].pane_id
+
+    snapshot: dict[str, dict[str, str]] = entry.get("snapshot") or {}
+    selected = set(draft)
+    notice = ""
+    store_dirty = False
+    cursor_changed = cursor_pane != str(entry.get("cursor_pane") or "")
+
+    # Every pick/cursor action MUST disarm confirm back to draft.
+    if entry.get("phase") != PHASE_DRAFT or entry.get("confirm_fingerprint") is not None:
+        entry["phase"] = PHASE_DRAFT
+        entry["confirm_fingerprint"] = None
+        store_dirty = True
+
+    if action == "pick-index":
+        match = next((p for p in panes if p.index == target_arg), None)
+        if match is None:
+            notice = f"No pane {target_arg}"
+        elif match.pane_id in selected:
+            selected.remove(match.pane_id)
+        else:
+            selected.add(match.pane_id)
+    elif action == "pick-pane":
+        match = next((p for p in panes if p.pane_id == target_arg), None)
+        if match is None:
+            notice = "Pane is not in this window"
+        elif target_arg in selected:
+            selected.remove(target_arg)
+        else:
+            selected.add(target_arg)
+    elif action == "pick-cursor":
+        if cursor_pane in selected:
+            selected.remove(cursor_pane)
+        else:
+            selected.add(cursor_pane)
+    elif action == "cursor-next":
+        idx = pane_ids.index(cursor_pane)
+        cursor_pane = pane_ids[(idx + 1) % len(pane_ids)]
+        cursor_changed = True
+    elif action == "cursor-prev":
+        idx = pane_ids.index(cursor_pane)
+        cursor_pane = pane_ids[(idx - 1) % len(pane_ids)]
+        cursor_changed = True
+    elif action == "pick-others":
+        others = {pid for pid in alive_ids if pid != origin_pane}
+        selected = others
+        if not others:
+            notice = "No other panes in this window"
+    elif action == "pick-shells":
+        shells = {
+            pid
+            for pid in alive_ids
+            if str((snapshot.get(pid) or {}).get("kind") or "") in PLAIN_SHELL_KINDS
+        }
+        selected = shells
+        if not shells:
+            notice = "No plain shell panes to select"
+    elif action == "pick-all":
+        selected = set(alive_ids)
+    elif action == "pick-invert":
+        selected = alive_ids - selected
+    elif action == "pick-clear":
+        selected.clear()
+
+    if cursor_changed:
+        entry["cursor_pane"] = cursor_pane
+        store_dirty = True
+
+    if store_dirty:
+        save_store(store)
+
+    ordered = ordered_subset(panes, selected)
+    cmds: list[list[str]] = [
+        ["set-option", "-w", "-t", window_id, "@aipane-close-phase", PHASE_DRAFT],
+        ["set-option", "-wu", "-t", window_id, "@aipane-close-summary"],
+        ["set-option", "-w", "-t", window_id, "@aipane-close-draft", format_draft_value(ordered)],
+        ["set-option", "-w", "-t", window_id, "@aipane-close-draft-count", str(len(ordered))],
+    ]
+    if cursor_changed:
+        cmds.append(["set-option", "-w", "-t", window_id, "@aipane-close-cursor", cursor_pane])
+    if client_name:
+        cmds.append(["switch-client", "-c", client_name, "-T", "close-pick"])
+    else:
+        cmds.append(["switch-client", "-T", "close-pick"])
+    run_tmux_batch(cmds)
+    refresh_client(client_name)
+    if notice:
+        display_msg(client_name, notice)
+    return 0
+
+
+def cmd_submit(window_id: str, client_pid: str, client_name: str) -> int:
+    store = load_store()
+    entry = _find_entry_for_client(store, client_pid)
+    if entry is None:
+        switch_client_table(client_name, "root")
+        return 0
+
+    pick_wid = str(entry.get("window_id") or "")
+    if pick_wid != window_id:
+        _teardown_entry(store, entry, client_name_override=client_name, restore_zoom=False)
+        return 0
+
+    # NEVER close on a second Enter while already in confirm phase.
+    if str(entry.get("phase") or PHASE_DRAFT) == PHASE_CONFIRM:
+        switch_client_table(client_name, "close-pick")
+        refresh_client(client_name)
+        display_msg(client_name, "Press y to close, n to edit, or Esc to cancel")
+        return 0
+
+    snapshot: dict[str, dict[str, str]] = dict(entry.get("snapshot") or {})
+    panes = list_window_panes(pick_wid)
+    index_by_id = {p.pane_id: p.index for p in panes}
+    alive_ids = {p.pane_id for p in panes}
+    raw_draft = get_window_option(pick_wid, "@aipane-close-draft")
+
+    # Preserve selected IDs that exited so we abort explicitly rather than dropping.
+    raw_selected: list[str] = []
+    seen: set[str] = set()
+    for tok in raw_draft.split():
+        if PANE_ID_RE.fullmatch(tok) and tok not in seen:
+            seen.add(tok)
+            raw_selected.append(tok)
+
+    selected = [p.pane_id for p in panes if p.pane_id in seen] + [
+        pid for pid in raw_selected if pid not in alive_ids
+    ]
+
+    if not selected:
+        _teardown_entry(store, entry, client_name_override=client_name, restore_zoom=True)
+        display_msg(client_name, "Close pick cancelled (no panes selected)")
+        return 0
+
+    fresh_map = classify_window_panes(pick_wid, panes)
+    problems: list[str] = []
+    for pid in selected:
+        pane_label = f"#{index_by_id[pid]}" if pid in index_by_id else pid
+        if pid not in alive_ids or pid not in fresh_map:
+            problems.append(f"pane {pane_label} exited")
+            continue
+        expected = snapshot.get(pid)
+        fresh = fresh_map[pid]
+        if not isinstance(expected, dict):
+            problems.append(f"pane {pane_label} not in snapshot")
+            continue
+        if fresh.kind != expected.get("kind"):
+            problems.append(f"pane {pane_label} changed ({expected.get('kind')} -> {fresh.kind})")
+            continue
+        if fresh.kind == "agent" and (
+            fresh.agent != expected.get("agent") or fresh.sid != expected.get("sid")
+        ):
+            problems.append(f"pane {pane_label} session changed")
+            continue
+
+    if problems:
+        _teardown_entry(store, entry, client_name_override=client_name, restore_zoom=True)
+        reason = ", ".join(problems[:3])
+        if len(problems) > 3:
+            reason += f" (+{len(problems) - 3})"
+        display_msg(client_name, f"Close aborted: {reason} — re-pick")
+        return 0
+
+    is_full_window = len(selected) == len(panes)
+    has_risky = any(fresh_map[pid].is_risky for pid in selected)
+
+    # Safe non-AI/dead subset leaving >= 1 surviving pane closes immediately.
+    if not is_full_window and not has_risky:
+        return _execute_close(
+            store,
+            entry,
+            client_name=client_name,
+            panes=panes,
+            selected=selected,
+            classified=fresh_map,
+        )
+
+    # Otherwise freeze confirm fingerprint and arm two-step y confirmation.
+    fingerprint = [
+        {
+            "pane_id": pid,
+            "kind": fresh_map[pid].kind,
+            "agent": fresh_map[pid].agent,
+            "sid": fresh_map[pid].sid,
+            "cmd": fresh_map[pid].cmd,
+            "activity": fresh_map[pid].activity,
+            "is_full_window": is_full_window,
+            "window_panes": len(panes),
+        }
+        for pid in selected
+    ]
+    summary = _format_confirm_summary(selected, panes, fresh_map, is_full_window)
+
+    entry["phase"] = PHASE_CONFIRM
+    entry["confirm_fingerprint"] = fingerprint
+    save_store(store)
+
+    cmds: list[list[str]] = [
+        ["set-option", "-w", "-t", pick_wid, "@aipane-close-phase", PHASE_CONFIRM],
+        ["set-option", "-w", "-t", pick_wid, "@aipane-close-summary", summary],
+    ]
+    if client_name:
+        cmds.append(["switch-client", "-c", client_name, "-T", "close-pick"])
+    else:
+        cmds.append(["switch-client", "-T", "close-pick"])
+    run_tmux_batch(cmds)
+    refresh_client(client_name)
+    display_msg(client_name, f"CONFIRM {summary} · press y to close, n to back, Esc to cancel")
+    return 0
+
+
+def cmd_confirm(window_id: str, client_pid: str, client_name: str) -> int:
+    store = load_store()
+    entry = _find_entry_for_client(store, client_pid)
+    if entry is None:
+        switch_client_table(client_name, "root")
+        return 0
+
+    pick_wid = str(entry.get("window_id") or "")
+    if pick_wid != window_id:
+        _teardown_entry(store, entry, client_name_override=client_name, restore_zoom=False)
+        return 0
+
+    fingerprint = entry.get("confirm_fingerprint")
+    if (
+        str(entry.get("phase") or PHASE_DRAFT) != PHASE_CONFIRM
+        or not isinstance(fingerprint, list)
+        or not fingerprint
+    ):
+        switch_client_table(client_name, "close-pick")
+        refresh_client(client_name)
+        display_msg(client_name, "Press Enter first to review before pressing y")
+        return 0
+
+    panes = list_window_panes(pick_wid)
+    index_by_id = {p.pane_id: p.index for p in panes}
+    alive_ids = {p.pane_id for p in panes}
+    raw_draft = get_window_option(pick_wid, "@aipane-close-draft")
+
+    draft_ids: list[str] = []
+    seen_draft: set[str] = set()
+    for tok in raw_draft.split():
+        if PANE_ID_RE.fullmatch(tok) and tok not in seen_draft:
+            seen_draft.add(tok)
+            draft_ids.append(tok)
+
+    fp_ids = [str(item.get("pane_id") or "") for item in fingerprint if isinstance(item, dict)]
+    if len(fp_ids) != len(fingerprint) or set(draft_ids) != set(fp_ids):
+        _teardown_entry(store, entry, client_name_override=client_name, restore_zoom=True)
+        display_msg(client_name, "Close aborted: selection changed — re-pick")
+        return 0
+
+    fresh_map = classify_window_panes(pick_wid, panes)
+    problems: list[str] = []
+    for fp in fingerprint:
+        pid = str(fp.get("pane_id") or "")
+        pane_label = f"#{index_by_id[pid]}" if pid in index_by_id else pid
+        if pid not in alive_ids or pid not in fresh_map:
+            problems.append(f"pane {pane_label} exited")
+            continue
+        fresh = fresh_map[pid]
+        if fresh.kind != fp.get("kind"):
+            problems.append(f"pane {pane_label} changed ({fp.get('kind')} -> {fresh.kind})")
+            continue
+        if fresh.kind == "agent" and (
+            fresh.agent != fp.get("agent") or fresh.sid != fp.get("sid")
+        ):
+            problems.append(f"pane {pane_label} session changed")
+            continue
+        fp_activity = str(fp.get("activity") or "")
+        if fresh.activity in {"busy", "waiting"} and fresh.activity != fp_activity:
+            problems.append(f"pane {pane_label} became {fresh.activity}")
+            continue
+
+    fp_full = bool(fingerprint[0].get("is_full_window", False))
+    live_full = bool(panes) and len(fp_ids) == len(panes)
+    if live_full != fp_full:
+        if live_full:
+            problems.append("selection now covers entire window")
+        else:
+            problems.append("window pane count changed")
+
+    if problems:
+        _teardown_entry(store, entry, client_name_override=client_name, restore_zoom=True)
+        reason = ", ".join(problems[:3])
+        if len(problems) > 3:
+            reason += f" (+{len(problems) - 3})"
+        display_msg(client_name, f"Close aborted: {reason} — re-pick")
+        return 0
+
+    fp_set = set(fp_ids)
+    selected = [p.pane_id for p in panes if p.pane_id in fp_set]
+    return _execute_close(
+        store,
+        entry,
+        client_name=client_name,
+        panes=panes,
+        selected=selected,
+        classified=fresh_map,
+    )
+
+
+def cmd_back(window_id: str, client_pid: str, client_name: str) -> int:
+    store = load_store()
+    loaded = _load_active_pick(store, window_id, client_pid, client_name)
+    if loaded is None:
+        return 0
+    entry, _, _ = loaded
+
+    if str(entry.get("phase") or PHASE_DRAFT) == PHASE_CONFIRM:
+        entry["phase"] = PHASE_DRAFT
+        entry["confirm_fingerprint"] = None
+        save_store(store)
+        cmds: list[list[str]] = [
+            ["set-option", "-w", "-t", window_id, "@aipane-close-phase", PHASE_DRAFT],
+            ["set-option", "-wu", "-t", window_id, "@aipane-close-summary"],
+        ]
+        if client_name:
+            cmds.append(["switch-client", "-c", client_name, "-T", "close-pick"])
+        else:
+            cmds.append(["switch-client", "-T", "close-pick"])
+        run_tmux_batch(cmds)
+        refresh_client(client_name)
+        display_msg(client_name, "Back to selection")
+        return 0
+
+    switch_client_table(client_name, "close-pick")
+    refresh_client(client_name)
+    display_msg(client_name, "Editing selection · Enter to review, Esc/q to cancel")
+    return 0
+
+
+def cmd_cancel(
+    client_pid: str,
+    client_name: str,
+    *,
+    quiet: bool = False,
+    restore_zoom: bool = True,
+    expected: str | None = None,
+) -> int:
+    store = load_store()
+    entry = _find_entry_for_client(store, client_pid) if CLIENT_PID_RE.fullmatch(client_pid) else None
+
+    if expected is not None:
+        if entry is None:
+            if CLIENT_PID_RE.fullmatch(client_pid):
+                current_env = get_global_env(env_name(client_pid))
+                if _matches_expected_env(current_env, expected):
+                    run_tmux("set-environment", "-gu", env_name(client_pid))
+            return 0
+        if not _matches_expected_env(_entry_env_value(entry), expected):
+            return 0
+        _teardown_entry(
+            store,
+            entry,
+            client_name_override=client_name,
+            restore_zoom=restore_zoom,
+            switch_to_root=True,
+        )
+        if not quiet:
+            display_msg(client_name, "Close pick cancelled")
+        return 0
+
+    if entry is not None:
+        _teardown_entry(
+            store,
+            entry,
+            client_name_override=client_name,
+            restore_zoom=restore_zoom,
+            switch_to_root=True,
+        )
+        if not quiet:
+            display_msg(client_name, "Close pick cancelled")
+        return 0
+
+    if CLIENT_PID_RE.fullmatch(client_pid):
+        run_tmux("set-environment", "-gu", env_name(client_pid))
+    if client_name:
+        switch_client_table(client_name, "root")
+        refresh_client(client_name)
+    return 0
+
+
+def cmd_check_layout(window_id: str) -> int:
+    if not WINDOW_ID_RE.fullmatch(window_id):
+        return 2
+    store = load_store()
+    entry = store["windows"].get(window_id)
+    if not isinstance(entry, dict):
+        return 0
+    previous = entry.get("layout")
+    current = window_layout_state(window_id)
+    if current is not None and isinstance(previous, dict):
+        if current == previous:
+            return 0
+        # Status rows and terminal resizes reflow existing panes identically.
+        if (
+            current["size"] != previous.get("size")
+            and current["panes"] == previous.get("panes")
+            and current["zoom"] == previous.get("zoom")
+        ):
+            entry["layout"] = current
+            save_store(store)
+            return 0
+    _teardown_entry(store, entry, restore_zoom=False)
+    return 0
+
+
+def cmd_cancel_window(
+    window_id: str,
+    *,
+    quiet: bool = False,
+    restore_zoom: bool = False,
+    expected_token: str = "",
+) -> int:
+    if not WINDOW_ID_RE.fullmatch(window_id):
+        return 2
+    store = load_store()
+    entry = store["windows"].get(window_id)
+    if isinstance(entry, dict):
+        if expected_token and str(entry.get("token") or "") != expected_token:
+            return 0
+        cname = str(entry.get("client_name") or "")
+        _teardown_entry(
+            store,
+            entry,
+            client_name_override=cname,
+            restore_zoom=restore_zoom,
+            switch_to_root=True,
+        )
+        if not quiet and cname:
+            display_msg(cname, "Close pick cancelled (pane layout changed)")
+        return 0
+
+    # Defensive cleanup even if store file was already gone.
+    had_draft = bool(get_window_option(window_id, "@aipane-close-draft"))
+    if expected_token:
+        current_token = get_window_option(window_id, "@aipane-close-token")
+        if current_token != expected_token and not (current_token == "" and had_draft):
+            return 0
+    _clear_pane_tags([], window_id)
+    _clear_window_options(window_id)
+    if had_draft:
+        sid = resolve_window_session_id(window_id)
+        if sid and not _session_has_active_pick(store, sid):
+            _autohide_action("release", sid)
+    return 0
+
+
+def cmd_prune_clients() -> int:
+    store = load_store()
+    _prune_dead_clients(store)
+    return 0
+
+
+def _parse_cancel_args(args: list[str]) -> tuple[bool, bool, str | None, str, str] | None:
+    """Parse `cancel` CLI args into (quiet, restore_zoom, expected, client_pid, client_name)."""
+    quiet = False
+    restore_zoom = True
+    expected: str | None = None
+    rest = list(args)
+    while rest and rest[0].startswith("--"):
+        flag = rest.pop(0)
+        if flag == "--quiet":
+            quiet = True
+        elif flag == "--no-restore-zoom":
+            restore_zoom = False
+        elif flag == "--restore-zoom":
+            restore_zoom = True
+        elif flag == "--expected":
+            if not rest:
+                return None
+            expected = rest.pop(0)
+        elif flag.startswith("--expected="):
+            expected = flag.split("=", 1)[1]
+        elif flag == "--":
+            break
+        else:
+            return None
+    if len(rest) == 1:
+        return quiet, restore_zoom, expected, rest[0], ""
+    if len(rest) == 2:
+        return quiet, restore_zoom, expected, rest[0], rest[1]
+    return None
+
+
+def _extract_client_name(action: str, args: list[str]) -> str:
+    if action == "enter" and len(args) in {3, 4}:
+        return args[2]
+    if action in {"pick-index", "pick-pane"} and len(args) == 4:
+        return args[3]
+    if (
+        action
+        in {
+            "pick-cursor",
+            "cursor-next",
+            "cursor-prev",
+            "pick-others",
+            "pick-shells",
+            "pick-all",
+            "pick-invert",
+            "pick-clear",
+            "submit",
+            "confirm",
+            "back",
+        }
+        and len(args) == 3
+    ):
+        return args[2]
+    if action == "cancel":
+        parsed = _parse_cancel_args(args)
+        if parsed is not None:
+            _, _, expected, _, cname = parsed
+            return "" if expected is not None else cname
+    return ""
+
+
+def main(argv: list[str]) -> int:
+    if not argv:
+        return 2
+    action = argv[0]
+    args = argv[1:]
+    fallback_client = _extract_client_name(action, args)
+    try:
+        with state_lock():
+            if action == "enter" and len(args) in {3, 4}:
+                return cmd_enter(args[0], args[1], args[2], args[3] if len(args) == 4 else "")
+            if action in {"pick-index", "pick-pane"} and len(args) == 4:
+                return cmd_pick_action(action, args[1], args[2], args[3], target_arg=args[0])
+            if (
+                action
+                in {
+                    "pick-cursor",
+                    "cursor-next",
+                    "cursor-prev",
+                    "pick-others",
+                    "pick-shells",
+                    "pick-all",
+                    "pick-invert",
+                    "pick-clear",
+                }
+                and len(args) == 3
+            ):
+                return cmd_pick_action(action, args[0], args[1], args[2])
+            if action == "submit" and len(args) == 3:
+                return cmd_submit(args[0], args[1], args[2])
+            if action == "confirm" and len(args) == 3:
+                return cmd_confirm(args[0], args[1], args[2])
+            if action == "back" and len(args) == 3:
+                return cmd_back(args[0], args[1], args[2])
+            if action == "cancel":
+                parsed = _parse_cancel_args(args)
+                if parsed is None:
+                    return 2
+                quiet, restore_zoom, expected, cpid, cname = parsed
+                return cmd_cancel(
+                    cpid,
+                    cname,
+                    quiet=quiet,
+                    restore_zoom=restore_zoom,
+                    expected=expected,
+                )
+            if action == "cancel-window":
+                quiet = False
+                restore_zoom = False
+                expected_token = ""
+                rest = list(args)
+                while rest and rest[0].startswith("--"):
+                    flag = rest.pop(0)
+                    if flag == "--quiet":
+                        quiet = True
+                    elif flag == "--restore-zoom":
+                        restore_zoom = True
+                    elif flag == "--no-restore-zoom":
+                        restore_zoom = False
+                    elif flag == "--expected":
+                        if not rest:
+                            return 2
+                        expected_token = rest.pop(0)
+                    elif flag.startswith("--expected="):
+                        expected_token = flag.split("=", 1)[1]
+                    elif flag == "--":
+                        break
+                    else:
+                        return 2
+                if len(rest) == 1:
+                    return cmd_cancel_window(
+                        rest[0],
+                        quiet=quiet,
+                        restore_zoom=restore_zoom,
+                        expected_token=expected_token,
+                    )
+                return 2
+            if action == "check-layout" and len(args) == 1:
+                return cmd_check_layout(args[0])
+            if action == "prune-clients" and not args:
+                return cmd_prune_clients()
+    except Exception:
+        # Never leave a tmux client trapped in the modal close-pick key table.
+        if fallback_client:
+            switch_client_table(fallback_client, "root")
+        raise
+    print(f"tmux-close-pick: invalid arguments: {argv!r}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

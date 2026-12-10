@@ -20,6 +20,7 @@ tmux-pane-sync
 tmux-status-autohide
 tmux-session-picker
 tmux-session-pick
+tmux-close-pick
 tmux-rename-window-popup
 tmux-close-window-popup
 tmux-colour-palette

@@ -10,8 +10,8 @@ Behavior depends on `@aipane-status-auto-hide` (`off` by default):
   - `pinned`: all sessions keep the statusline visible and ignore peek hooks.
   - `hidden`: sessions default to statusline off, while per-session window
     operations temporarily enter `peeking` (`@aipane-status-auto-hide-ms`,
-    default 3000 ms) and tab drag / right-click menus pause the countdown in
-    `hold` until released.
+    default 3000 ms) and tab drag, right-click menus, or spatial pickers hold
+    the statusline visible in `hold` until released.
 
 - Auto-hide disabled (`off`):
   `Cmd+B` / `prefix+T` toggles statusline visibility (`on` <-> `off`) across
@@ -46,13 +46,15 @@ except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
 
 SESSION_ID_RE = re.compile(r"^\$?[0-9]+$")
+WINDOW_ID_RE = re.compile(r"^@[0-9]+$")
 SESSION_ENV_PREFIX = "AIPANE_STATUS_AUTOHIDE_"
+PICK_ENV_PREFIX = "AIPANE_CLOSE_PICK_"
 GLOBAL_AUTOHIDE_ENV = "AIPANE_STATUS_AUTOHIDE_GLOBAL"
 GLOBAL_MANUAL_ENV = "AIPANE_STATUS_MANUAL"
 VALID_STATES = {"hidden", "peeking", "hold", "pinned"}
 VALID_AUTOHIDE_MODES = {"hidden", "pinned"}
 VALID_MANUAL_MODES = {"on", "off"}
-VALID_REASONS = {"drag", "menu"}
+VALID_REASONS = {"drag", "menu", "pick"}
 DEFAULT_TIMEOUT_MS = 3000
 RESTORE_STATUS_FORMAT = "#{?@tmux-window-wrap-row-2,3,#{?@tmux-window-wrap-row-1,2,on}}"
 
@@ -333,6 +335,25 @@ def list_live_sessions() -> list[tuple[str, str, str]]:
     return sessions
 
 
+def list_pick_session_snums(active_pick_windows: set[str]) -> set[str]:
+    if not active_pick_windows:
+        return set()
+    completed = run_tmux("list-windows", "-a", "-F", "#{window_id} #{session_id}")
+    if completed.returncode != 0:
+        return set()
+    snums: set[str] = set()
+    for line in completed.stdout.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        win_id, sid = parts
+        if win_id in active_pick_windows:
+            parsed = parse_session_id(sid)
+            if parsed is not None:
+                snums.add(parsed[1])
+    return snums
+
+
 def resolve_autohide_mode(
     env_map: dict[str, str] | None = None,
     sessions: list[tuple[str, str, str]] | None = None,
@@ -603,10 +624,14 @@ def cmd_hold(reason: str, session_id: str) -> int:
 
     existing = get_session_state(snum)
     if existing is None:
-        return 0
-    state, token, holds = existing
-    if state not in {"peeking", "hold"}:
-        return 0
+        if reason != "pick":
+            return 0
+        state, token, holds = "hidden", 0, set()
+    else:
+        state, token, holds = existing
+        allowed_states = {"hidden", "peeking", "hold"} if reason == "pick" else {"peeking", "hold"}
+        if state not in allowed_states:
+            return 0
 
     new_holds = set(holds)
     new_holds.add(reason)
@@ -714,12 +739,24 @@ def cmd_prune() -> int:
         return 0
 
     active_drag_snums: set[str] = set()
+    active_pick_snums: set[str] = set()
+    legacy_pick_windows: set[str] = set()
     autohide_entries: list[tuple[str, str, str]] = []
     for name, value in env_map.items():
         if name.startswith("AIPANE_STATUS_DRAG_"):
             snum_part = value.split("|", 1)[0]
             if snum_part.isdigit():
                 active_drag_snums.add(snum_part)
+        elif name.startswith(PICK_ENV_PREFIX):
+            parts = value.split("|")
+            if len(parts) >= 3:
+                parsed_sid = parse_session_id(parts[2].strip())
+                if parsed_sid is not None:
+                    active_pick_snums.add(parsed_sid[1])
+            else:
+                win_part = parts[0].strip()
+                if WINDOW_ID_RE.fullmatch(win_part):
+                    legacy_pick_windows.add(win_part)
         else:
             snum = parse_session_env_snum(name)
             if snum is not None:
@@ -729,6 +766,7 @@ def cmd_prune() -> int:
     pinned_global = enabled and resolve_autohide_mode(env_map=env_map) == "pinned"
     stale_envs: list[list[str]] = []
     release_actions: list[tuple[str, str]] = []
+    resolved_legacy_pick_snums: set[str] | None = None
     for name, snum, value in autohide_entries:
         if snum not in live_sessions:
             stale_envs.append(["set-environment", "-gu", name])
@@ -746,6 +784,14 @@ def cmd_prune() -> int:
             release_actions.append(("drag", sid))
         if "menu" in holds and live_sessions[snum] == "0":
             release_actions.append(("menu", sid))
+        if "pick" in holds:
+            if live_sessions[snum] == "0":
+                release_actions.append(("pick", sid))
+            elif snum not in active_pick_snums:
+                if resolved_legacy_pick_snums is None:
+                    resolved_legacy_pick_snums = list_pick_session_snums(legacy_pick_windows)
+                if snum not in resolved_legacy_pick_snums:
+                    release_actions.append(("pick", sid))
 
     run_tmux_batch(stale_envs)
     for reason, sid in release_actions:
