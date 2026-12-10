@@ -845,6 +845,101 @@ class PiLauncherEndToEndTests(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("gpt-6.2-astra", self._extract_native(out)["args"])
 
+    @unittest.skipUnless(shutil.which("fzf"), "fzf is not installed")
+    def test_tiny_pane_text_reload_upgrades_to_wide_fzf_on_zoom(self):
+        proc, master = self.spawn_pty([], columns=39, lines=15)
+        initial = _read_until(master, "q 取消:".encode("utf-8"))
+        self.assertNotIn("搜索 ›".encode("utf-8"), initial)
+
+        # Add a new model to models.json and reload in plain-text mode via `r`.
+        updated = json.loads(json.dumps(SAMPLE_MODELS))
+        updated["providers"]["aiproxy"]["models"].append({
+            "id": "nova-zoom",
+            "name": "Nova Zoom Model",
+            "reasoning": True,
+            "input": ["text"],
+            "contextWindow": 512000,
+            "maxTokens": 64000,
+            "thinkingLevelMap": {"low": "low", "high": "high"},
+        })
+        (self.agent / "models.json").write_text(json.dumps(updated), encoding="utf-8")
+        updated_settings = json.loads((self.agent / "settings.json").read_text(encoding="utf-8"))
+        updated_settings["enabledModels"].append("aiproxy/nova-zoom")
+        (self.agent / "settings.json").write_text(json.dumps(updated_settings), encoding="utf-8")
+        os.write(master, b"r\r")
+        reloaded = _read_until(master, "q 取消:".encode("utf-8"))
+        self.assertIn(b"Nova Zoom Model", reloaded)
+        self.assertNotIn("搜索 ›".encode("utf-8"), reloaded)
+
+        # Zoom to 158x31: seamlessly upgrades to wide fzf with the reloaded model available.
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 31, 158, 0, 0))
+        os.killpg(proc.pid, signal.SIGWINCH)
+        zoomed = _read_until(master, "提供方".encode("utf-8"))
+        self.assertIn("搜索 ›".encode("utf-8"), ANSI_RE.sub(b"", zoomed))
+        os.write(master, b"nova-zoom")
+        _read_until(master, b"aiproxy/nova-zoom")
+        os.write(master, b"\r")
+        rc, out = self._finish_pty(proc, master)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("nova-zoom", self._extract_native(out)["args"])
+
+    @unittest.skipUnless(shutil.which("fzf"), "fzf is not installed")
+    def test_tiny_pane_shortlist_survives_zoom_upgrade_and_subsequent_resize(self):
+        for no_socket in ("0", "1"):
+            with self.subTest(no_socket=no_socket):
+                proc, master = self.spawn_pty([], columns=39, lines=15, AIPANE_PICKER_NO_SOCKET=no_socket)
+                _read_until(master, "q 取消:".encode("utf-8"))
+                os.write(master, b"high\r")
+                shortlist = _read_until(master, "q 取消:".encode("utf-8"))
+                self.assertIn("匹配档位".encode("utf-8"), shortlist)
+                self.assertIn(b"GPT-6.2 Astra (high)", shortlist)
+
+                # Zoom 39x15 -> 158x31: preserves shortlist with fzf return label, Esc footer, and first high variant.
+                fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 31, 158, 0, 0))
+                os.killpg(proc.pid, signal.SIGWINCH)
+                zoomed = _read_until(master, "Esc/Ctrl+T 返回".encode("utf-8"))
+                if "搜索 ›".encode("utf-8") not in zoomed:
+                    zoomed += _read_until(master, "搜索 ›".encode("utf-8"))
+                self.assertIn("匹配档位".encode("utf-8"), ANSI_RE.sub(b"", zoomed))
+                # Ctrl+R keeps the shortlist view consistent with its border label.
+                os.write(master, b"\x12")
+                _read_until(master, b"aiproxy/gpt-6.2-astra")
+                # Subsequent resize keeps the shortlist (does not snap back to full model catalog).
+                fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 100, 0, 0))
+                os.killpg(proc.pid, signal.SIGWINCH)
+                _read_until(master, b"aiproxy/gpt-6.2-astra")
+                os.write(master, b"\r")
+                rc, out = self._finish_pty(proc, master)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(
+                    self._extract_native(out)["args"],
+                    ["--provider", "aiproxy", "--model", "gpt-6.2-astra", "--thinking", "high"],
+                )
+
+        # Esc on empty query from upgraded shortlist collapses cleanly back to full model list.
+        proc2, master2 = self.spawn_pty([], columns=39, lines=15)
+        _read_until(master2, "q 取消:".encode("utf-8"))
+        os.write(master2, b"high\r")
+        _read_until(master2, "q 取消:".encode("utf-8"))
+        fcntl.ioctl(master2, termios.TIOCSWINSZ, struct.pack("HHHH", 31, 158, 0, 0))
+        os.killpg(proc2.pid, signal.SIGWINCH)
+        z2 = _read_until(master2, "Esc/Ctrl+T 返回".encode("utf-8"))
+        if "搜索 ›".encode("utf-8") not in z2:
+            _read_until(master2, "搜索 ›".encode("utf-8"))
+        os.write(master2, b"\x1b")
+        collapsed = _read_until(master2, "Pi · 选择模型 · 按模型".encode("utf-8"))
+        if "←/→ 调档".encode("utf-8") not in collapsed:
+            _read_until(master2, "←/→ 调档".encode("utf-8"))
+        if "←/→ 调节".encode("utf-8") not in collapsed:
+            _read_until(master2, "←/→ 调节".encode("utf-8"))
+        os.write(master2, b"\r")
+        rc2, out2 = self._finish_pty(proc2, master2)
+        self.assertEqual(rc2, 0, out2)
+        self.assertEqual(
+            self._extract_native(out2)["args"],
+            ["--provider", "aiproxy", "--model", "gpt-6.2-astra", "--thinking", "high"],
+        )
+
     def test_pty_auto_expand_thinking_query_esc_cancel_and_ctrl_r_reload(self):
         if not shutil.which("fzf"):
             self.skipTest("fzf not installed")

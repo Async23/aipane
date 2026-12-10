@@ -1087,6 +1087,294 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
         self.assertTrue(db.exists())
         self.assertTrue(pb.exists())
 
+    def _run_tmux_session(self):
+        tmp = tempfile.TemporaryDirectory(prefix="agy-tmux-", dir="/tmp")
+        socket = str(Path(tmp.name) / "tmux.sock")
+        server = ["tmux", "-S", socket, "-f", "/dev/null"]
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("TMUX", "TMUX_PANE", "COLUMNS", "LINES", "NO_COLOR", "AIPANE_PICKER_NO_SOCKET")
+            and not k.startswith("FZF_")
+        }
+
+        def tmux(*args: str) -> str:
+            return subprocess.check_output([*server, *args], text=True, env=clean_env).rstrip("\n")
+
+        def launch_split(
+            session: str,
+            *,
+            win_cols: int,
+            win_lines: int,
+            pane_cols: int,
+            pane_lines: int,
+            args: list[str],
+            **extra_env: str,
+        ) -> str:
+            p0 = tmux(
+                "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", session,
+                "-x", str(win_cols), "-y", str(win_lines), "sleep", "300",
+            )
+            tmux("set-option", "-g", "status", "off")
+            p1 = tmux(
+                "split-window", "-t", p0, "-h", "-l", str(pane_cols),
+                "-P", "-F", "#{pane_id}", "sleep", "300",
+            )
+            p2 = tmux(
+                "split-window", "-t", p1, "-v", "-l", str(pane_lines),
+                "-P", "-F", "#{pane_id}", "sleep", "300",
+            )
+            pane_env = self.env(**extra_env)
+            env_args = [
+                "/usr/bin/env",
+                "-u", "COLUMNS", "-u", "LINES", "-u", "NO_COLOR", "-u", "AIPANE_PICKER_NO_SOCKET",
+                *(f"{k}={v}" for k, v in pane_env.items()),
+                sys.executable, str(LAUNCHER), *args,
+            ]
+            tmux(
+                "respawn-pane", "-k", "-t", p2,
+                "/bin/sh", "-c",
+                'echo SHELL-BEFORE; "$@"; echo LAUNCH-EXIT-$?; read -r _',
+                "agy-tmux", *env_args,
+            )
+            return p2
+
+        def wait_until(pane: str, predicate, desc: str, *, timeout: float = 6.0, join_lines: bool = False) -> str:
+            deadline = time.monotonic() + timeout
+            flags = ["-p", "-J", "-t", pane] if join_lines else ["-pt", pane]
+            while True:
+                screen = tmux("capture-pane", *flags)
+                if predicate(screen):
+                    return screen
+                if time.monotonic() >= deadline:
+                    dims = tmux("display-message", "-pt", pane, "#{pane_width}x#{pane_height} alt=#{alternate_on}")
+                    self.fail(f"timed out waiting for {desc} ({dims}):\n{screen}")
+                time.sleep(0.03)
+
+        def cleanup() -> None:
+            subprocess.run([*server, "kill-server"], stderr=subprocess.DEVNULL, env=clean_env)
+            tmp.cleanup()
+
+        self.addCleanup(cleanup)
+        return tmux, launch_split, wait_until
+
+    def _native_from_tmux(self, screen: str) -> dict:
+        idx = screen.rfind("NATIVE=")
+        self.assertNotEqual(idx, -1, f"missing NATIVE= in tmux output:\n{screen}")
+        line = screen[idx + len("NATIVE="):].splitlines()[0].strip()
+        return json.loads(line)
+
+    @unittest.skipUnless(shutil.which("fzf") and shutil.which("tmux"), "fzf and tmux are required")
+    def test_tmux_resize_pane_zoom_expands_quota_families_and_preview(self):
+        quota = agy_catalog.normalize_quota_payload(
+            {
+                "quota": {
+                    "gemini-5h": {"remaining_fraction": 0.86, "reset_in_seconds": 3600},
+                    "gemini-weekly": {"remaining_fraction": 0.72, "reset_in_seconds": 86400},
+                    "3p-weekly": {"remaining_fraction": 0.50, "reset_in_seconds": 86400},
+                }
+            },
+            now=time.time(),
+        )
+        agy_catalog.atomic_write_json(agy_catalog.quota_snapshot_path(self.env()), quota)
+        tmux, launch_split, wait_until = self._run_tmux_session()
+
+        pane = launch_split(
+            "agy-zoom",
+            win_cols=158, win_lines=31,
+            pane_cols=52, pane_lines=15,
+            args=[],
+        )
+        small = wait_until(
+            pane,
+            lambda s: "gemini-4-neon-xhigh" in s and "Esc 取消" in s,
+            "initial 52x15 agy picker",
+        )
+        self.assertNotIn("配额余量", small)
+        self.assertNotIn("可选：", small)
+        self.assertNotIn("GPT-OSS 120B", small)
+
+        # Zoom 52x15 -> 158x31: wide quota column, all 9 families, and 3rd preview line appear.
+        tmux("resize-pane", "-Z", "-t", pane)
+        zoomed = wait_until(
+            pane,
+            lambda s: (
+                "配额余量" in s
+                and "可选：" in s
+                and "GPT-OSS 120B" in s
+                and "9/9" in s
+                and not any(ch in s for ch in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
+            ),
+            "zoomed 158x31 agy picker",
+        )
+        self.assertIn("推理档位 (←/→)", zoomed)
+        self.assertIn("86%", zoomed)
+        for family in (
+            "Gemini 4 Neon",
+            "Gemini 4 Carbon",
+            "Gemini 4 Argon",
+            "Gemini 4 Hydrogen",
+            "Orchestrator",
+            "Gemini 3.8 Flash",
+            "Claude Opus 5.5",
+            "Claude Sonnet 5.5",
+            "GPT-OSS 120B",
+        ):
+            self.assertIn(family, zoomed)
+
+        tmux("send-keys", "-t", pane, "Down")
+        wait_until(pane, lambda s: "gemini-4-carbon-medium" in s, "Carbon highlight after zoom")
+        tmux("send-keys", "-t", pane, "Enter")
+        done = wait_until(pane, lambda s: "LAUNCH-EXIT-0" in s, "agy launch exit", join_lines=True)
+        native = self._native_from_tmux(done)
+        self.assertEqual(native["route"], "plan")
+        self.assertEqual(native["args"][native["args"].index("--model") + 1], "gemini-4-carbon-medium")
+        self.assertIn("SHELL-BEFORE", done)
+        self.assertNotIn("搜索 ›", done)
+        self.assertEqual(tmux("display-message", "-pt", pane, "#{alternate_on}"), "0")
+
+    @unittest.skipUnless(shutil.which("fzf") and shutil.which("tmux"), "fzf and tmux are required")
+    def test_tmux_tiny_pane_text_route_switch_zoom_and_ctrl_t(self):
+        tmux, launch_split, wait_until = self._run_tmux_session()
+
+        cases = (
+            ("socket", [], {}, "gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
+            ("no_socket", [], {"AIPANE_PICKER_NO_SOCKET": "1"}, "gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
+            ("effort_lock", ["--effort", "low"], {"AIPANE_PICKER_NO_SOCKET": "1"}, "gemini-4-carbon-low", "Gemini 4 Carbon (Low)"),
+        )
+        for name, args, extra_env, expected_slug, expected_gcp_text in cases:
+            with self.subTest(case=name):
+                agy_launch.picker_state_path(self.env()).unlink(missing_ok=True)
+                pane = launch_split(
+                    f"agy-{name}",
+                    win_cols=158, win_lines=31,
+                    pane_cols=39, pane_lines=15,
+                    args=args,
+                    **extra_env,
+                )
+                text_plan = wait_until(
+                    pane,
+                    lambda s: "订阅配额" in s and "q 取消:" in s,
+                    f"initial 39x15 text mode ({name})",
+                    join_lines=True,
+                )
+                self.assertNotIn("搜索 ›", text_plan)
+                self.assertEqual(tmux("display-message", "-pt", pane, "#{alternate_on}"), "0")
+
+                # Switch route to GCP in plain-text mode via `g` + Enter.
+                tmux("send-keys", "-t", pane, "g", "Enter")
+                text_gcp = wait_until(
+                    pane,
+                    lambda s: "GCP 按量" in s and expected_gcp_text in s and "q 取消:" in s,
+                    f"GCP text menu after g ({name})",
+                    join_lines=True,
+                )
+                self.assertNotIn("搜索 ›", text_gcp)
+
+                # Zoom 39x15 -> 158x31: seamlessly upgrades to fzf on alt screen with GCP route & wide columns.
+                tmux("resize-pane", "-Z", "-t", pane)
+                fzf_gcp = wait_until(
+                    pane,
+                    lambda s: (
+                        "搜索 ›" in s
+                        and "Antigravity · GCP 按量 · 模型家族" in s
+                        and "推理档位 (←/→)" in s
+                        and expected_slug in s
+                        and "可选：" in s
+                    ),
+                    f"zoomed fzf on GCP route ({name})",
+                )
+                self.assertEqual(tmux("display-message", "-pt", pane, "#{alternate_on}"), "1")
+                self.assertNotIn("订阅配额", fzf_gcp)
+                self.assertNotIn("q 取消:", fzf_gcp)
+
+                # Ctrl+T opens flat view showing GCP (not stale Plan) in the flat border label.
+                tmux("send-keys", "-t", pane, "C-t")
+                flat_gcp = wait_until(
+                    pane,
+                    lambda s: "Antigravity · GCP 按量 · 全部变体" in s and expected_slug in s,
+                    f"GCP flat border label after Ctrl+T ({name})",
+                )
+                self.assertNotIn("订阅配额", flat_gcp)
+
+                tmux("send-keys", "-t", pane, "Enter")
+                done = wait_until(
+                    pane,
+                    lambda s: "LAUNCH-EXIT-0" in s,
+                    f"GCP launch exit ({name})",
+                    join_lines=True,
+                )
+                native = self._native_from_tmux(done)
+                self.assertEqual(native["route"], "gcp")
+                self.assertEqual(native["adc"], "true")
+                self.assertEqual(native["gcp_project"], "demo-gcp-proj")
+                self.assertEqual(native["args"][native["args"].index("--model") + 1], expected_slug)
+                history = tmux("capture-pane", "-p", "-S", "-", "-t", pane)
+                self.assertIn("SHELL-BEFORE", history)
+                self.assertEqual(tmux("display-message", "-pt", pane, "#{alternate_on}"), "0")
+
+    @unittest.skipUnless(shutil.which("fzf") and shutil.which("tmux"), "fzf and tmux are required")
+    def test_tmux_tiny_pane_route_switch_refreshes_auto_flat_tokens_and_preserves_unsupported_effort_default(self):
+        tmux, launch_split, wait_until = self._run_tmux_session()
+
+        # 1. Start from GCP with NO plan cache, press `g` to load Plan, zoom, search `orchestrator carbon`.
+        agy_catalog.catalog_cache_path("plan", self.env()).unlink(missing_ok=True)
+        pane = launch_split(
+            "agy-tokens",
+            win_cols=158, win_lines=31,
+            pane_cols=39, pane_lines=15,
+            args=["--route", "gcp"],
+        )
+        wait_until(pane, lambda s: "GCP 按量" in s and "q 取消:" in s, "initial GCP text", join_lines=True)
+        tmux("send-keys", "-t", pane, "g", "Enter")
+        wait_until(pane, lambda s: "订阅配额" in s and "Orchestrator" in s and "q 取消:" in s, "Plan text", join_lines=True)
+        tmux("resize-pane", "-Z", "-t", pane)
+        wait_until(pane, lambda s: "搜索 ›" in s and "Antigravity · 订阅配额 · 模型家族" in s, "zoomed Plan fzf")
+        tmux("send-keys", "-t", pane, "-l", "orchestrator carbon")
+        wait_until(
+            pane,
+            lambda s: (
+                "全部变体" in s
+                and "Orchestrator (Carbon)" in s
+                and "1/27" in s
+                and not any(ch in s for ch in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
+            ),
+            "auto-flat orchestrator carbon after route switch",
+        )
+        tmux("send-keys", "-t", pane, "Enter")
+        done = wait_until(pane, lambda s: "LAUNCH-EXIT-0" in s, "orchestrator carbon launch", join_lines=True)
+        native = self._native_from_tmux(done)
+        self.assertEqual(native["args"][native["args"].index("--model") + 1], "gemini-pro-orchestrator")
+
+        # 2. Unsupported --effort max from GCP must NOT downgrade Plan's remembered Neon XHigh to High.
+        agy_catalog.atomic_write_json(
+            agy_launch.picker_state_path(self.env()),
+            {
+                "version": 1,
+                "last_route": "gcp",
+                "last_model_by_route": {"plan": "gemini-4-neon-xhigh", "gcp": "gemini-4-carbon-medium"},
+                "effort_by_family": {"plan:Gemini 4 Neon": "xhigh"},
+                "last_seen_settings_model": "gemini-4-neon-xhigh",
+            },
+        )
+        pane2 = launch_split(
+            "agy-lock-keep",
+            win_cols=158, win_lines=31,
+            pane_cols=39, pane_lines=15,
+            args=["--route", "gcp", "--effort", "max"],
+        )
+        wait_until(pane2, lambda s: "GCP 按量" in s and "q 取消:" in s, "initial GCP max text", join_lines=True)
+        tmux("send-keys", "-t", pane2, "g", "Enter")
+        wait_until(pane2, lambda s: "订阅配额" in s and "Gemini 4 Neon (XHigh)" in s, "Plan keeps XHigh", join_lines=True)
+        tmux("resize-pane", "-Z", "-t", pane2)
+        wait_until(pane2, lambda s: "搜索 ›" in s and "gemini-4-neon-xhigh" in s, "zoomed Plan keeps XHigh")
+        tmux("send-keys", "-t", pane2, "C-t")
+        wait_until(pane2, lambda s: "全部变体" in s and "gemini-4-neon-xhigh" in s, "flat view keeps XHigh default")
+        tmux("send-keys", "-t", pane2, "Enter")
+        done2 = wait_until(pane2, lambda s: "LAUNCH-EXIT-0" in s, "Plan XHigh launch", join_lines=True)
+        native2 = self._native_from_tmux(done2)
+        self.assertEqual(native2["args"][native2["args"].index("--model") + 1], "gemini-4-neon-xhigh")
+
 
 if __name__ == "__main__":
     unittest.main()

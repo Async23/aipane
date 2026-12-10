@@ -1107,21 +1107,34 @@ class _PickerSession:
             }
             _save_ui_state(self.state_file, self.ui_state)
 
-    def _build_records(self, *, route_cfg: RouteConfig, catalog: Catalog, view: str) -> tuple[PickerPage, str]:
-        columns = picker_columns()
-        page = build_picker_page(
-            catalog,
-            route_cfg=route_cfg,
-            view=view,
+    def current_page(
+        self,
+        view: str | None = None,
+        *,
+        route_cfg: RouteConfig | None = None,
+        catalog: Catalog | None = None,
+        columns: int | None = None,
+    ) -> PickerPage:
+        active_route = route_cfg or self._route_cfg()
+        target_view = view or self.ui_state["view"]
+        active_catalog = catalog if catalog is not None else self._catalog(active_route, force_refresh=False)
+        return build_picker_page(
+            active_catalog,
+            route_cfg=active_route,
+            view=target_view,
             efforts=self.ui_state["efforts"],
-            default_slug=self.ui_state["default_by_route"].get(route_cfg.name, ""),
+            default_slug=self.ui_state["default_by_route"].get(active_route.name, ""),
             quota_snapshot=self._current_quota(),
             has_multiple_routes=len(self.routes) > 1,
             scheme=self.ui_state["scheme"],
             effort_lock=self.ui_state.get("effort_lock"),
             color=self._use_color(),
-            columns=columns,
+            columns=picker_columns() if columns is None else columns,
         )
+
+    def _build_records(self, *, route_cfg: RouteConfig, catalog: Catalog, view: str) -> tuple[PickerPage, str]:
+        columns = picker_columns()
+        page = self.current_page(view, route_cfg=route_cfg, catalog=catalog, columns=columns)
         pad_width = max(SEARCH_PAD_WIDTH, columns + 40)
         return page, format_records(page, search_pad_width=pad_width, color=self._use_color())
 
@@ -1306,15 +1319,18 @@ class _PickerSession:
         catalog = self._catalog(next_cfg, force_refresh=False)
 
         effort_lock = self.ui_state.get("effort_lock")
+        canonical_lock = _canonical_effort_lock(effort_lock)
         applied_routes = set(self.ui_state.get("applied_lock_routes") or [])
-        if effort_lock and next_route not in applied_routes:
-            _apply_effort_lock(catalog, next_route, self.ui_state["efforts"], effort_lock, overwrite_existing=True)
+        if canonical_lock and next_route not in applied_routes:
+            _apply_effort_lock(catalog, next_route, self.ui_state["efforts"], canonical_lock, overwrite_existing=True)
             applied_routes.add(next_route)
             self.ui_state["applied_lock_routes"] = sorted(applied_routes)
             default_slug = self.ui_state["default_by_route"].get(next_route, "")
             resolved = catalog.resolve_identifier(default_slug) or catalog.variants[0]
-            locked = catalog.resolve_family_and_effort(resolved.family, _canonical_effort_lock(effort_lock))
-            if locked is not None:
+            locked = catalog.resolve_family_and_effort(resolved.family, canonical_lock)
+            if locked is not None and (
+                locked.effort == canonical_lock or locked.variant_label.casefold() == canonical_lock
+            ):
                 self.ui_state["default_by_route"][next_route] = locked.slug
 
         _save_ui_state(self.state_file, self.ui_state)
@@ -1639,34 +1655,30 @@ def run_interactive_picker(
                 text_state["route"] = nxt
                 ui_state["route"] = nxt
                 nxt_cfg = routes[nxt]
+                _write_label_files(ui_state, nxt_cfg)
                 nxt_cat = get_catalog_for_route(
                     binary,
                     nxt_cfg,
                     base_env=base_env,
                     settings_model=settings_model,
-                    remembered_slug=default_by_route.get(nxt, ""),
+                    remembered_slug=ui_state["default_by_route"].get(nxt, ""),
                     allow_background_refresh=True,
                     launcher_script=launcher_script,
                 )
                 if canonical_lock and nxt not in ui_state["applied_lock_routes"]:
                     _apply_effort_lock(nxt_cat, nxt, ui_state["efforts"], canonical_lock, overwrite_existing=True)
-                    ui_state["applied_lock_routes"].append(nxt)
-                _save_ui_state(state_file, ui_state)
+                    ui_state["applied_lock_routes"] = sorted({*ui_state["applied_lock_routes"], nxt})
+                    default_slug = ui_state["default_by_route"].get(nxt, "")
+                    resolved = nxt_cat.resolve_identifier(default_slug) or nxt_cat.variants[0]
+                    locked = nxt_cat.resolve_family_and_effort(resolved.family, canonical_lock)
+                    if locked is not None and (
+                        locked.effort == canonical_lock or locked.variant_label.casefold() == canonical_lock
+                    ):
+                        ui_state["default_by_route"][nxt] = locked.slug
                 text_state["catalog"] = nxt_cat
                 session._remember_catalog(nxt_cat)
-                return build_picker_page(
-                    nxt_cat,
-                    route_cfg=nxt_cfg,
-                    view="family",
-                    efforts=ui_state["efforts"],
-                    default_slug=default_by_route.get(nxt, ""),
-                    quota_snapshot=quota,
-                    has_multiple_routes=len(routes) > 1,
-                    scheme=scheme,
-                    effort_lock=effort_lock,
-                    color=use_color,
-                    columns=picker_columns(),
-                )
+                _save_ui_state(state_file, ui_state)
+                return session.current_page("family")
             if lowered == "r":
                 cur_cfg = routes[text_state["route"]]
                 refreshed = get_catalog_for_route(
@@ -1679,22 +1691,10 @@ def run_interactive_picker(
                 )
                 if canonical_lock:
                     _apply_effort_lock(refreshed, cur_cfg.name, ui_state["efforts"], canonical_lock, overwrite_existing=False)
-                    _save_ui_state(state_file, ui_state)
                 text_state["catalog"] = refreshed
                 session._remember_catalog(refreshed)
-                return build_picker_page(
-                    refreshed,
-                    route_cfg=cur_cfg,
-                    view="family",
-                    efforts=ui_state["efforts"],
-                    default_slug=default_by_route.get(cur_cfg.name, ""),
-                    quota_snapshot=quota,
-                    has_multiple_routes=len(routes) > 1,
-                    scheme=scheme,
-                    effort_lock=effort_lock,
-                    color=use_color,
-                    columns=picker_columns(),
-                )
+                _save_ui_state(state_file, ui_state)
+                return session.current_page("family")
             tokens = lowered.split()
             if len(tokens) >= 2 or (len(tokens) == 1 and tokens[0] in EFFORT_ALIASES):
                 cur_cat: Catalog = text_state["catalog"]
@@ -1718,7 +1718,7 @@ def run_interactive_picker(
             else "名称 档位(如 neon low) · r 同步"
         )
         footer_hints = _build_footer_hints(has_multiple_routes=len(routes) > 1)
-        auto_flat_tokens = _collect_auto_flat_tokens(known_catalogs)
+        auto_flat_tokens = lambda: _collect_auto_flat_tokens([*known_catalogs, *session.catalogs.values()])
         with _PickerServer(session, sock_path, env=base_env) as server:
             used_socket = server.socket_path is not None
             if not used_socket:
@@ -1748,6 +1748,7 @@ def run_interactive_picker(
                 bindings=bindings,
                 text_resolver=text_resolver,
                 extra_text_prompt=extra_text,
+                page_builder=session.current_page,
             )
         final_ui = _load_ui_state(state_file)
 

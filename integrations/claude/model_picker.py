@@ -793,10 +793,13 @@ class ClaudePickerSession:
             border_label=BORDER_LABEL_FLAT,
         )
 
-    def render(self, view: str | None = None) -> str:
+    def current_page(self, view: str | None = None) -> tui_picker.PickerPage:
         if view is None:
             view = "flat" if self._is_flat_active() else "model"
-        page = self.build_page("flat" if view == "flat" else "model")
+        return self.build_page("flat" if view == "flat" else "model")
+
+    def render(self, view: str | None = None) -> str:
+        page = self.current_page(view)
         pad_width = max(tui_picker.SEARCH_PAD_WIDTH, self.columns + 40)
         return tui_picker.format_records(page, search_pad_width=pad_width, color=self.color)
 
@@ -1012,6 +1015,7 @@ def select_model_and_effort(
                 bindings=bindings,
                 text_resolver=session.resolve_text_input,
                 extra_text_prompt="可输入「序号 档位」",
+                page_builder=session.current_page,
             )
             if not server.socket_path:
                 session.reload_mutable_state()

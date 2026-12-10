@@ -8,17 +8,22 @@ nothing about Claude, Antigravity, Pi, quotas, or model routing.
 
 from __future__ import annotations
 
+import codecs
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
+import select as _select
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
+import termios
 import threading
+import time
 from typing import Any, Callable
 import unicodedata
 
@@ -125,7 +130,7 @@ class DynamicBindings:
     allow_view_toggle: bool = True
     allow_route_toggle: bool = False
     allow_refresh: bool = True
-    auto_flat_tokens: tuple[str, ...] | None = None
+    auto_flat_tokens: tuple[str, ...] | Callable[[], tuple[str, ...]] | None = None
     use_query_view_sync: bool = False
     empty_query_hint_wide: str = DEFAULT_STEP_EMPTY_WIDE
     empty_query_hint_narrow: str | tuple[str, str] = DEFAULT_STEP_EMPTY_NARROW
@@ -136,6 +141,18 @@ class DynamicBindings:
     flat_active_hint_wide: str = DEFAULT_FLAT_ACTIVE_WIDE
     flat_active_hint_narrow: str | tuple[str, str] = DEFAULT_FLAT_ACTIVE_NARROW
     render_on_resize: bool = False
+
+
+def picker_size() -> tuple[int, int]:
+    """Get the pane (columns, lines) from stderr's TTY before falling back to stdout/defaults."""
+    try:
+        size = os.get_terminal_size(sys.stderr.fileno())
+        if size.columns > 0 and size.lines > 0:
+            return size.columns, size.lines
+    except (OSError, ValueError):
+        pass
+    size = shutil.get_terminal_size()
+    return size.columns, size.lines
 
 
 def picker_columns() -> int:
@@ -610,6 +627,7 @@ def _sh_footer_fn(hints: Mapping[str, str], wide_threshold: int) -> str:
     fan = _sh_quote(fzf_action("change-footer", hints["flat_active_narrow"]))
     return (
         "_f() { "
+        'if [ "${FZF_LINES:-99}" -lt 10 ]; then printf "%s" "change-footer[]"; return; fi; '
         'if [ "$1" = "1" ]; then '
         'if [ -n "$FZF_QUERY" ]; then '
         f'if [ "${{FZF_COLUMNS:-80}}" -ge {wide_threshold} ]; then printf "%s" {faw}; else printf "%s" {fan}; fi; '
@@ -662,6 +680,29 @@ def _preview_script(item_name: str) -> str:
     )
 
 
+def _fzf_preview_lines(lines: int, preview_lines: int | None = None) -> int:
+    """Compute preview pane height for the current terminal height."""
+    if preview_lines is not None:
+        return max(1, min(preview_lines, max(1, lines - 10)))
+    return 3 if lines >= 18 else 2
+
+
+def _fzf_height_ceiling(
+    row_count: int,
+    *,
+    dynamic: bool = False,
+    preview_lines: int | None = None,
+) -> int:
+    """Compute the integer --height ceiling so fzf expands naturally when a small pane zooms."""
+    tall_preview = max(1, preview_lines) if preview_lines is not None else 3
+    if dynamic:
+        desired_rows = max(row_count + 2, 6)
+        visible_rows = min(desired_rows, 24)
+        return max(MIN_FZF_LINES, visible_rows + tall_preview + 8)
+    visible_rows = min(max(row_count, 1), 24)
+    return max(MIN_FZF_LINES, visible_rows + tall_preview + 9)
+
+
 def _fzf_height(
     row_count: int,
     lines: int,
@@ -670,12 +711,7 @@ def _fzf_height(
     preview_lines: int | None = None,
 ) -> tuple[int, int]:
     """Compute responsive (total_height, preview_lines) that fit split panes."""
-    if preview_lines is not None:
-        preview = max(1, min(preview_lines, max(1, lines - 10)))
-    elif lines >= 18:
-        preview = 3
-    else:
-        preview = 2
+    preview = _fzf_preview_lines(lines, preview_lines)
     chrome = preview + 8  # border(2) + header(1) + prompt(1) + header-line(1) + preview-top(1) + footer(2)
     available = max(2, lines - chrome)
     # Give dynamic pickers a small headroom (+2 rows, floor 6) so Ctrl+R / Ctrl+G / Ctrl+T
@@ -793,7 +829,7 @@ def _build_dynamic_binds(
         raw_tokens = (
             DEFAULT_AUTO_FLAT_TOKENS
             if bindings.auto_flat_tokens is None
-            else bindings.auto_flat_tokens
+            else (bindings.auto_flat_tokens() if callable(bindings.auto_flat_tokens) else bindings.auto_flat_tokens)
         )
         safe_tokens = _sanitize_case_tokens(raw_tokens)
         if safe_tokens:
@@ -1033,12 +1069,13 @@ def _on_tmux_main_screen(env: Mapping[str, str]) -> bool:
     try:
         tty = os.ttyname(sys.stderr.fileno())
         screen = subprocess.check_output(
-            ["tmux", "display-message", "-p", "-t", pane, "#{alternate_on} #{pane_tty}"],
+            ["tmux", "display-message", "-p", "-t", pane, "#{alternate_on} #{pane_tty} #{alternate-screen}"],
             stderr=subprocess.DEVNULL, text=True, env=env, timeout=1,
         )
     except (OSError, subprocess.SubprocessError):
         return False
-    return screen.rstrip("\n") == f"0 {tty}"
+    parts = screen.rstrip("\n").split(" ", 2)
+    return len(parts) >= 2 and parts[0] == "0" and parts[1] == tty and (len(parts) < 3 or parts[2] != "0")
 
 
 def select_with_fzf(
@@ -1047,23 +1084,32 @@ def select_with_fzf(
     executable: str,
     bindings: DynamicBindings | None = None,
 ) -> str:
-    columns, lines = shutil.get_terminal_size()
-    if bindings is not None and bindings.render_on_resize:
-        columns = picker_columns()
+    columns, lines = picker_size()
     use_color = color_enabled()
-    wide_threshold = page.wide_threshold
-    is_wide = columns >= wide_threshold
+    is_wide = columns >= page.wide_threshold
+    fzf_wide_threshold = page.wide_threshold - FZF_FRAME_WIDTH
     default_index = max(1, min(page.default_index, len(page.rows)))
-    height, preview_lines = _fzf_height(
+    preview_lines = _fzf_preview_lines(lines, page.preview_lines)
+    height_ceiling = _fzf_height_ceiling(
         len(page.rows),
-        lines,
         dynamic=bindings is not None,
         preview_lines=page.preview_lines,
     )
-    height_flag = f"--height={height}" if bindings is not None else f"--height=~{height}"
+    height_flag = f"--height={height_ceiling}"
 
     hints = _resolve_footer_hints(bindings, page.item_name)
-    initial_footer = hints["empty_wide"] if is_wide else hints["empty_narrow"]
+    initial_flat = bool(
+        bindings is not None
+        and bindings.allow_view_toggle
+        and (
+            (bindings.manual_flat_flag is not None and bindings.manual_flat_flag.exists())
+            or (bindings.auto_flat_flag is not None and bindings.auto_flat_flag.exists())
+        )
+    )
+    if initial_flat:
+        initial_footer = hints["flat_empty_wide"] if is_wide else hints["flat_empty_narrow"]
+    else:
+        initial_footer = hints["empty_wide"] if is_wide else hints["empty_narrow"]
     initial_header = page.subtitle if is_wide else (page.subtitle_narrow or page.subtitle)
 
     resize_header_flag = ""
@@ -1090,30 +1136,84 @@ def select_with_fzf(
             f"transform:if [ -f {resize_header_flag} ]; then rm -f {resize_header_flag}; "
             'printf "%s" "change-header-lines(0)+change-header-lines(1)"; fi'
         )
-        wide_threshold -= FZF_FRAME_WIDTH
     load_bind = f"--bind={start_bind}load:{'+'.join(load_actions)}"
-    footer_fn = _sh_footer_fn(hints, wide_threshold)
+    footer_fn = _sh_footer_fn(hints, fzf_wide_threshold)
     is_flat_expr = _sh_is_flat_expr(bindings)
     hdr_wide_q = _sh_quote(fzf_action("change-header", page.subtitle))
     hdr_narrow_q = _sh_quote(fzf_action("change-header", page.subtitle_narrow or page.subtitle))
-    if page.subtitle_narrow:
-        resize_script = (
-            f"{footer_fn}{is_flat_expr}; "
-            f'if [ "$FZF_COLUMNS" -ge {wide_threshold} ]; then '
-            f'printf "change-with-nth(2)+%s+%s" {hdr_wide_q} "$(_f "$is_flat")"; '
-            "else "
-            f'printf "change-with-nth(3)+%s+%s" {hdr_narrow_q} "$(_f "$is_flat")"; '
-            "fi"
+
+    try:
+        tty_path: str | None = os.ttyname(sys.stderr.fileno())
+    except (OSError, ValueError):
+        tty_path = None
+    if tty_path:
+        tty_size_sh = (
+            f"_sz=$(stty size < {_sh_quote(tty_path)} 2>/dev/null); "
+            '_l=${_sz%% *}; '
+            'case "$_l" in ""|0|*[!0-9]*) _l="" ;; esac; '
         )
     else:
-        resize_script = (
-            f"{footer_fn}{is_flat_expr}; "
-            f'if [ "$FZF_COLUMNS" -ge {wide_threshold} ]; then '
-            'printf "change-with-nth(2)+%s" "$(_f "$is_flat")"; '
-            "else "
-            'printf "change-with-nth(3)+%s" "$(_f "$is_flat")"; '
-            "fi"
+        tty_size_sh = '_l=""; '
+    preview_tall_lines = (10 + max(1, page.preview_lines)) if page.preview_lines is not None else 18
+    lines_fallback_sh = (
+        'if [ -z "$_l" ]; then '
+        'case "${FZF_LINES:-}" in '
+        '""|*[!0-9]*) ;; '
+        f'*) if [ "$FZF_LINES" -gt 0 ] && {{ [ "$((FZF_LINES + 2))" -lt {height_ceiling} ] '
+        f'|| [ "$((FZF_LINES + 2))" -ge {preview_tall_lines} ]; }}; then '
+        '_l=$((FZF_LINES + 2)); fi ;; '
+        "esac; "
+        "fi; "
+    )
+    if page.preview_lines is not None:
+        desired_preview = max(1, page.preview_lines)
+        pv_sh = (
+            '_pv=""; '
+            'if [ -n "$_l" ]; then '
+            '_max_pv=$((_l - 10)); '
+            'if [ "$_max_pv" -lt 1 ]; then _max_pv=1; fi; '
+            f"_pv={desired_preview}; "
+            'if [ "$_pv" -gt "$_max_pv" ]; then _pv=$_max_pv; fi; '
+            "fi; "
         )
+    else:
+        pv_sh = (
+            '_pv=""; '
+            'if [ -n "$_l" ]; then '
+            'if [ "$_l" -ge 18 ]; then _pv=3; else _pv=2; fi; '
+            "fi; "
+        )
+    if page.subtitle_narrow:
+        normal_wide = (
+            f'printf "show-header+show-preview+change-with-nth(2)+%s+%s" {hdr_wide_q} "$(_f "$is_flat")"'
+        )
+        normal_narrow = (
+            f'printf "show-header+show-preview+change-with-nth(3)+%s+%s" {hdr_narrow_q} "$(_f "$is_flat")"'
+        )
+    else:
+        normal_wide = 'printf "show-header+show-preview+change-with-nth(2)+%s" "$(_f "$is_flat")"'
+        normal_narrow = 'printf "show-header+show-preview+change-with-nth(3)+%s" "$(_f "$is_flat")"'
+    resize_script = (
+        f"{footer_fn}{is_flat_expr}; "
+        f"{tty_size_sh}{lines_fallback_sh}"
+        f'if [ -n "$_l" ] && [ "$_l" -lt {MIN_FZF_LINES} ]; then '
+        f'if [ "${{FZF_COLUMNS:-80}}" -ge {fzf_wide_threshold} ]; then '
+        'printf "%s" "hide-header+hide-preview+change-with-nth(2)+change-footer[]"; '
+        "else "
+        'printf "%s" "hide-header+hide-preview+change-with-nth(3)+change-footer[]"; '
+        "fi; "
+        "else "
+        f"{pv_sh}"
+        f'if [ "${{FZF_COLUMNS:-80}}" -ge {fzf_wide_threshold} ]; then '
+        f"{normal_wide}; "
+        "else "
+        f"{normal_narrow}; "
+        "fi; "
+        'if [ -n "$_pv" ] && [ "$_pv" != "${FZF_PREVIEW_LINES:-}" ]; then '
+        'printf "+change-preview-window(down,%s,wrap,border-top)" "$_pv"; '
+        "fi; "
+        "fi"
+    )
 
     command = [
         executable,
@@ -1157,7 +1257,7 @@ def select_with_fzf(
     ]
     if bindings is not None:
         command.extend(_build_dynamic_binds(
-            bindings, page, hints, wide_threshold, resize_script, resize_header_flag
+            bindings, page, hints, fzf_wide_threshold, resize_script, resize_header_flag
         ))
     else:
         command.append(f"--bind=resize:transform:{resize_script}")
@@ -1180,31 +1280,469 @@ def select_with_fzf(
     pad_width = max(SEARCH_PAD_WIDTH, columns + 40)
     env = {key: value for key, value in os.environ.items() if not key.startswith("FZF_")}
     # tmux reflows its main screen on resize, including old inline picker rows.
-    alternate_screen = bindings is not None and bindings.render_on_resize and _on_tmux_main_screen(env)
-    if alternate_screen:
-        sys.stderr.write("\x1b[?1049h\x1b[H")
-        sys.stderr.flush()
+    alternate_screen = _on_tmux_main_screen(env)
+    proc: subprocess.Popen[str] | None = None
     try:
-        result = subprocess.run(
-            command,
-            input=format_records(page, search_pad_width=pad_width, color=use_color),
-            stdout=subprocess.PIPE,
-            text=True,
-            env=env,
-        )
-    finally:
-        if alternate_screen:
-            sys.stderr.write("\x1b[?1049l")
-            sys.stderr.flush()
-    if result.returncode in (1, 130, -2):
+        with _TerminationGuard():
+            if alternate_screen:
+                sys.stderr.write("\x1b[?1049h\x1b[H")
+                sys.stderr.flush()
+            try:
+                proc = subprocess.Popen(
+                    command,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+                stdout, _ = proc.communicate(
+                    input=format_records(page, search_pad_width=pad_width, color=use_color)
+                )
+            except BaseException:
+                if proc is not None and proc.poll() is None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.5)
+                    except (OSError, subprocess.SubprocessError):
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=0.5)
+                        except (OSError, subprocess.SubprocessError):
+                            pass
+                raise
+            finally:
+                if alternate_screen:
+                    sys.stderr.write("\x1b[?1049l")
+                    sys.stderr.flush()
+    except _TerminatedSignal as terminated:
+        _redeliver_signal(terminated.signum)
         raise KeyboardInterrupt
-    if result.returncode != 0:
+    returncode = proc.returncode
+    if returncode in (1, 130, -2):
+        raise KeyboardInterrupt
+    if returncode != 0:
         hint = "；可通过 --model 指定模型" if page.item_name == "模型" else ""
-        raise ValueError(f"{page.item_name}选择器退出（状态 {result.returncode}）{hint}")
-    selected = result.stdout.rstrip("\0\n")
+        raise ValueError(f"{page.item_name}选择器退出（状态 {returncode}）{hint}")
+    selected = stdout.rstrip("\0\n")
     if not selected:
         raise ValueError(f"{page.item_name}选择器没有返回有效选项")
     return selected
+
+
+class _UpgradeToFzf(Exception):
+    """Internal signal to upgrade from plain-text fallback to fzf once the pane grows."""
+
+    def __init__(self, page: PickerPage) -> None:
+        super().__init__()
+        self.page = page
+
+
+class _TerminatedSignal(BaseException):
+    """Internal signal raised on SIGTERM/SIGHUP/SIGQUIT so cleanup runs before exit."""
+
+    def __init__(self, signum: int) -> None:
+        super().__init__(signum)
+        self.signum = signum
+
+
+class _TerminationGuard:
+    """Temporarily catch SIGTERM/SIGHUP/SIGQUIT so TTY/alt-screen cleanup runs."""
+
+    def __init__(self) -> None:
+        self._saved: list[tuple[int, Any]] = []
+
+    def __enter__(self) -> _TerminationGuard:
+        def _on_term(signum: int, _frame: Any) -> None:
+            raise _TerminatedSignal(signum)
+
+        try:
+            for sig_name in ("SIGTERM", "SIGHUP", "SIGQUIT"):
+                signum = getattr(signal, sig_name, None)
+                if signum is None:
+                    continue
+                prev = signal.getsignal(signum)
+                if prev != signal.SIG_IGN:
+                    signal.signal(signum, _on_term)
+                    self._saved.append((signum, prev))
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        for signum, prev in reversed(self._saved):
+            try:
+                signal.signal(signum, prev)
+            except (OSError, ValueError):
+                pass
+        self._saved.clear()
+
+
+def _redeliver_signal(signum: int) -> None:
+    """Re-raise a caught signal under its restored disposition."""
+    os.kill(os.getpid(), signum)
+
+
+def _cc_byte(cc: Sequence[Any], index: int, default: int) -> int | None:
+    if index < 0 or index >= len(cc):
+        return default
+    raw = cc[index]
+    val = raw[0] if isinstance(raw, (bytes, bytearray)) and raw else (raw if isinstance(raw, int) else -1)
+    if val in (0, 0xFF) or val < 0:
+        return None
+    return val
+
+
+def _is_text_input_char(ch: str) -> bool:
+    return (
+        ch.isprintable()
+        or ch in ("\u200d", "\ufe0e", "\ufe0f")
+        or bool(unicodedata.combining(ch))
+    )
+
+
+def _pop_last_cluster(chars: list[str]) -> int:
+    """Remove the last visible grapheme cluster from chars and return its erased cell width."""
+    if not chars:
+        return 0
+    text = "".join(chars)
+    pos = 0
+    length = len(text)
+    last_start = 0
+    last_width = 0
+    while pos < length:
+        last_start = pos
+        _, last_width, pos = _next_cluster(text, pos)
+    del chars[last_start:]
+    return last_width
+
+
+class _TextTTYSession:
+    """Single cbreak + SIGWINCH/termination session across plain-text prompt retries."""
+
+    def __init__(self, stdin_fd: int) -> None:
+        self.stdin_fd = stdin_fd
+        self.old_attrs: list[Any] | None = None
+        self.wake_r = -1
+        self.wake_w = -1
+        self.old_sigwinch: Any = None
+        self._term_guard = _TerminationGuard()
+        self._term_guard_entered = False
+        self._bracketed_paste_enabled = False
+        self.pending_bytes = bytearray()
+        self.esc_state: str | None = None
+        self.csi_params = bytearray()
+        self.in_paste = False
+        self._skip_next_lf = False
+        self.v_eof: int | None = 0x04
+        self.v_erase: int | None = 0x7F
+        self.v_kill: int | None = 0x15
+        self.v_werase: int | None = 0x17
+
+    def __enter__(self) -> _TextTTYSession:
+        self.old_attrs = termios.tcgetattr(self.stdin_fd)
+        cc = self.old_attrs[6]
+        self.v_eof = _cc_byte(cc, termios.VEOF, 0x04)
+        self.v_erase = _cc_byte(cc, termios.VERASE, 0x7F)
+        self.v_kill = _cc_byte(cc, termios.VKILL, 0x15)
+        vwerase_idx = getattr(termios, "VWERASE", -1)
+        self.v_werase = _cc_byte(cc, vwerase_idx, 0x17)
+
+        new_attrs = termios.tcgetattr(self.stdin_fd)
+        self.wake_r, self.wake_w = os.pipe()
+        os.set_blocking(self.wake_r, False)
+        os.set_blocking(self.wake_w, False)
+        self.old_sigwinch = signal.getsignal(signal.SIGWINCH)
+
+        def _on_sigwinch(_signum: int, _frame: Any) -> None:
+            try:
+                os.write(self.wake_w, b"w")
+            except OSError:
+                pass
+
+        try:
+            self._term_guard.__enter__()
+            self._term_guard_entered = True
+            new_attrs[0] &= ~termios.ICRNL
+            new_attrs[3] &= ~(termios.ICANON | termios.ECHO)
+            new_attrs[3] |= termios.ISIG
+            new_attrs[6][termios.VMIN] = 1
+            new_attrs[6][termios.VTIME] = 0
+            termios.tcsetattr(self.stdin_fd, termios.TCSANOW, new_attrs)
+            signal.signal(signal.SIGWINCH, _on_sigwinch)
+            sys.stderr.write("\x1b[?2004h")
+            sys.stderr.flush()
+            self._bracketed_paste_enabled = True
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self.old_sigwinch is not None:
+            try:
+                signal.signal(signal.SIGWINCH, self.old_sigwinch)
+            except (OSError, ValueError):
+                pass
+            self.old_sigwinch = None
+        if self.old_attrs is not None:
+            try:
+                # Restore termios BEFORE emitting \x1b[?2004l so TCSAFLUSH never
+                # blocks waiting for a stopped PTY reader to drain our own write.
+                has_unread = bool(_select.select([self.stdin_fd], [], [], 0)[0])
+                when = termios.TCSANOW if has_unread else termios.TCSAFLUSH
+                termios.tcsetattr(self.stdin_fd, when, self.old_attrs)
+            except (OSError, termios.error):
+                pass
+            self.old_attrs = None
+        if self._bracketed_paste_enabled:
+            try:
+                sys.stderr.write("\x1b[?2004l")
+                sys.stderr.flush()
+            except OSError:
+                pass
+            self._bracketed_paste_enabled = False
+        for fd in (self.wake_r, self.wake_w):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        self.wake_r = -1
+        self.wake_w = -1
+        if self._term_guard_entered:
+            self._term_guard.__exit__(exc_type, exc, tb)
+            self._term_guard_entered = False
+
+    def has_pending_input(self) -> bool:
+        while True:
+            if self.pending_bytes:
+                if self._skip_next_lf and self.pending_bytes[0] == 0x0A:
+                    self.pending_bytes.pop(0)
+                    self._skip_next_lf = False
+                    continue
+                return True
+            try:
+                ready, _, _ = _select.select([self.stdin_fd], [], [], 0)
+            except (InterruptedError, OSError):
+                return False
+            if not ready:
+                return False
+            chunk = os.read(self.stdin_fd, 1)
+            if not chunk:
+                return False
+            if self._skip_next_lf and chunk[0] == 0x0A:
+                self._skip_next_lf = False
+                continue
+            self.pending_bytes.extend(chunk)
+            return True
+
+    def _peek_byte(self, timeout: float = 0.02) -> int | None:
+        if self.pending_bytes:
+            return self.pending_bytes[0]
+        deadline = time.monotonic() + timeout
+        while True:
+            rem = max(0.0, deadline - time.monotonic())
+            try:
+                ready, _, _ = _select.select([self.stdin_fd], [], [], rem)
+            except InterruptedError:
+                if time.monotonic() >= deadline:
+                    return None
+                continue
+            if not ready:
+                return None
+            more = os.read(self.stdin_fd, 1)
+            if not more:
+                return None
+            self.pending_bytes.extend(more)
+            return self.pending_bytes[0]
+
+    def _drain_wake(self) -> None:
+        while True:
+            try:
+                if not os.read(self.wake_r, 1024):
+                    break
+            except BlockingIOError:
+                break
+
+    def read_line(self, upgrade_check: Callable[[], bool]) -> tuple[str | None, bool]:
+        """Read one line while waking on SIGWINCH to upgrade only when idle and empty."""
+        if (
+            not self.has_pending_input()
+            and self.esc_state is None
+            and not self.in_paste
+            and upgrade_check()
+        ):
+            return None, True
+
+        chars: list[str] = []
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        pending_utf8 = False
+
+        while True:
+            if not self.pending_bytes:
+                try:
+                    readable, _, _ = _select.select([self.stdin_fd, self.wake_r], [], [])
+                except InterruptedError:
+                    continue
+                if self.stdin_fd in readable:
+                    chunk = os.read(self.stdin_fd, 1)
+                    if not chunk:
+                        if chars:
+                            sys.stderr.write("\n")
+                            sys.stderr.flush()
+                            return "".join(chars) + "\n", False
+                        return "", False
+                    self.pending_bytes.extend(chunk)
+                if self.wake_r in readable:
+                    self._drain_wake()
+
+            while self.pending_bytes:
+                byte = self.pending_bytes.pop(0)
+                if self._skip_next_lf:
+                    self._skip_next_lf = False
+                    if byte == 0x0A:
+                        continue
+                if self.esc_state == "csi":
+                    if 0x40 <= byte <= 0x7E:
+                        seq = bytes(self.csi_params) + bytes((byte,))
+                        self.csi_params.clear()
+                        self.esc_state = None
+                        if seq == b"200~":
+                            self.in_paste = True
+                        elif seq == b"201~":
+                            self.in_paste = False
+                        continue
+                    if 0x20 <= byte <= 0x3F:
+                        if len(self.csi_params) < 32:
+                            self.csi_params.append(byte)
+                        continue
+                    # Control or invalid byte aborts an incomplete CSI sequence and is processed normally.
+                    self.csi_params.clear()
+                    self.esc_state = None
+                if self.esc_state == "ss3":
+                    self.esc_state = None
+                    if byte >= 0x20 and byte != 0x7F:
+                        continue
+                if byte == 0x1B:
+                    nxt = self._peek_byte(0.02)
+                    if nxt is not None:
+                        if nxt == 0x5B:  # CSI: ESC [ ... final(0x40..0x7E)
+                            self.pending_bytes.pop(0)
+                            self.esc_state = "csi"
+                            self.csi_params.clear()
+                            continue
+                        if nxt == 0x4F:  # SS3: ESC O <byte>
+                            self.pending_bytes.pop(0)
+                            self.esc_state = "ss3"
+                            continue
+                        if nxt in (0x0D, 0x0A) and not chars and not pending_utf8 and not self.in_paste:
+                            self.pending_bytes.pop(0)
+                            if nxt == 0x0D:
+                                self._skip_next_lf = True
+                            sys.stderr.write("\n")
+                            sys.stderr.flush()
+                            return "\x1b\n", False
+                        if nxt != 0x03:
+                            self.pending_bytes.pop(0)
+                        continue
+                    if not chars and not pending_utf8 and not self.in_paste:
+                        sys.stderr.write("\n")
+                        sys.stderr.flush()
+                        return "\x1b\n", False
+                    continue
+                if byte in (0x0D, 0x0A):
+                    if self.in_paste:
+                        continue
+                    if byte == 0x0D:
+                        self._skip_next_lf = True
+                        if self._peek_byte(0.0) == 0x0A:
+                            self.pending_bytes.pop(0)
+                            self._skip_next_lf = False
+                    decoder.reset()
+                    sys.stderr.write("\n")
+                    sys.stderr.flush()
+                    return "".join(chars) + "\n", False
+                if byte == 0x03:
+                    decoder.reset()
+                    raise KeyboardInterrupt
+                if self.v_eof is not None and byte == self.v_eof:
+                    if self.in_paste:
+                        continue
+                    if not chars and not pending_utf8:
+                        sys.stderr.write("\n")
+                        sys.stderr.flush()
+                        return "", False
+                    decoder.reset()
+                    sys.stderr.write("\n")
+                    sys.stderr.flush()
+                    return "".join(chars) + "\n", False
+                if byte in (0x7F, 0x08) or (self.v_erase is not None and byte == self.v_erase):
+                    if pending_utf8:
+                        decoder.reset()
+                        pending_utf8 = False
+                    elif chars:
+                        erase_w = _pop_last_cluster(chars)
+                        if erase_w:
+                            sys.stderr.write("\b \b" * erase_w)
+                            sys.stderr.flush()
+                    continue
+                if self.v_kill is not None and byte == self.v_kill:
+                    if pending_utf8:
+                        decoder.reset()
+                        pending_utf8 = False
+                    if chars:
+                        total_w = cell_width("".join(chars))
+                        chars.clear()
+                        if total_w:
+                            sys.stderr.write("\b \b" * total_w)
+                            sys.stderr.flush()
+                    continue
+                if self.v_werase is not None and byte == self.v_werase:
+                    if pending_utf8:
+                        decoder.reset()
+                        pending_utf8 = False
+                    if chars:
+                        old_w = cell_width("".join(chars))
+                        while chars and chars[-1].isspace():
+                            chars.pop()
+                        while chars and not chars[-1].isspace():
+                            chars.pop()
+                        erase_w = max(0, old_w - cell_width("".join(chars)))
+                        if erase_w:
+                            sys.stderr.write("\b \b" * erase_w)
+                            sys.stderr.flush()
+                    continue
+                if byte == 0x09:  # Tab -> horizontal space so pasted tabular tokens stay separated
+                    chars.append(" ")
+                    sys.stderr.write(" ")
+                    sys.stderr.flush()
+                    continue
+                if byte < 0x20:
+                    continue
+                text = decoder.decode(bytes((byte,)), False)
+                pending_utf8 = bool(decoder.getstate()[0])
+                if text:
+                    echoed: list[str] = []
+                    for ch in text:
+                        if ch == "\u00a0":
+                            ch = " "
+                        if _is_text_input_char(ch):
+                            chars.append(ch)
+                            echoed.append(ch)
+                    if echoed:
+                        sys.stderr.write("".join(echoed))
+                        sys.stderr.flush()
+
+            if (
+                not chars
+                and not pending_utf8
+                and not self.has_pending_input()
+                and self.esc_state is None
+                and not self.in_paste
+                and upgrade_check()
+            ):
+                return None, True
 
 
 def select_with_text(
@@ -1212,71 +1750,108 @@ def select_with_text(
     *,
     text_resolver: Callable[[str], str | PickerPage | None] | None = None,
     extra_prompt: str = "",
+    _upgrade_check: Callable[[], bool] | None = None,
 ) -> str:
     """Readable fallback for a small/dumb terminal or a missing fzf."""
-    current = page
-    while True:
-        default_index = max(1, min(current.default_index, len(current.rows)))
-        default_row = current.rows[default_index - 1]
-        default_label = display_text(default_row.plain_label or default_row.narrow_summary)
-        print(f"\n{display_text(current.border_label)}", file=sys.stderr)
-        for index, row in enumerate(current.rows, 1):
-            label = display_text(row.plain_label or row.narrow_summary)
-            badge = " · 默认" if index == default_index else ""
-            print(f"  {index:>2}. {label}{badge}", file=sys.stderr)
+    use_resize_reader = (
+        _upgrade_check is not None
+        and sys.stdin.isatty()
+        and sys.stderr.isatty()
+    )
+
+    def _run(tty_session: _TextTTYSession | None) -> str:
+        current = page
         while True:
-            suffix = f" · {extra_prompt}" if extra_prompt else ""
-            print(
-                f"序号或名称 · 回车选 {default_label}{suffix} · q 取消: ",
-                end="",
-                file=sys.stderr,
-                flush=True,
-            )
-            raw = sys.stdin.readline()
-            if not raw:
-                raise KeyboardInterrupt
-            value = raw.strip()
-            if value.casefold() in ("q", "quit", "exit") or value == "\x1b":
-                raise KeyboardInterrupt
-            if not value:
-                return default_row.key
-            if value.isdecimal() and 1 <= int(value) <= len(current.rows):
-                return current.rows[int(value) - 1].key
-            if text_resolver is not None:
-                resolved = text_resolver(value)
-                if isinstance(resolved, PickerPage):
-                    current = resolved
-                    break
-                if isinstance(resolved, str) and resolved:
-                    return resolved
-            lowered = value.casefold()
-            tokens = lowered.split()
-            matched = [
-                (idx, row)
-                for idx, row in enumerate(current.rows, 1)
-                if all(
-                    token
-                    in strip_ansi(
-                        f"{row.key} {row.wide_summary} {row.narrow_summary} {row.search_text}"
-                    ).casefold()
-                    for token in tokens
-                )
-            ]
-            if len(matched) == 1:
-                return matched[0][1].key
-            if matched:
+            if (
+                tty_session is not None
+                and _upgrade_check is not None
+                and not tty_session.has_pending_input()
+                and _upgrade_check()
+            ):
+                raise _UpgradeToFzf(current)
+            default_index = max(1, min(current.default_index, len(current.rows)))
+            default_row = current.rows[default_index - 1]
+            default_label = display_text(default_row.plain_label or default_row.narrow_summary)
+            print(f"\n{display_text(current.border_label)}", file=sys.stderr)
+            for index, row in enumerate(current.rows, 1):
+                label = display_text(row.plain_label or row.narrow_summary)
+                badge = " · 默认" if index == default_index else ""
+                print(f"  {index:>2}. {label}{badge}", file=sys.stderr)
+            while True:
+                suffix = f" · {extra_prompt}" if extra_prompt else ""
                 print(
-                    f"匹配到多个{current.item_name}，请输入更完整的名称或序号：",
+                    f"序号或名称 · 回车选 {default_label}{suffix} · q 取消: ",
+                    end="",
                     file=sys.stderr,
+                    flush=True,
                 )
-                for idx, row in matched:
-                    label = display_text(row.plain_label or row.narrow_summary)
-                    print(f"  {idx:>2}. {label}", file=sys.stderr)
-            else:
-                print(
-                    f"没有匹配的{current.item_name}，请重新输入。",
-                    file=sys.stderr,
-                )
+                if tty_session is not None and _upgrade_check is not None:
+                    raw, upgraded = tty_session.read_line(_upgrade_check)
+                    if upgraded:
+                        raise _UpgradeToFzf(current)
+                    assert raw is not None
+                else:
+                    raw = sys.stdin.readline()
+                if not raw:
+                    raise KeyboardInterrupt
+                value = raw.strip()
+                if value.casefold() in ("q", "quit", "exit") or value == "\x1b":
+                    raise KeyboardInterrupt
+                if not value:
+                    return default_row.key
+                if value.isdecimal() and 1 <= int(value) <= len(current.rows):
+                    return current.rows[int(value) - 1].key
+                if text_resolver is not None:
+                    resolved = text_resolver(value)
+                    if isinstance(resolved, PickerPage):
+                        current = resolved
+                        if (
+                            tty_session is not None
+                            and _upgrade_check is not None
+                            and not tty_session.has_pending_input()
+                            and _upgrade_check()
+                        ):
+                            raise _UpgradeToFzf(current)
+                        break
+                    if isinstance(resolved, str) and resolved:
+                        return resolved
+                lowered = value.casefold()
+                tokens = lowered.split()
+                matched = [
+                    (idx, row)
+                    for idx, row in enumerate(current.rows, 1)
+                    if all(
+                        token
+                        in strip_ansi(
+                            f"{row.key} {row.wide_summary} {row.narrow_summary} {row.search_text}"
+                        ).casefold()
+                        for token in tokens
+                    )
+                ]
+                if len(matched) == 1:
+                    return matched[0][1].key
+                if matched:
+                    print(
+                        f"匹配到多个{current.item_name}，请输入更完整的名称或序号：",
+                        file=sys.stderr,
+                    )
+                    for idx, row in matched:
+                        label = display_text(row.plain_label or row.narrow_summary)
+                        print(f"  {idx:>2}. {label}", file=sys.stderr)
+                else:
+                    print(
+                        f"没有匹配的{current.item_name}，请重新输入。",
+                        file=sys.stderr,
+                    )
+
+    if not use_resize_reader:
+        return _run(None)
+    try:
+        with _TextTTYSession(sys.stdin.fileno()) as tty_session:
+            return _run(tty_session)
+    except _TerminatedSignal as terminated:
+        _redeliver_signal(terminated.signum)
+        raise KeyboardInterrupt
 
 
 def select(
@@ -1285,24 +1860,46 @@ def select(
     bindings: DynamicBindings | None = None,
     text_resolver: Callable[[str], str | PickerPage | None] | None = None,
     extra_text_prompt: str = "",
+    page_builder: Callable[[], PickerPage] | None = None,
 ) -> str:
     if not page.rows:
         raise ValueError(f"没有找到可选择的{page.item_name}")
     executable = shutil.which("fzf")
-    columns, lines = shutil.get_terminal_size()
-    if bindings is not None and bindings.render_on_resize:
-        columns = picker_columns()
-    if (
-        executable
-        and sys.stdin.isatty()
+    is_tty = (
+        sys.stdin.isatty()
         and sys.stderr.isatty()
         and os.environ.get("TERM", "dumb") != "dumb"
-        and columns >= MIN_FZF_COLUMNS
-        and lines >= MIN_FZF_LINES
-    ):
-        return select_with_fzf(page, executable=executable, bindings=bindings)
-    return select_with_text(
-        page,
-        text_resolver=text_resolver,
-        extra_prompt=extra_text_prompt,
     )
+    can_fzf_env = bool(executable and is_tty)
+
+    def _can_upgrade() -> bool:
+        cols, lns = picker_size()
+        return cols >= MIN_FZF_COLUMNS and lns >= MIN_FZF_LINES
+
+    current_page = page
+    while True:
+        columns, lines = picker_size()
+        if (
+            can_fzf_env
+            and executable is not None
+            and columns >= MIN_FZF_COLUMNS
+            and lines >= MIN_FZF_LINES
+        ):
+            return select_with_fzf(
+                current_page,
+                executable=executable,
+                bindings=bindings,
+            )
+        try:
+            return select_with_text(
+                current_page,
+                text_resolver=text_resolver,
+                extra_prompt=extra_text_prompt,
+                _upgrade_check=_can_upgrade if can_fzf_env else None,
+            )
+        except _UpgradeToFzf as upgrade:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+            current_page = page_builder() if page_builder is not None else upgrade.page
+            if not current_page.rows:
+                raise ValueError(f"没有找到可选择的{current_page.item_name}")

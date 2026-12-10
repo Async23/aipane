@@ -458,6 +458,32 @@ class InteractivePickerTests(unittest.TestCase):
                     result = picker.finish_result()
                     self.assertEqual((result["model"], result["effort"]), (default["model"], "medium"))
 
+    def test_tiny_pane_text_fallback_upgrades_to_wide_fzf_on_zoom(self):
+        label = "Northern Lights Observatory Reference Edition Model"
+        options = [
+            {"model": "other", "label": "Other"},
+            {"model": "sample-one", "label": label},
+        ]
+        models = {
+            "other": {"context_tokens": 200_000, "billing_source": "Alpha", "effort_levels": ["low", "high"]},
+            "sample-one": {
+                "context_tokens": 500_000,
+                "billing_source": "Local subscription catalog",
+                "effort_levels": ["low", "medium", "high"],
+                "default_effort": "medium",
+            },
+        }
+        picker = PickerPTY(columns=39, lines=15, default="sample-one", options=options, models=models)
+        self.addCleanup(picker.close)
+        picker.wait_for("q 取消:")
+        self.assertNotIn("搜索 ›".encode("utf-8"), picker.output)
+        picker.resize(158, 31)
+        picker.wait_for("搜索 ›")
+        picker.wait_for("用量来源")
+        picker.wait_for(label)
+        picker.send(b"\r")
+        picker.finish("SELECTED=sample-one")
+
     def test_global_fzf_options_cannot_auto_accept_or_replace_choices(self):
         picker = self.picker(extra_env={"FZF_DEFAULT_OPTS": "--filter=wrong --bind=start:accept",
                                        "FZF_DEFAULT_OPTS_FILE": "/does/not/exist"})

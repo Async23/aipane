@@ -1645,13 +1645,49 @@ class _PiPickerSession:
             return PiCatalog(models=(), settings={})
         return self._catalog
 
-    def _build_records(self, *, catalog: PiCatalog, view: str) -> tuple[PickerPage, str]:
+    def current_page(
+        self,
+        view: str | None = None,
+        *,
+        catalog: PiCatalog | None = None,
+        columns: int | None = None,
+    ) -> PickerPage:
+        target_view = view or self.ui_state["view"]
+        active_catalog = catalog if catalog is not None else self._get_catalog(force_reload=False)
+        cols = picker_columns() if columns is None else columns
         use_color = bool(self.ui_state.get("color", color_enabled(self.env)))
-        cols = picker_columns()
-        pad_width = max(SEARCH_PAD_WIDTH, cols + 40)
-        page = build_picker_page(
-            catalog,
-            view=view,
+        shortlist = self.ui_state.get("shortlist")
+        if target_view == "shortlist" and isinstance(shortlist, list) and shortlist:
+            flat_page = build_picker_page(
+                active_catalog,
+                view="flat",
+                thinking_by_model=self.ui_state["thinking"],
+                default_key=self.ui_state["default_key"],
+                thinking_lock=self.ui_state.get("thinking_lock"),
+                provider_filter=self.ui_state.get("provider_filter"),
+                columns=cols,
+                color=use_color,
+            )
+            by_key = {row.key: row for row in flat_page.rows}
+            rows = tuple(
+                by_key[f"variant:{item[0]}:{item[1]}"]
+                for item in shortlist
+                if isinstance(item, list) and len(item) == 2 and f"variant:{item[0]}:{item[1]}" in by_key
+            )
+            if rows:
+                return PickerPage(
+                    header_wide=flat_page.header_wide,
+                    header_narrow=flat_page.header_narrow,
+                    rows=rows,
+                    default_index=1,
+                    border_label=" Pi · 匹配档位（Esc/Ctrl+T 返回） " if view is None else " Pi · 匹配档位（输入 r 返回全部模型） ",
+                    subtitle=flat_page.subtitle,
+                    subtitle_narrow=flat_page.subtitle_narrow,
+                    ghost=flat_page.ghost,
+                )
+        return build_picker_page(
+            active_catalog,
+            view="flat" if target_view == "flat" else "model",
             thinking_by_model=self.ui_state["thinking"],
             default_key=self.ui_state["default_key"],
             thinking_lock=self.ui_state.get("thinking_lock"),
@@ -1659,6 +1695,12 @@ class _PiPickerSession:
             columns=cols,
             color=use_color,
         )
+
+    def _build_records(self, *, catalog: PiCatalog, view: str) -> tuple[PickerPage, str]:
+        use_color = bool(self.ui_state.get("color", color_enabled(self.env)))
+        cols = picker_columns()
+        pad_width = max(SEARCH_PAD_WIDTH, cols + 40)
+        page = self.current_page(view, catalog=catalog, columns=cols)
         return page, format_records(page, search_pad_width=pad_width, color=use_color)
 
     def _reload_action(
@@ -1730,11 +1772,21 @@ class _PiPickerSession:
             if raw_records_file and Path(raw_records_file).is_file():
                 return Path(raw_records_file).read_text(encoding="utf-8")
             return ""
-        _save_ui_state(self.state_file, self.ui_state)
+        if self.ui_state.get("view") == "shortlist" and self.ui_state.get("shortlist"):
+            page, records = self._build_records(catalog=catalog, view="shortlist")
+            if page.border_label.startswith(" Pi · 匹配档位"):
+                _save_ui_state(self.state_file, self.ui_state)
+                raw_records_file = self.ui_state.get("records_file")
+                if raw_records_file:
+                    write_records_atomic(Path(raw_records_file), records)
+                return records
+        self.ui_state["shortlist"] = []
         view = "flat" if (
             Path(self.ui_state["manual_flat_flag"]).exists()
             or Path(self.ui_state["auto_flat_flag"]).exists()
         ) else "model"
+        self.ui_state["view"] = view
+        _save_ui_state(self.state_file, self.ui_state)
         _, records = self._build_records(catalog=catalog, view=view)
         raw_records_file = self.ui_state.get("records_file")
         if raw_records_file:
@@ -1775,6 +1827,8 @@ class _PiPickerSession:
 
     def sync_query(self, key: str, pos: str, query: str) -> str:
         del pos
+        if self.ui_state.get("view") == "shortlist":
+            return ""
         manual_flag = Path(self.ui_state["manual_flat_flag"])
         auto_flag = Path(self.ui_state["auto_flat_flag"])
         if manual_flag.exists():
@@ -1817,7 +1871,12 @@ class _PiPickerSession:
         del pos
         manual_flag = Path(self.ui_state["manual_flat_flag"])
         auto_flag = Path(self.ui_state["auto_flat_flag"])
-        currently_flat = manual_flag.exists() or auto_flag.exists()
+        currently_flat = (
+            manual_flag.exists()
+            or auto_flag.exists()
+            or self.ui_state.get("view") == "shortlist"
+        )
+        self.ui_state["shortlist"] = []
         catalog = self._get_catalog(force_reload=False)
         if not catalog.models:
             return ""
@@ -2013,18 +2072,12 @@ def run_interactive_picker(
                 reloaded = session._get_catalog(force_reload=True)
                 if reloaded.models:
                     text_state["catalog"] = reloaded
-                    _save_ui_state(state_file, ui_state)
-                cur_cat: PiCatalog = text_state["catalog"]
-                return build_picker_page(
-                    cur_cat,
-                    view="model",
-                    thinking_by_model=ui_state["thinking"],
-                    default_key=ui_state["default_key"],
-                    thinking_lock=canonical_lock,
-                    provider_filter=provider_filter,
-                    columns=picker_columns(),
-                    color=False,
-                )
+                manual_flag.unlink(missing_ok=True)
+                auto_flag.unlink(missing_ok=True)
+                ui_state["shortlist"] = []
+                ui_state["view"] = "model"
+                _save_ui_state(state_file, ui_state)
+                return session.current_page("model")
             cur_cat = text_state["catalog"]
             tokens = lowered.split()
             if should_auto_flat(cur_cat, lowered) or (len(tokens) == 1 and tokens[0] in AUTO_FLAT_TOKENS):
@@ -2050,24 +2103,12 @@ def run_interactive_picker(
                     chosen_entry, chosen_lvl = matches[0]
                     return f"variant:{chosen_entry.key}:{chosen_lvl}"
                 if len(matches) > 1:
-                    variant_rows = tuple(
-                        PickerRow(
-                            key=f"variant:{entry.key}:{lvl}",
-                            wide_summary=f"{entry.display_name} ({entry.thinking_label(lvl)})" if lvl else entry.display_name,
-                            narrow_summary=f"{entry.display_name} ({entry.thinking_label(lvl)})" if lvl else entry.display_name,
-                            details="",
-                            search_text=f"{entry.key} {entry.display_name} {lvl}",
-                            plain_label=f"{entry.display_name} ({entry.thinking_label(lvl)})" if lvl else entry.display_name,
-                        )
-                        for entry, lvl in matches
-                    )
-                    return PickerPage(
-                        header_wide="模型 · 档位",
-                        header_narrow="模型 · 档位",
-                        rows=variant_rows,
-                        default_index=1,
-                        border_label=" Pi · 匹配档位（输入 r 返回全部模型） ",
-                    )
+                    manual_flag.write_text("1", encoding="utf-8")
+                    auto_flag.unlink(missing_ok=True)
+                    ui_state["shortlist"] = [[entry.key, lvl] for entry, lvl in matches]
+                    ui_state["view"] = "shortlist"
+                    _save_ui_state(state_file, ui_state)
+                    return session.current_page("shortlist")
             return None
 
         with PickerServer(session, sock_path, env=base_env) as server:
@@ -2106,6 +2147,7 @@ def run_interactive_picker(
                 bindings=bindings,
                 text_resolver=text_resolver,
                 extra_text_prompt="名称 档位 (如 deepseek max) · r 重载",
+                page_builder=session.current_page,
             )
         final_ui = _load_ui_state(state_file)
         final_catalog = session._catalog or text_state["catalog"]

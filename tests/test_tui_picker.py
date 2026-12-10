@@ -318,6 +318,111 @@ SAMPLE_ROWS = [
 ]
 
 
+def _make_detailed_rows(count: int) -> list[dict[str, str]]:
+    return [
+        {
+            "key": f"r{i:02d}",
+            "wide_summary": f"Row {i:02d}       WIDE-COL",
+            "narrow_summary": f"Row {i:02d}",
+            "details": f"detail1-{i:02d}\ndetail2-{i:02d}\ndetail3-{i:02d}",
+            "search_text": f"slug-{i:02d} item-{i:02d}",
+            "plain_label": f"Row {i:02d}",
+        }
+        for i in range(1, count + 1)
+    ]
+
+
+RESIZE_HARNESS = """
+import json, sys, tempfile
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import tui_picker
+
+cfg = json.loads(sys.argv[2])
+mode = cfg.get("mode", "static")
+use_builder = bool(cfg.get("page_builder", False))
+raw_stdout = bool(cfg.get("raw_stdout", False))
+rows_data = cfg["rows"]
+default_index = int(cfg.get("default_index", 1))
+
+
+def build_page() -> tui_picker.PickerPage:
+    cols = tui_picker.picker_columns()
+    header_wide = f"Model  WIDE-HDR@{cols}" if use_builder else "Model            WideMeta"
+    rows = tuple(tui_picker.PickerRow(**item) for item in rows_data)
+    return tui_picker.PickerPage(
+        header_wide=header_wide,
+        header_narrow="Model",
+        rows=rows,
+        default_index=default_index,
+        border_label=" Generic · Pick ",
+        subtitle="Choose an entry (v1)",
+        subtitle_narrow="Choose (v1)",
+        ghost="Filter items",
+    )
+
+
+def finish_selection(selected: str) -> None:
+    if raw_stdout:
+        print(selected, flush=True)
+    else:
+        print("SELECTED=" + selected, flush=True)
+
+
+page = build_page()
+try:
+    if mode == "dynamic":
+        with tempfile.TemporaryDirectory(prefix="tp-rsz-", dir="/tmp") as td:
+            tmp = Path(td)
+            records = tmp / "records.dat"
+            state_file = tmp / "state.json"
+
+            def render() -> str:
+                current = build_page()
+                pad_w = max(tui_picker.SEARCH_PAD_WIDTH, tui_picker.picker_columns() + 40)
+                text = tui_picker.format_records(current, search_pad_width=pad_w)
+                tui_picker.write_records_atomic(records, text)
+                return text
+
+            render()
+
+            def dispatch(raw: str) -> str:
+                act = raw.rstrip("\\r\\n").split("\\x1f")[0]
+                if act == "render":
+                    return render()
+                return ""
+
+            with tui_picker.PickerServer(dispatch, tmp / "s") as srv:
+                bindings = tui_picker.DynamicBindings(
+                    helper_command=("sh", "-c", 'cat "$1"', "render", str(records)),
+                    state_file=state_file,
+                    socket_path=srv.socket_path,
+                    nc_executable=srv.nc_executable,
+                    allow_step=False,
+                    allow_view_toggle=False,
+                    allow_refresh=False,
+                    render_on_resize=True,
+                )
+                selected = tui_picker.select(
+                    page,
+                    bindings=bindings,
+                    page_builder=build_page if use_builder else None,
+                )
+                finish_selection(selected)
+    else:
+        selected = tui_picker.select(
+            page,
+            page_builder=build_page if use_builder else None,
+        )
+        finish_selection(selected)
+except KeyboardInterrupt:
+    if not raw_stdout:
+        print("CANCELLED", flush=True)
+    raise SystemExit(130)
+"""
+
+
 class TuiPickerUnitTests(unittest.TestCase):
     def test_strip_ansi_display_text_and_color_enabled(self):
         styled = "\x1b[1;34m[HIGH]\x1b[0m  模型\t名称"
@@ -513,6 +618,53 @@ class TuiPickerUnitTests(unittest.TestCase):
         _, custom_prev = tui_picker._fzf_height(10, 24, preview_lines=4)
         self.assertEqual(custom_prev, 4)
 
+    def test_fzf_preview_lines_and_height_ceiling(self):
+        self.assertEqual(tui_picker._fzf_preview_lines(12), 2)
+        self.assertEqual(tui_picker._fzf_preview_lines(17), 2)
+        self.assertEqual(tui_picker._fzf_preview_lines(18), 3)
+        self.assertEqual(tui_picker._fzf_preview_lines(31), 3)
+
+        # Explicit preview_lines=4 clamps cleanly on short panes while staying 4 on tall panes.
+        self.assertEqual(tui_picker._fzf_preview_lines(24, preview_lines=4), 4)
+        self.assertEqual(tui_picker._fzf_preview_lines(13, preview_lines=4), 3)
+        self.assertEqual(tui_picker._fzf_preview_lines(12, preview_lines=4), 2)
+        self.assertEqual(tui_picker._fzf_preview_lines(10, preview_lines=4), 1)
+        self.assertEqual(tui_picker._fzf_preview_lines(7, preview_lines=4), 1)
+
+        # Uncapped tall height ceilings let fzf expand cleanly when a short pane zooms.
+        self.assertEqual(tui_picker._fzf_height_ceiling(6, dynamic=True), 19)
+        self.assertEqual(tui_picker._fzf_height_ceiling(6, dynamic=False), 18)
+        self.assertEqual(tui_picker._fzf_height_ceiling(24, dynamic=False), 36)
+        self.assertEqual(tui_picker._fzf_height_ceiling(1, dynamic=False), 13)
+        self.assertEqual(tui_picker._fzf_height_ceiling(1, dynamic=True), 17)
+        self.assertEqual(tui_picker._fzf_height_ceiling(40, dynamic=False), 36)
+        self.assertEqual(tui_picker._fzf_height_ceiling(40, dynamic=True), 35)
+        self.assertEqual(tui_picker._fzf_height(6, 15, dynamic=True), (15, 2))
+
+    def test_picker_size_prefers_stderr_tty_over_piped_stdout_and_stale_env(self):
+        master, slave = pty.openpty()
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 15, 39, 0, 0))
+            with open(slave, "w", closefd=False) as stderr_tty:
+                with (
+                    patch.object(sys, "stderr", stderr_tty),
+                    patch.object(sys, "stdout", io.StringIO()),
+                    patch.dict(os.environ, {"COLUMNS": "199", "LINES": "55"}),
+                ):
+                    self.assertEqual(tui_picker.picker_size(), (39, 15))
+                    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 31, 158, 0, 0))
+                    self.assertEqual(tui_picker.picker_size(), (158, 31))
+        finally:
+            os.close(master)
+            os.close(slave)
+
+        # Without a tty stderr, falls back cleanly to shutil.get_terminal_size().
+        with (
+            patch.object(sys, "stderr", io.StringIO()),
+            patch.dict(os.environ, {"COLUMNS": "91", "LINES": "27"}),
+        ):
+            self.assertEqual(tui_picker.picker_size(), (91, 27))
+
     def test_default_footer_hints_fit_narrow_and_wide_chrome_budgets(self):
         narrow_budget = tui_picker.MIN_FZF_COLUMNS - tui_picker.ROW_CHROME_WIDTH
         wide_budget = tui_picker.WIDE_THRESHOLD - tui_picker.ROW_CHROME_WIDTH
@@ -574,17 +726,28 @@ class TuiPickerUnitTests(unittest.TestCase):
 
 
 class PickerPTY:
-    def __init__(self, script: str, args: list[str], *, columns: int = 96, lines: int = 24):
+    def __init__(
+        self,
+        script: str,
+        args: list[str],
+        *,
+        columns: int = 96,
+        lines: int = 24,
+        pipe_stdout: bool = False,
+        extra_env: dict[str, str] | None = None,
+    ):
         self.master, self.slave = pty.openpty()
         self.resize(columns, lines)
         self.before = termios.tcgetattr(self.slave)
         env = dict(os.environ, TERM="xterm-256color")
-        for key in ("LINES", "COLUMNS", "NO_COLOR"):
+        for key in ("LINES", "COLUMNS", "NO_COLOR", "TMUX", "TMUX_PANE"):
             env.pop(key, None)
+        if extra_env:
+            env.update(extra_env)
         self.proc = subprocess.Popen(
             [sys.executable, "-c", script, str(ROOT / "lib"), *args],
             stdin=self.slave,
-            stdout=self.slave,
+            stdout=subprocess.PIPE if pipe_stdout else self.slave,
             stderr=self.slave,
             env=env,
             start_new_session=True,
@@ -595,21 +758,37 @@ class PickerPTY:
     def resize(self, columns: int, lines: int) -> None:
         fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack("HHHH", lines, columns, 0, 0))
 
+    def _consume_master(self, timeout: float) -> bool:
+        if not select.select([self.master], [], [], timeout)[0]:
+            return False
+        try:
+            chunk = os.read(self.master, 65536)
+        except OSError:
+            return False
+        if not chunk:
+            return False
+        pending = self.tail + chunk
+        for _ in range(pending.count(b"\x1b[6n")):
+            os.write(self.master, b"\x1b[1;1R")
+        self.tail = pending[-3:]
+        self.output += chunk
+        return True
+
     def wait_for(self, text: str, timeout: float = 5.0) -> bytes:
         target = text.encode("utf-8")
         deadline = time.monotonic() + timeout
         while target not in self.output:
             if time.monotonic() >= deadline:
                 raise AssertionError(f"did not observe {text!r}: {self.output[-700:]!r}")
-            if select.select([self.master], [], [], 0.05)[0]:
-                chunk = os.read(self.master, 65536)
-                pending = self.tail + chunk
-                for _ in range(pending.count(b"\x1b[6n")):
-                    os.write(self.master, b"\x1b[1;1R")
-                self.tail = pending[-3:]
-                self.output += chunk
-            elif self.proc.poll() is not None:
+            if not self._consume_master(0.05) and self.proc.poll() is not None:
                 raise AssertionError(f"exited early: {self.output[-700:]!r}")
+        return self.output
+
+    def drain(self, duration: float = 0.25) -> bytes:
+        deadline = time.monotonic() + duration
+        while time.monotonic() < deadline:
+            remaining = max(0.0, deadline - time.monotonic())
+            self._consume_master(min(0.05, remaining))
         return self.output
 
     def send(self, data: bytes) -> None:
@@ -623,12 +802,116 @@ class PickerPTY:
         if termios.tcgetattr(self.slave) != self.before:
             raise AssertionError("terminal settings not restored")
 
+    def finish_piped(self, code: int = 0, timeout: float = 4.0) -> str:
+        assert self.proc.stdout is not None
+        deadline = time.monotonic() + timeout
+        while self.proc.poll() is None:
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"timed out waiting for exit: {self.output[-700:]!r}")
+            self._consume_master(0.05)
+        self._consume_master(0.05)
+        if self.proc.wait(timeout=3) != code:
+            raise AssertionError(f"unexpected exit code {self.proc.returncode}")
+        if termios.tcgetattr(self.slave) != self.before:
+            raise AssertionError("terminal settings not restored")
+        return self.proc.stdout.read().decode("utf-8")
+
     def close(self) -> None:
         if self.proc.poll() is None:
             os.killpg(self.proc.pid, signal.SIGTERM)
             self.proc.wait(timeout=3)
+        if self.proc.stdout is not None:
+            self.proc.stdout.close()
         os.close(self.master)
         os.close(self.slave)
+
+
+class _TmuxHarness:
+    def __init__(self, prefix: str = "picker-tmux-"):
+        self._tmp = tempfile.TemporaryDirectory(prefix=prefix, dir="/tmp")
+        self.tmp = Path(self._tmp.name)
+        self.socket = str(self.tmp / "tmux.sock")
+        self.server = ["tmux", "-S", self.socket, "-f", "/dev/null"]
+        self._env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("TMUX", "TMUX_PANE", "COLUMNS", "LINES", "NO_COLOR", "AIPANE_PICKER_NO_SOCKET")
+            and not k.startswith("FZF_")
+        }
+
+    def __enter__(self) -> _TmuxHarness:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        subprocess.run([*self.server, "kill-server"], stderr=subprocess.DEVNULL, env=self._env)
+        self._tmp.cleanup()
+
+    def tmux(self, *args: str) -> str:
+        return subprocess.check_output([*self.server, *args], text=True, env=self._env).rstrip("\n")
+
+    def launch_pane(
+        self,
+        session: str,
+        *,
+        win_cols: int,
+        win_lines: int,
+        cmd: list[str],
+        pane_cols: int | None = None,
+        pane_lines: int | None = None,
+        start_zoomed: bool = False,
+    ) -> str:
+        p0 = self.tmux(
+            "new-session", "-d", "-P", "-F", "#{pane_id}", "-s", session,
+            "-x", str(win_cols), "-y", str(win_lines), "sleep", "300",
+        )
+        self.tmux("set-option", "-g", "status", "off")
+        target = p0
+        if pane_cols is not None and pane_cols < win_cols:
+            target = self.tmux(
+                "split-window", "-t", target, "-h", "-l", str(pane_cols),
+                "-P", "-F", "#{pane_id}", "sleep", "300",
+            )
+        if pane_lines is not None and pane_lines < win_lines:
+            target = self.tmux(
+                "split-window", "-t", target, "-v", "-l", str(pane_lines),
+                "-P", "-F", "#{pane_id}", "sleep", "300",
+            )
+        if start_zoomed:
+            self.tmux("resize-pane", "-Z", "-t", target)
+        self.tmux("respawn-pane", "-k", "-t", target, *cmd)
+        return target
+
+    def capture(self, pane: str, *, join_lines: bool = False) -> str:
+        flags = ["-p", "-J", "-t", pane] if join_lines else ["-pt", pane]
+        return self.tmux("capture-pane", *flags)
+
+    def wait_until(
+        self,
+        pane: str,
+        predicate,
+        desc: str,
+        *,
+        timeout: float = 6.0,
+        join_lines: bool = False,
+    ) -> str:
+        deadline = time.monotonic() + timeout
+        while True:
+            screen = self.capture(pane, join_lines=join_lines)
+            if predicate(screen):
+                return screen
+            if time.monotonic() >= deadline:
+                dims = self.tmux("display-message", "-pt", pane, "#{pane_width}x#{pane_height} alt=#{alternate_on}")
+                raise AssertionError(f"timed out waiting for {desc} ({dims}):\n{screen}")
+            time.sleep(0.03)
+
+    @staticmethod
+    def box_height(screen: str) -> int:
+        lines = screen.splitlines()
+        top = next((i for i, line in enumerate(lines) if line.startswith("┌")), None)
+        bottom = next((i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith("└")), None)
+        if top is None or bottom is None or bottom < top:
+            return 0
+        return bottom - top + 1
 
 
 @unittest.skipUnless(shutil.which("fzf"), "fzf is not installed")
@@ -839,6 +1122,538 @@ class TuiPickerPTYTests(unittest.TestCase):
         self.assertIn(b"(demo+1)", p.output)
         p.send(b"\r")
         p.finish("SELECTED=model:beta|EFFORT=medium")
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
+    def test_tmux_dynamic_resize_pane_zoom_roundtrip(self):
+        cfg = json.dumps({"mode": "dynamic", "rows": _make_detailed_rows(6), "default_index": 1})
+        picker_cmd = [sys.executable, "-c", RESIZE_HARNESS, str(ROOT / "lib"), cfg]
+        wrapped_cmd = [
+            "/bin/sh", "-c",
+            'echo SHELL-BEFORE; "$@"; echo PICKER-EXIT-$?; read -r _',
+            "picker-zoom", *picker_cmd,
+        ]
+        with _TmuxHarness() as tm:
+            direct_pane = tm.launch_pane("direct", win_cols=158, win_lines=31, cmd=picker_cmd)
+            direct_screen = tm.wait_until(
+                direct_pane,
+                lambda s: "detail3-01" in s and "Row 06" in s and "Choose an entry (v1)" in s,
+                "direct 158x31 baseline",
+            )
+            direct_height = tm.box_height(direct_screen)
+            self.assertEqual(direct_height, 19)
+            tm.tmux("send-keys", "-t", direct_pane, "C-c")
+
+            pane = tm.launch_pane(
+                "split",
+                win_cols=158, win_lines=31,
+                pane_cols=52, pane_lines=15,
+                cmd=wrapped_cmd,
+            )
+            small = tm.wait_until(
+                pane,
+                lambda s: "detail2-01" in s and "Choose (v1)" in s,
+                "initial 52x15 dynamic picker",
+            )
+            self.assertEqual(tm.tmux("display-message", "-pt", pane, "#{alternate_on}"), "1")
+            self.assertLessEqual(tm.box_height(small), 15)
+            self.assertIn("detail1-01", small)
+            self.assertNotIn("detail3-01", small)
+            self.assertNotIn("Choose an entry (v1)", small)
+            self.assertNotIn("WIDE-COL", small)
+
+            # Zoom split 52x15 -> 158x31: box expands to 19 lines matching direct launch.
+            tm.tmux("resize-pane", "-Z", "-t", pane)
+            zoomed = tm.wait_until(
+                pane,
+                lambda s: (
+                    "detail3-01" in s
+                    and "Choose an entry (v1)" in s
+                    and "Row 06" in s
+                    and "Enter 启动" in s
+                ),
+                "zoomed 158x31 dynamic picker",
+            )
+            self.assertEqual(tm.box_height(zoomed), direct_height)
+            self.assertEqual(zoomed.count("搜索 ›"), 1)
+            for i in range(1, 7):
+                self.assertIn(f"Row {i:02d}", zoomed)
+            self.assertIn("WIDE-COL", zoomed)
+            self.assertIn("WideMeta", zoomed)
+            self.assertIn("Enter 启动 · Esc 取消", zoomed)
+
+            # Unzoom 158x31 -> 52x15: box shrinks back cleanly to 15 lines & 2-line preview.
+            tm.tmux("resize-pane", "-Z", "-t", pane)
+            unzoomed = tm.wait_until(
+                pane,
+                lambda s: (
+                    "Choose (v1)" in s
+                    and "detail3-01" not in s
+                    and "WIDE-COL" not in s
+                    and 0 < tm.box_height(s) <= 15
+                ),
+                "unzoomed 52x15 dynamic picker",
+            )
+            self.assertIn("detail2-01", unzoomed)
+            self.assertNotIn("WIDE-COL", unzoomed)
+            self.assertEqual(unzoomed.count("搜索 ›"), 1)
+
+            # Ctrl+C restores caller's original screen cleanly.
+            tm.tmux("send-keys", "-t", pane, "C-c")
+            restored = tm.wait_until(pane, lambda s: "PICKER-EXIT-130" in s, "caller screen after Ctrl+C")
+            self.assertIn("SHELL-BEFORE", restored)
+            self.assertNotIn("搜索 ›", restored)
+            self.assertEqual(tm.tmux("display-message", "-pt", pane, "#{alternate_on}"), "0")
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
+    def test_tmux_static_resize_pane_zoom_and_wide_threshold_78_to_83(self):
+        cfg = json.dumps({"mode": "static", "rows": _make_detailed_rows(12), "default_index": 1})
+        wrapped_cmd = [
+            "/bin/sh", "-c",
+            'echo SHELL-BEFORE; "$@"; echo PICKER-EXIT-$?; read -r _',
+            "static-zoom", sys.executable, "-c", RESIZE_HARNESS, str(ROOT / "lib"), cfg,
+        ]
+        with _TmuxHarness() as tm:
+            pane = tm.launch_pane(
+                "static",
+                win_cols=158, win_lines=31,
+                pane_cols=52, pane_lines=12,
+                cmd=wrapped_cmd,
+            )
+            small = tm.wait_until(
+                pane,
+                lambda s: "detail1-01" in s and "Choose (v1)" in s,
+                "initial 52x12 static picker",
+            )
+            self.assertLessEqual(tm.box_height(small), 12)
+            self.assertNotIn("detail3-01", small)
+            self.assertNotIn("WIDE-COL", small)
+
+            # Zoom 52x12 -> 158x31: box expands beyond 12 lines showing all 12 rows & 3rd preview line.
+            tm.tmux("resize-pane", "-Z", "-t", pane)
+            zoomed = tm.wait_until(
+                pane,
+                lambda s: "detail3-01" in s and "Choose an entry (v1)" in s and "Row 12" in s,
+                "zoomed 158x31 static picker",
+            )
+            self.assertGreater(tm.box_height(zoomed), 12)
+            self.assertEqual(tm.box_height(zoomed), 24)
+            for i in range(1, 13):
+                self.assertIn(f"Row {i:02d}", zoomed)
+            self.assertIn("WIDE-COL", zoomed)
+            self.assertIn("输入名称筛选", zoomed)
+
+            # Width boundary: 77 flips narrow, while 78 and 83 stay wide (never mis-flip narrow).
+            for wide_cols in (78, 83):
+                with self.subTest(wide_cols=wide_cols):
+                    tm.tmux("resize-window", "-t", "static", "-x", "77", "-y", "31")
+                    narrow = tm.wait_until(
+                        pane,
+                        lambda s: "Choose (v1)" in s and "Row 01" in s and "WIDE-COL" not in s,
+                        "77-col narrow static picker",
+                    )
+                    self.assertNotIn("WIDE-COL", narrow)
+                    tm.tmux("resize-window", "-t", "static", "-x", str(wide_cols), "-y", "31")
+                    wide = tm.wait_until(
+                        pane,
+                        lambda s: "Choose an entry (v1)" in s and "WIDE-COL" in s,
+                        f"{wide_cols}-col wide static picker",
+                    )
+                    self.assertIn("输入名称筛选", wide)
+
+            tm.tmux("send-keys", "-t", pane, "Enter")
+            done = tm.wait_until(pane, lambda s: "PICKER-EXIT-0" in s, "static picker selection")
+            self.assertIn("SELECTED=r01", done)
+            self.assertIn("SHELL-BEFORE", done)
+            self.assertEqual(tm.tmux("display-message", "-pt", pane, "#{alternate_on}"), "0")
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
+    def test_tmux_reverse_shrink_39x7_hides_chrome_and_restores_on_rezoom(self):
+        with _TmuxHarness() as tm:
+            for mode, expected_height in (("dynamic", 19), ("static", 18)):
+                with self.subTest(mode=mode):
+                    cfg = json.dumps({"mode": mode, "rows": _make_detailed_rows(6), "default_index": 1})
+                    wrapped_cmd = [
+                        "/bin/sh", "-c",
+                        '"$@"; echo PICKER-EXIT-$?; read -r _',
+                        f"shrink-{mode}", sys.executable, "-c", RESIZE_HARNESS, str(ROOT / "lib"), cfg,
+                    ]
+                    pane = tm.launch_pane(
+                        f"shrink-{mode}",
+                        win_cols=158, win_lines=31,
+                        pane_cols=39, pane_lines=7,
+                        start_zoomed=True,
+                        cmd=wrapped_cmd,
+                    )
+                    initial = tm.wait_until(
+                        pane,
+                        lambda s: "detail3-01" in s and "Choose an entry (v1)" in s and "Row 06" in s,
+                        f"initial zoomed 158x31 {mode} picker",
+                    )
+                    self.assertEqual(tm.box_height(initial), expected_height)
+
+                    # Unzoom 158x31 -> 39x7: hide header/preview/footer so candidate rows remain visible.
+                    tm.tmux("resize-pane", "-Z", "-t", pane)
+                    tiny = tm.wait_until(
+                        pane,
+                        lambda s: (
+                            "Row 01" in s
+                            and "Choose an entry (v1)" not in s
+                            and "Choose (v1)" not in s
+                            and "detail1-01" not in s
+                            and "Esc 取消" not in s
+                        ),
+                        f"shrunk 39x7 {mode} picker",
+                    )
+                    self.assertIn("Row 01", tiny)
+                    self.assertNotIn("detail2-01", tiny)
+                    self.assertNotIn("detail3-01", tiny)
+                    self.assertNotIn("Enter", tiny)
+
+                    # Re-zoom 39x7 -> 158x31: header, 3-line preview, footer, and all rows restore cleanly.
+                    tm.tmux("resize-pane", "-Z", "-t", pane)
+                    restored = tm.wait_until(
+                        pane,
+                        lambda s: (
+                            "Choose an entry (v1)" in s
+                            and "detail3-01" in s
+                            and "Enter 启动" in s
+                            and "Row 06" in s
+                        ),
+                        f"rezoomed 158x31 {mode} picker",
+                    )
+                    self.assertEqual(tm.box_height(restored), expected_height)
+                    self.assertIn("detail1-01", restored)
+                    self.assertIn("detail2-01", restored)
+                    self.assertIn("Esc 取消", restored)
+                    for i in range(1, 7):
+                        self.assertIn(f"Row {i:02d}", restored)
+
+                    tm.tmux("send-keys", "-t", pane, "Enter")
+                    done = tm.wait_until(pane, lambda s: "PICKER-EXIT-0" in s, f"{mode} exit after rezoom")
+                    self.assertIn("SELECTED=r01", done)
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
+    def test_tmux_tiny_pane_text_upgrades_to_fzf_on_zoom(self):
+        cfg = json.dumps({
+            "mode": "dynamic",
+            "rows": _make_detailed_rows(6),
+            "default_index": 2,
+            "page_builder": True,
+        })
+        wrapped_cmd = [
+            "/bin/sh", "-c",
+            'echo SHELL-BEFORE; "$@"; echo PICKER-EXIT-$?; read -r _',
+            "tiny-upgrade", sys.executable, "-c", RESIZE_HARNESS, str(ROOT / "lib"), cfg,
+        ]
+        with _TmuxHarness() as tm:
+            for idx, (pane_cols, pane_lines) in enumerate(((39, 15), (52, 10))):
+                with self.subTest(tiny_size=(pane_cols, pane_lines)):
+                    pane = tm.launch_pane(
+                        f"tiny-{idx}",
+                        win_cols=158, win_lines=31,
+                        pane_cols=pane_cols, pane_lines=pane_lines,
+                        cmd=wrapped_cmd,
+                    )
+                    text_screen = tm.wait_until(
+                        pane,
+                        lambda s: "q 取消:" in s and "Row 02" in s,
+                        f"text fallback at {pane_cols}x{pane_lines}",
+                        join_lines=True,
+                    )
+                    self.assertNotIn("搜索 ›", text_screen)
+                    # Text fallback stays on main screen so long menus remain scrollable in tiny panes.
+                    self.assertEqual(tm.tmux("display-message", "-pt", pane, "#{alternate_on}"), "0")
+
+                    # Zoom tiny pane -> 158x31: seamlessly upgrades to fzf on alt screen with rebuilt wide columns.
+                    tm.tmux("resize-pane", "-Z", "-t", pane)
+                    fzf_screen = tm.wait_until(
+                        pane,
+                        lambda s: (
+                            "搜索 ›" in s
+                            and "WIDE-HDR@158" in s
+                            and "detail3-02" in s
+                            and "Choose an entry (v1)" in s
+                        ),
+                        f"live fzf upgrade from {pane_cols}x{pane_lines}",
+                    )
+                    self.assertEqual(tm.tmux("display-message", "-pt", pane, "#{alternate_on}"), "1")
+                    self.assertNotIn("q 取消:", fzf_screen)
+                    self.assertIn("WIDE-COL", fzf_screen)
+                    for i in range(1, 7):
+                        self.assertIn(f"Row {i:02d}", fzf_screen)
+
+                    tm.tmux("send-keys", "-t", pane, "Enter")
+                    done = tm.wait_until(pane, lambda s: "PICKER-EXIT-0" in s, "upgraded fzf exit")
+                    self.assertIn("SELECTED=r02", done)
+                    self.assertIn("SHELL-BEFORE", done)
+                    self.assertNotIn("搜索 ›", done)
+                    self.assertEqual(tm.tmux("display-message", "-pt", pane, "#{alternate_on}"), "0")
+
+    def test_pty_tiny_pane_partial_input_preserves_typing_and_upgrades_when_cleared(self):
+        cfg = json.dumps({
+            "mode": "static",
+            "rows": SAMPLE_ROWS,
+            "default_index": 2,
+            "page_builder": True,
+        })
+
+        # 1. Partial input ("be") + zoom must NOT interrupt typing; Backspace x2 or Ctrl+U upgrades immediately.
+        for label, clear_keys in (("backspace", b"\x7f\x7f"), ("ctrl-u", b"\x15")):
+            with self.subTest(clear_with=label):
+                p = PickerPTY(RESIZE_HARNESS, [cfg], columns=39, lines=15)
+                self.addCleanup(p.close)
+                p.wait_for("q 取消:")
+                p.send(b"be")
+                p.wait_for("be")
+                time.sleep(0.08)
+                p.resize(158, 31)
+                os.killpg(p.proc.pid, signal.SIGWINCH)
+                p.drain(0.25)
+                self.assertNotIn("搜索 ›".encode("utf-8"), p.output)
+                self.assertIsNone(p.proc.poll())
+
+                p.send(clear_keys)
+                p.wait_for("搜索 ›")
+                p.wait_for("WIDE-HDR@158")
+                p.wait_for("beta-detail")
+                p.send(b"\r")
+                p.finish("SELECTED=beta")
+
+        # 2. Submitting partial input after zooming resolves the text selection cleanly without losing input.
+        for prefix, suffix, expected in (
+            (b"gam", b"ma\r", "SELECTED=gamma"),
+            (b"3", b"\r", "SELECTED=gamma"),
+        ):
+            with self.subTest(submit=prefix + suffix):
+                p = PickerPTY(RESIZE_HARNESS, [cfg], columns=39, lines=15)
+                self.addCleanup(p.close)
+                p.wait_for("q 取消:")
+                p.send(prefix)
+                p.wait_for(prefix.decode("utf-8"))
+                time.sleep(0.08)
+                p.resize(158, 31)
+                os.killpg(p.proc.pid, signal.SIGWINCH)
+                p.drain(0.25)
+                self.assertNotIn("搜索 ›".encode("utf-8"), p.output)
+                self.assertIsNone(p.proc.poll())
+
+                p.send(suffix)
+                p.finish(expected)
+
+    def test_piped_stdout_uses_stderr_tty_size_and_prints_only_selected_key(self):
+        cfg = json.dumps({
+            "mode": "static",
+            "rows": SAMPLE_ROWS,
+            "default_index": 2,
+            "raw_stdout": True,
+        })
+
+        # Tiny 39x15 stderr tty + piped stdout (like `air`): falls back to text, never 80x24 fzf.
+        p_tiny = PickerPTY(RESIZE_HARNESS, [cfg], columns=39, lines=15, pipe_stdout=True)
+        self.addCleanup(p_tiny.close)
+        p_tiny.wait_for("q 取消:")
+        p_tiny.drain(0.15)
+        self.assertNotIn("搜索 ›".encode("utf-8"), p_tiny.output)
+        p_tiny.send(b"3\r")
+        self.assertEqual(p_tiny.finish_piped(), "gamma\n")
+
+        # Spacious 100x24 stderr tty + piped stdout: launches fzf and prints ONLY the selected key to stdout.
+        p_wide = PickerPTY(RESIZE_HARNESS, [cfg], columns=100, lines=24, pipe_stdout=True)
+        self.addCleanup(p_wide.close)
+        p_wide.wait_for("搜索 ›")
+        p_wide.wait_for("beta-detail")
+        p_wide.send(b"\r")
+        self.assertEqual(p_wide.finish_piped(), "beta\n")
+
+    def test_pty_tiny_pane_sigterm_restores_termios(self):
+        cfg = json.dumps({"mode": "static", "rows": SAMPLE_ROWS, "default_index": 1})
+        p = PickerPTY(RESIZE_HARNESS, [cfg], columns=39, lines=15)
+        self.addCleanup(p.close)
+        p.wait_for("q 取消:")
+        os.kill(p.proc.pid, signal.SIGTERM)
+        rc = p.proc.wait(timeout=3)
+        self.assertEqual(rc, -signal.SIGTERM)
+        self.assertEqual(termios.tcgetattr(p.slave), p.before)
+
+    def test_termination_guard_registers_sigquit_and_preserves_caller_handler(self):
+        # Verify SIGTERM/SIGHUP/SIGQUIT registration and custom handler preservation without firing real SIGQUIT.
+        orig = signal.getsignal(signal.SIGTERM)
+        orig_quit = signal.getsignal(signal.SIGQUIT)
+        seen: list[int] = []
+
+        def custom(signum, _frame):
+            seen.append(signum)
+
+        signal.signal(signal.SIGTERM, custom)
+        try:
+            with tui_picker._TerminationGuard():
+                self.assertNotEqual(signal.getsignal(signal.SIGTERM), custom)
+                self.assertNotEqual(signal.getsignal(signal.SIGQUIT), orig_quit)
+                with self.assertRaises(tui_picker._TerminatedSignal) as raised:
+                    signal.getsignal(signal.SIGQUIT)(signal.SIGQUIT, None)
+                self.assertEqual(raised.exception.signum, signal.SIGQUIT)
+            self.assertIs(signal.getsignal(signal.SIGTERM), custom)
+            self.assertEqual(signal.getsignal(signal.SIGQUIT), orig_quit)
+            with patch.object(os, "kill", side_effect=lambda _pid, sig: custom(sig, None)):
+                tui_picker._redeliver_signal(signal.SIGTERM)
+            self.assertEqual(seen, [signal.SIGTERM])
+        finally:
+            signal.signal(signal.SIGTERM, orig)
+            signal.signal(signal.SIGQUIT, orig_quit)
+
+    def test_pty_tiny_pane_multiline_paste_editing_split_escape_and_zwj(self):
+        zwj_rows = [
+            *SAMPLE_ROWS,
+            {
+                "key": "dev",
+                "wide_summary": "👨\u200d💻 Dev Session",
+                "narrow_summary": "👨\u200d💻 Dev",
+                "details": "dev-detail",
+                "search_text": "dev",
+                "plain_label": "👨\u200d💻 Dev Session",
+            },
+        ]
+        cfg = json.dumps({"mode": "static", "rows": zwj_rows, "default_index": 1})
+
+        # 1. CRLF multi-line input (`invalid\r\n2\r\n`) does not inject an extra blank Enter selecting default 1.
+        p1 = PickerPTY(RESIZE_HARNESS, [cfg], columns=39, lines=15)
+        self.addCleanup(p1.close)
+        p1.wait_for("q 取消:")
+        p1.send(b"invalid\r\n2\r\n")
+        p1.finish("SELECTED=beta")
+
+        # 2. Bracketed paste mode is enabled (\x1b[?2004h) and pasted newline does NOT auto-submit.
+        p2 = PickerPTY(RESIZE_HARNESS, [cfg], columns=39, lines=15)
+        self.addCleanup(p2.close)
+        p2.wait_for("q 取消:")
+        self.assertIn(b"\x1b[?2004h", p2.output)
+        p2.send(b"\x1b[200~2\r\n\x1b[201~")
+        p2.drain(0.15)
+        self.assertIsNone(p2.proc.poll())
+        p2.send(b"\r")
+        p2.finish("SELECTED=beta")
+
+        # 3. Ctrl+W word erase, split CSI/SS3 arrow sequences, incomplete CSI aborted by Enter, and Tab/NBSP separator.
+        p3 = PickerPTY(RESIZE_HARNESS, [cfg], columns=39, lines=15)
+        self.addCleanup(p3.close)
+        p3.wait_for("q 取消:")
+        p3.send(b"junk\x17")
+        p3.send(b"\x1b[")
+        time.sleep(0.06)
+        p3.send(b"A\x1bO")
+        time.sleep(0.06)
+        p3.send(b"Bbeta\tdeep\r")
+        p3.finish("SELECTED=beta")
+
+        # 4. Incomplete CSI aborted by Enter, ZWJ emoji search, and grapheme-cluster Backspace.
+        p4 = PickerPTY(RESIZE_HARNESS, [cfg], columns=39, lines=15)
+        self.addCleanup(p4.close)
+        p4.wait_for("q 取消:")
+        p4.send("👨\u200d💻\x7f👨\u200d💻\r".encode("utf-8"))
+        p4.finish("SELECTED=dev")
+
+        p5 = PickerPTY(RESIZE_HARNESS, [cfg], columns=39, lines=15)
+        self.addCleanup(p5.close)
+        p5.wait_for("q 取消:")
+        p5.send(b"\x1b[")
+        time.sleep(0.04)
+        p5.send(b"\r")
+        p5.finish("SELECTED=alpha")
+
+        # 5. Disabled VEOF/VWERASE (\xff) in termios are respected (do not trigger default Ctrl+D / Ctrl+W).
+        disable_cc_harness = (
+            "import sys, termios\n"
+            "a = termios.tcgetattr(0)\n"
+            "a[6][termios.VEOF] = b'\\xff'\n"
+            "if hasattr(termios, 'VWERASE'): a[6][termios.VWERASE] = b'\\xff'\n"
+            "termios.tcsetattr(0, termios.TCSANOW, a)\n"
+        ) + RESIZE_HARNESS
+        p6 = PickerPTY(disable_cc_harness, [cfg], columns=39, lines=15)
+        self.addCleanup(p6.close)
+        p6.before[6][termios.VEOF] = b"\xff"
+        if hasattr(termios, "VWERASE"):
+            p6.before[6][termios.VWERASE] = b"\xff"
+        p6.wait_for("q 取消:")
+        p6.send(b"\x04")
+        p6.drain(0.15)
+        self.assertIsNone(p6.proc.poll())
+        p6.send(b"2\r")
+        p6.finish("SELECTED=beta")
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
+    def test_tmux_fzf_sigterm_exits_alt_screen_and_cleans_up_child(self):
+        cfg = json.dumps({"mode": "static", "rows": _make_detailed_rows(6), "default_index": 1})
+        wrapped_cmd = [
+            "/bin/sh", "-c",
+            'echo SHELL-BEFORE; "$@"; echo PICKER-EXIT-$?; read -r _',
+            "sigterm-fzf", sys.executable, "-c", RESIZE_HARNESS, str(ROOT / "lib"), cfg,
+        ]
+        with _TmuxHarness() as tm:
+            pane = tm.launch_pane(
+                "sigterm-fzf",
+                win_cols=158, win_lines=31,
+                pane_cols=158, pane_lines=31,
+                cmd=wrapped_cmd,
+            )
+            tm.wait_until(pane, lambda s: "detail3-01" in s and "搜索 ›" in s, "fzf on alt screen")
+            self.assertEqual(tm.tmux("display-message", "-pt", pane, "#{alternate_on}"), "1")
+            pane_pid = int(tm.tmux("display-message", "-pt", pane, "#{pane_pid}"))
+            py_pid = int(subprocess.check_output(["pgrep", "-P", str(pane_pid)], text=True).splitlines()[0])
+            os.kill(py_pid, signal.SIGTERM)
+            done = tm.wait_until(pane, lambda s: "PICKER-EXIT-" in s, "caller restored after SIGTERM")
+            self.assertIn("SHELL-BEFORE", done)
+            self.assertEqual(tm.tmux("display-message", "-pt", pane, "#{alternate_on}"), "0")
+
+    @unittest.skipUnless(shutil.which("tmux"), "tmux is not installed")
+    def test_tmux_alternate_screen_off_preserves_main_screen_and_no_stty_updates_preview(self):
+        cfg = json.dumps({"mode": "static", "rows": _make_detailed_rows(6), "default_index": 1})
+        with _TmuxHarness() as tm:
+            # 1. With tmux alternate-screen off, picker must not wipe SHELL-BEFORE via alt-screen clear.
+            wrapped_cmd = [
+                "/bin/sh", "-c",
+                'echo SHELL-BEFORE; "$@"; echo PICKER-EXIT-$?; read -r _',
+                "alt-off", sys.executable, "-c", RESIZE_HARNESS, str(ROOT / "lib"), cfg,
+            ]
+            pane = tm.launch_pane(
+                "alt-off",
+                win_cols=158, win_lines=31,
+                pane_cols=39, pane_lines=15,
+                cmd=["sleep", "300"],
+            )
+            tm.tmux("set-window-option", "-t", pane, "alternate-screen", "off")
+            tm.tmux("respawn-pane", "-k", "-t", pane, *wrapped_cmd)
+            tm.wait_until(pane, lambda s: "q 取消:" in s, "alt-off text mode", join_lines=True)
+            tm.tmux("resize-pane", "-Z", "-t", pane)
+            tm.wait_until(pane, lambda s: "搜索 ›" in s and "detail3-01" in s, "alt-off upgraded fzf")
+            tm.tmux("send-keys", "-t", pane, "C-c")
+            done = tm.wait_until(pane, lambda s: "PICKER-EXIT-130" in s, "alt-off exit")
+            self.assertIn("SHELL-BEFORE", done)
+
+            # 2. Without `stty` on PATH, 6-row static picker (ceiling 18) still upgrades preview on 13->32 zoom.
+            fzf_bin = shutil.which("fzf")
+            assert fzf_bin is not None
+            with tempfile.TemporaryDirectory(prefix="no-stty-", dir="/tmp") as no_stty_dir:
+                os.symlink(fzf_bin, Path(no_stty_dir) / "fzf")
+                no_stty_cmd = [
+                    "/usr/bin/env", f"PATH={no_stty_dir}",
+                    sys.executable, "-c", RESIZE_HARNESS, str(ROOT / "lib"), cfg,
+                ]
+                pane2 = tm.launch_pane(
+                    "no-stty",
+                    win_cols=158, win_lines=32,
+                    pane_cols=70, pane_lines=13,
+                    cmd=no_stty_cmd,
+                )
+                small2 = tm.wait_until(pane2, lambda s: "detail2-01" in s, "no-stty 70x13 start")
+                self.assertNotIn("detail3-01", small2)
+                tm.tmux("resize-pane", "-Z", "-t", pane2)
+                zoomed2 = tm.wait_until(
+                    pane2,
+                    lambda s: "detail3-01" in s and "Row 06" in s,
+                    "no-stty 158x32 zoomed preview",
+                )
+                self.assertEqual(tm.box_height(zoomed2), 18)
+                tm.tmux("send-keys", "-t", pane2, "C-c")
 
 
 if __name__ == "__main__":
