@@ -300,7 +300,12 @@ class TmuxSessionPickTests(unittest.TestCase):
     def test_status_bar_reflow_preserves_pick_but_rearranging_panes_cancels(self) -> None:
         wid, panes, sids, fd = self.start_mixed_window()
         self.send(fd, b"\x00Y")
-        self.assertTrue(self.wait_until(lambda: self.window_opt(wid, "@aipane-session-valid-count") == "3"))
+        self.assertTrue(
+            self.wait_until(
+                lambda: self.key_table() == "session-pick"
+                and self.window_opt(wid, "@aipane-session-valid-count") == "3"
+            )
+        )
         self.send(fd, b"1")
         self.assertTrue(self.wait_until(lambda: self.window_opt(wid, "@aipane-session-draft-count") == "1"))
 
@@ -312,10 +317,23 @@ class TmuxSessionPickTests(unittest.TestCase):
         self.send(fd, b"\r")
         self.assertTrue(self.wait_until(lambda: self.paste_buffer() == f"dsh:{sids[panes[0]]}"))
 
+        # Wait for commit teardown to finish before re-entering so the next wait
+        # cannot observe stale @aipane-session-valid-count from the prior pick.
+        self.assertTrue(
+            self.wait_until(
+                lambda: self.key_table() == "root"
+                and self.window_opt(wid, "@aipane-session-draft") == ""
+                and self.window_opt(wid, "@aipane-session-valid-count") == ""
+            )
+        )
         # The same panes in a deliberately different layout must still end a pick.
-        self.assertTrue(self.wait_until(lambda: self.key_table() == "root"))
         self.send(fd, b"\x00Y")
-        self.assertTrue(self.wait_until(lambda: self.window_opt(wid, "@aipane-session-valid-count") == "3"))
+        self.assertTrue(
+            self.wait_until(
+                lambda: self.key_table() == "session-pick"
+                and self.window_opt(wid, "@aipane-session-valid-count") == "3"
+            )
+        )
         self.tmux("select-layout", "-t", wid, "even-horizontal")
         self.assertTrue(self.wait_until(lambda: self.key_table() == "root" and not self.window_opt(wid, "@aipane-session-draft-count")))
 
@@ -378,7 +396,12 @@ class TmuxSessionPickTests(unittest.TestCase):
 
         # Cancel with q -> live synchronize-panes broadcast remains untouched.
         self.send(fd, b"q")
-        self.assertTrue(self.wait_until(lambda: self.key_table() == "root"))
+        self.assertTrue(
+            self.wait_until(
+                lambda: self.key_table() == "root"
+                and self.window_opt(wid, "@aipane-session-draft") == ""
+            )
+        )
         sync_out = self.tmux("list-panes", "-t", wid, "-F", "#{pane_id} #{pane_synchronized}").stdout
         sync_map = {line.split()[0]: int(line.split()[1]) for line in sync_out.splitlines() if line.strip()}
         self.assertEqual(sync_map[p1], 1)
@@ -404,7 +427,13 @@ class TmuxSessionPickTests(unittest.TestCase):
 
         # Cancel client 1, zoom, enter again, then split-window -> must clean up WITHOUT re-zooming over the new split.
         self.send(fd1, b"q")
-        self.assertTrue(self.wait_until(lambda: all(t == "root" for t in self.key_tables())))
+        self.assertTrue(
+            self.wait_until(
+                lambda: all(t == "root" for t in self.key_tables())
+                and self.window_opt(wid, "@aipane-session-draft") == ""
+                and self.window_opt(wid, "@aipane-session-valid-count") == ""
+            )
+        )
         self.tmux("resize-pane", "-Z", "-t", wid)
         self.assertTrue(self.is_zoomed(wid))
         self.send(fd1, b"\x00Y")
@@ -490,7 +519,12 @@ class TmuxSessionPickTests(unittest.TestCase):
         time.sleep(0.15)
         self.assertEqual(self.window_opt(wid, "@aipane-session-draft-count"), "0")
         self.send(fd, b"q")
-        self.assertTrue(self.wait_until(lambda: self.key_table() == "root"))
+        self.assertTrue(
+            self.wait_until(
+                lambda: self.key_table() == "root"
+                and self.window_opt(wid, "@aipane-session-draft") == ""
+            )
+        )
 
 
 if __name__ == "__main__":
