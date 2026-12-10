@@ -865,6 +865,9 @@ class _TmuxHarness:
             "-x", str(win_cols), "-y", str(win_lines), "sleep", "300",
         )
         self.tmux("set-option", "-g", "status", "off")
+        # Keep the server alive when a test's last pane exits; otherwise the next
+        # new-session can reach the exiting server and fail.
+        self.tmux("set-option", "-s", "exit-empty", "off")
         target = p0
         if pane_cols is not None and pane_cols < win_cols:
             target = self.tmux(

@@ -72,12 +72,23 @@ class TmuxStatusAutohideTests(unittest.TestCase):
                 except OSError:
                     pass
             self.child_pid = None
+        server_pid = self.tmux("display-message", "-p", "#{pid}", check=False).stdout.strip()
         subprocess.run(
             ["tmux", "-L", self.socket, "kill-server"],
             check=False,
             capture_output=True,
             env=self.env,
         )
+        # kill-server returns before the server process is gone. A new-session
+        # sent to the dying server fails with "server exited unexpectedly".
+        if server_pid.isdigit():
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(int(server_pid), 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.02)
 
     def tearDown(self) -> None:
         self.stop_client_and_server()

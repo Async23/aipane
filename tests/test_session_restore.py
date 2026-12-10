@@ -1092,7 +1092,14 @@ class SessionRestoreTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        env = os.environ.copy()
+        # Launch overrides from the developer's shell (e.g. AIPANE_PI_LAUNCH_CMD)
+        # would change the expected restore commands.
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if not (key.startswith("AIPANE_") and key.endswith("_LAUNCH_CMD"))
+            and key != "AIPANE_AGY_ROUTE"
+        }
         env.update(
             {
                 "AIPANE_STATE_DIR": str(state_dir),
