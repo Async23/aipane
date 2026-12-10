@@ -1463,7 +1463,7 @@ def cmd_upsert_zone(args: argparse.Namespace) -> None:
       backgroundColor: "transparent",
       strokeWidth: 1.2,
       strokeStyle: "dashed",
-      roundness: {{ type: 3 }},
+      roundness: SPEC.frameRoundness === undefined ? null : SPEC.frameRoundness,
       opacity: 85,
       boundElements: [],
     }});

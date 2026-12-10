@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -113,6 +116,92 @@ class ObsidianExcalidrawHelperTests(unittest.TestCase):
             with Image.open(png) as out:
                 self.assertEqual(out.mode, "RGB")
                 self.assertEqual(out.getpixel((0, 0)), (0xFA, 0xF4, 0xED))
+
+    def test_upsert_zone_frame_defaults_to_sharp_corners_and_nodes_stay_rounded(self) -> None:
+        parser = MOD.build_parser()
+
+        def capture_js(spec: dict) -> str:
+            ns = parser.parse_args(
+                [
+                    "upsert-zone",
+                    "--vault",
+                    "Demo",
+                    "--path",
+                    "Excalidraw/a.excalidraw.md",
+                    "--spec",
+                    json.dumps(spec),
+                ]
+            )
+            captured: list[str] = []
+
+            def fake_eval(vault: str, js_code: str, timeout: int = 45):
+                captured.append(js_code)
+                return {"ok": True}
+
+            with (
+                mock.patch.object(MOD, "ensure_open_live", return_value=("v1", "live:1")),
+                mock.patch.object(MOD, "run_eval_js", side_effect=fake_eval),
+                mock.patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                MOD.cmd_upsert_zone(ns)
+            self.assertEqual(len(captured), 1)
+            return captured[0]
+
+        base_spec = {
+            "zone": "demoZone",
+            "title": "Demo Zone",
+            "layout": "flow",
+            "nodes": [{"key": "n1", "text": "Node One", "theme": "blue"}],
+            "edges": [],
+        }
+        default_js = capture_js(base_spec)
+        self.assertIn("roundness: SPEC.frameRoundness === undefined ? null : SPEC.frameRoundness", default_js)
+
+        override_js = capture_js({**base_spec, "frameRoundness": {"type": 3}})
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            return
+
+        def run_in_node(js_code: str) -> list[dict]:
+            harness = f"""
+let capturedElements = null;
+const view = {{
+  file: {{ path: "Excalidraw/a.excalidraw.md" }},
+  dirty: false,
+  excalidrawAPI: {{ getSceneElements: () => [] }},
+  excalidrawData: {{ textElements: new Map(), elementLinks: new Map() }},
+  updateScene: async (payload) => {{ capturedElements = payload.elements; }},
+  forceSave: async () => {{}},
+}};
+global.app = {{ workspace: {{ getLeavesOfType: () => [{{ view }}] }} }};
+global.ExcalidrawLib = {{
+  getFontString: () => "16px Helvetica",
+  measureText: (text, _font, lineHeight) => ({{
+    width: Math.max(10, String(text).length * 10),
+    height: Math.round(16 * (lineHeight || 1.25)),
+  }}),
+  CaptureUpdateAction: {{ IMMEDIATELY: "IMMEDIATELY" }},
+}};
+Promise.resolve({js_code.strip().rstrip(";")}).then(() => {{
+  process.stdout.write(JSON.stringify(capturedElements));
+}}).catch((err) => {{
+  console.error(err);
+  process.exit(1);
+}});
+"""
+            proc = subprocess.run([node_bin, "-e", harness], capture_output=True, text=True, check=True)
+            return json.loads(proc.stdout)
+
+        default_els = run_in_node(default_js)
+        default_frame = next(e for e in default_els if e.get("customData", {}).get("excalidrawSkill", {}).get("kind") == "frame")
+        default_node = next(e for e in default_els if e.get("customData", {}).get("excalidrawSkill", {}).get("kind") == "rect")
+        self.assertIsNone(default_frame["roundness"])
+        self.assertEqual(default_node["roundness"], {"type": 3})
+
+        override_els = run_in_node(override_js)
+        override_frame = next(e for e in override_els if e.get("customData", {}).get("excalidrawSkill", {}).get("kind") == "frame")
+        self.assertEqual(override_frame["roundness"], {"type": 3})
 
 
 if __name__ == "__main__":
