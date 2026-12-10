@@ -4,18 +4,148 @@ on:
   push:
     branches: [master]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      run_macos:
+        description: "Run the full macOS suite"
+        type: boolean
+        default: true
+      macos_runner:
+        description: "macOS runner label (arm64 default; Intel for architecture diagnosis)"
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-26-intel
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
+  changes:
+    name: Detect Changed Scope
+    runs-on: ubuntu-latest
+    outputs:
+      run_macos: ${{ steps.filter.outputs.run_macos }}
+      macos_runner: ${{ steps.filter.outputs.macos_runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Classify whether full macOS suite is needed
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          INPUT_RUN_MACOS: ${{ inputs.run_macos }}
+          INPUT_MACOS_RUNNER: ${{ inputs.macos_runner }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          import sys
+
+          event = os.environ.get("EVENT_NAME", "")
+          output_path = os.environ["GITHUB_OUTPUT"]
+          allowed_runners = {"macos-latest", "macos-26-intel"}
+          skill_doc_re = re.compile(r"^skills/[^/]+/(SKILL\.md|references/.+)$")
+
+          def is_portable_or_docs(path: str) -> bool:
+              if path in {
+                  "README.md",
+                  "README_CN.md",
+                  "LICENSE",
+                  "CHANGELOG.md",
+                  "skills/README.md",
+              }:
+                  return True
+              if path.startswith("docs/") or skill_doc_re.fullmatch(path):
+                  return True
+              if path.startswith("skills/aipane-cold-critique/") or path == "tests/test_skills_cold_critique.py":
+                  return True
+              if path.startswith("skills/aipane-agent-upgrade/") or path == "tests/test_skills_agent_upgrade.py":
+                  return True
+              if path.startswith("skills/aipane-excalidraw/") or path == "tests/test_skills_excalidraw.py":
+                  return True
+              if (
+                  path in {
+                      "skills/aipane-image-annotate/scripts/annotate.py",
+                      "skills/aipane-image-annotate/scripts/locate.py",
+                      "skills/aipane-image-annotate/scripts/render.py",
+                      "tests/test_skills_image_annotate.py",
+                  }
+                  or path.startswith("skills/aipane-image-annotate/tests/")
+              ):
+                  return True
+              return False
+
+          def write_outputs(run_macos: bool, runner: str, reason: str) -> None:
+              val = "true" if run_macos else "false"
+              print(f"run_macos={val} macos_runner={runner} ({reason})")
+              with open(output_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"run_macos={val}\n")
+                  fh.write(f"macos_runner={runner}\n")
+
+          if event == "workflow_dispatch":
+              req_run = os.environ.get("INPUT_RUN_MACOS", "true").strip().lower() != "false"
+              req_runner = os.environ.get("INPUT_MACOS_RUNNER", "macos-latest").strip()
+              runner = req_runner if req_runner in allowed_runners else "macos-latest"
+              write_outputs(req_run, runner, "manual workflow_dispatch")
+              sys.exit(0)
+
+          runner = "macos-latest"
+          diff_args = None
+          if event == "pull_request":
+              base = os.environ.get("PR_BASE", "").strip()
+              head = os.environ.get("PR_HEAD", "").strip()
+              if base and head:
+                  diff_args = ["git", "diff", "--no-renames", "--name-only", "-z", f"{base}...{head}"]
+          elif event == "push":
+              before = os.environ.get("PUSH_BEFORE", "").strip()
+              after = os.environ.get("PUSH_AFTER", "").strip()
+              if before and after and set(before) != {"0"}:
+                  check = subprocess.run(
+                      ["git", "cat-file", "-e", f"{before}^{{commit}}"],
+                      capture_output=True,
+                  )
+                  if check.returncode == 0:
+                      diff_args = ["git", "diff", "--no-renames", "--name-only", "-z", before, after]
+
+          if diff_args is None:
+              write_outputs(True, runner, f"fail-closed: unable to resolve diff range for {event}")
+              sys.exit(0)
+
+          res = subprocess.run(diff_args, capture_output=True)
+          if res.returncode != 0:
+              write_outputs(True, runner, f"fail-closed: git diff exited {res.returncode}")
+              sys.exit(0)
+
+          files = [p for p in res.stdout.decode("utf-8", errors="surrogateescape").split("\0") if p]
+          if not files:
+              write_outputs(True, runner, "fail-closed: empty diff")
+              sys.exit(0)
+
+          mac_triggers = [p for p in files if not is_portable_or_docs(p)]
+          print(f"Changed files ({len(files)}): {files}")
+          if mac_triggers:
+              write_outputs(True, runner, f"macOS-relevant paths: {mac_triggers[:10]}")
+          else:
+              write_outputs(False, runner, "docs or vetted cross-platform skill changes only")
+          PY
+
   test-macos:
     name: macOS (Full Suite)
-    runs-on: macos-latest
+    needs: changes
+    if: needs.changes.outputs.run_macos == 'true'
+    runs-on: ${{ needs.changes.outputs.macos_runner }}
+    concurrency:
+      group: ci-macos-${{ github.ref }}-${{ needs.changes.outputs.macos_runner }}-${{ needs.changes.outputs.run_macos }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     env:
       TERM: xterm-256color
       PYTHONDONTWRITEBYTECODE: "1"
@@ -42,7 +172,7 @@ jobs:
         run: |
           zsh -n init.zsh aipane.zsh cmd/*.zsh lib/*.zsh tests/*.zsh
           sh -n install.sh bin/aipane-cleanup bin/aipane-claude-activity bin/rod-cleanup bin/tmux-colour-palette bin/tmux-rename-window-popup bin/tmux-window-jump tests/*.sh
-          python3 -m py_compile lib/*.py scripts/generate-media.py skills/aipane-agent-upgrade/scripts/inventory.py skills/aipane-image-annotate/scripts/annotate.py skills/aipane-image-annotate/scripts/intake.py skills/aipane-image-annotate/scripts/locate.py skills/aipane-image-annotate/scripts/render.py skills/aipane-excalidraw/scripts/obsidian_excalidraw.py
+          python3 -m py_compile lib/*.py scripts/generate-media.py skills/*/scripts/*.py
 
       - name: Smoke test init.zsh entrypoint
         run: |
@@ -72,11 +202,7 @@ jobs:
 
       - name: Run full Python unit, integration & live-tmux suites
         run: |
-          python3 -m unittest discover -s tests -p 'test_*.py' -v
-          python3 -m unittest discover -s skills/aipane-cold-critique/tests -p 'test_*.py' -v
-          python3 -m unittest discover -s skills/aipane-agent-upgrade/tests -p 'test_*.py' -v
-          python3 -m unittest discover -s skills/aipane-image-annotate/tests -p 'test_*.py' -v
-          python3 -m unittest discover -s skills/aipane-excalidraw/tests -p 'test_*.py' -v
+          python3 -m unittest discover -s tests -p 'test_*.py' -v --durations=25
 
       - name: Run image-annotate Pillow pixel tests
         env:
@@ -86,11 +212,14 @@ jobs:
           trap 'rm -rf "$VENV_DIR"' EXIT
           python3 -m venv "$VENV_DIR"
           "$VENV_DIR/bin/python" -m pip install --quiet pillow
-          "$VENV_DIR/bin/python" -m unittest discover -s skills/aipane-image-annotate/tests -p 'test_*.py' -v
+          "$VENV_DIR/bin/python" -m unittest discover -s skills/aipane-image-annotate/tests -p 'test_*.py' -v --durations=10
 
   test-linux:
     name: Linux (Cross-Platform Core & Skills)
     runs-on: ubuntu-latest
+    concurrency:
+      group: ci-linux-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     env:
       TERM: xterm-256color
       PYTHONDONTWRITEBYTECODE: "1"
@@ -116,7 +245,7 @@ jobs:
         run: |
           zsh -n init.zsh aipane.zsh cmd/*.zsh lib/*.zsh tests/*.zsh
           sh -n install.sh bin/aipane-cleanup bin/aipane-claude-activity bin/rod-cleanup bin/tmux-colour-palette bin/tmux-rename-window-popup bin/tmux-window-jump tests/*.sh
-          python3 -m py_compile lib/*.py scripts/generate-media.py skills/aipane-agent-upgrade/scripts/inventory.py skills/aipane-image-annotate/scripts/annotate.py skills/aipane-image-annotate/scripts/intake.py skills/aipane-image-annotate/scripts/locate.py skills/aipane-image-annotate/scripts/render.py skills/aipane-excalidraw/scripts/obsidian_excalidraw.py
+          python3 -m py_compile lib/*.py scripts/generate-media.py skills/*/scripts/*.py
 
       - name: Smoke test init.zsh & portable zsh contracts
         run: |
@@ -138,14 +267,13 @@ jobs:
           python3 tests/test_recovery_plan.py
           python3 tests/test_recovery_snapshot.py
           python3 tests/test_recovery_state.py
-          python3 tests/test_skills_cold_critique.py
-          python3 tests/test_skills_agent_upgrade.py
-          python3 tests/test_skills_image_annotate.py
-          python3 tests/test_skills_excalidraw.py
-          python3 -m unittest discover -s skills/aipane-cold-critique/tests -p 'test_*.py' -v
-          python3 -m unittest discover -s skills/aipane-agent-upgrade/tests -p 'test_*.py' -v
-          python3 -m unittest discover -s skills/aipane-image-annotate/tests -p 'test_*.py' -v
-          python3 -m unittest discover -s skills/aipane-excalidraw/tests -p 'test_*.py' -v
+          shopt -s nullglob
+          skill_tests=(tests/test_skills_*.py)
+          (( ${#skill_tests[@]} > 0 ))
+          for f in "${skill_tests[@]}"; do
+            echo "==> $f"
+            python3 -m unittest discover -s tests -p "${f##*/}" -v --durations=10
+          done
           node --experimental-strip-types --test tests/pi-session-binding.test.mjs
           node --experimental-strip-types --test tests/test_claude_stop_response_patch.mjs
 
@@ -157,4 +285,4 @@ jobs:
           trap 'rm -rf "$VENV_DIR"' EXIT
           python3 -m venv "$VENV_DIR"
           "$VENV_DIR/bin/python" -m pip install --quiet pillow
-          "$VENV_DIR/bin/python" -m unittest discover -s skills/aipane-image-annotate/tests -p 'test_*.py' -v
+          "$VENV_DIR/bin/python" -m unittest discover -s skills/aipane-image-annotate/tests -p 'test_*.py' -v --durations=10
