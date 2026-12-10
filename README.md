@@ -84,7 +84,7 @@ Add `Cmd` key chords, per-pane input broadcast, multi-line wrapped window tabs w
 | `killmcp [options]` | Clean up stale detached/orphaned MCP helper processes |
 | `killrod [options]` | Force-clean matching Rod/Leakless browser processes and Playwright `chrome-headless-shell` processes |
 | Optional Ghostty + tmux workstation | Cmd↔tmux key bridge, per-pane broadcast, multi-line window list, `Cmd+Opt+P` session picker (not loaded by `init.zsh`) |
-| `skills/` (`aipane-*`) | 12 Chinese Agent Skills covering workstation companions (`aipane-sessions`, `aipane-agent-upgrade`) and 10 standalone workflow skills (residue audit, cold critique, first-principles, README governance, writing, Obsidian CLI, skill craft, ER diagram, lossless image annotation, incremental Excalidraw) |
+| `skills/` (`aipane-*`) | 13 Chinese Agent Skills covering workstation companions (`aipane-sessions`, `aipane-agent-upgrade`, `aipane-agy-theme`) and 10 standalone workflow skills (residue audit, cold critique, first-principles, README governance, writing, Obsidian CLI, skill craft, ER diagram, lossless image annotation, incremental Excalidraw) |
 
 > [!WARNING]
 > By default, several `ai` launchers (`c`, `x`, `g`, `k`) pass unattended flags (`--dangerously-skip-permissions`, `--yolo`, `--always-approve`, `--auto`), and `kill*` commands terminate matching processes. To keep standard interactive approval prompts enabled, add the safe-mode overrides under [Optional Configuration](#optional-configuration) before `source ~/.aipane/init.zsh`, and run `killmcp --dry-run` / `killrod --dry-run` first when in doubt.
@@ -291,7 +291,7 @@ Cleanup actions are logged to `~/logs/aipane-cleanup.log`. Age defaults can be o
 
 ## Agent Skills
 
-`skills/` ships 12 Chinese Agent Skills under the unified `aipane-*` namespace. Except for the 2 workstation companion skills (`aipane-sessions` and `aipane-agent-upgrade`), the other 10 workflow skills have no dependency on the zsh/tmux/Ghostty workstation and can be installed standalone:
+`skills/` ships 13 Chinese Agent Skills under the unified `aipane-*` namespace. Except for the 3 workstation companion skills (`aipane-sessions`, `aipane-agent-upgrade`, and `aipane-agy-theme`), the other 10 workflow skills have no dependency on the zsh/tmux/Ghostty workstation and can be installed standalone:
 
 ```bash
 # Install all skills via the skills CLI
