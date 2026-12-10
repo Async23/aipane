@@ -25,7 +25,7 @@
 
 ### 1. 仅安装独立 Agent Skills（跨系统即装即用，无需 zsh / tmux）
 
-将 8 个可独立安装的通用工作流技能（`aipane-cold-critique`、`aipane-semantic-residue-review`、`aipane-first-principles`、`aipane-readme-governance` 等）直接装入 Claude Code、Codex、Cursor 或 Antigravity：
+将 9 个可独立安装的通用工作流技能（`aipane-cold-critique`、`aipane-semantic-residue-review`、`aipane-first-principles`、`aipane-readme-governance` 等）直接装入 Claude Code、Codex、Cursor 或 Antigravity：
 
 ```bash
 npx skills add Async23/aipane
@@ -72,7 +72,7 @@ ai cxp --layout main-left         # 一键切分三窗格：Claude Code + Codex 
 
 - **基于运行时证据的活动态判定（[`lib/agent_activity.py`](lib/agent_activity.py)、[`integrations/`](integrations/README.md)）**：面向 8 个异构 CLI 将 tmux 快速展示标记与权威运行态证据解耦，对外统一输出 `busy` / `idle` / `unknown`，仅在显式修复路径下物化新投影。
 - **可验证的重启契约与原子发布回滚（[`lib/recovery_plan.py`](lib/recovery_plan.py)、[`docs/recovery-runtime.md`](docs/recovery-runtime.md)）**：将破坏性窗格重启封装为带 SHA-256 摘要与窗格守卫的 version 2 计划；执行器先原子落盘恢复意图再替换窗格，强制校验单写者会话唯一性，并配套只读运行副本的测试门禁与 `current` / `previous` 原子回滚（`bin/aipane-release`）。
-- **零索引跨工具会话检索与独立 Skills（[`bin/aipane-sessions`](bin/aipane-sessions)、[`skills/`](skills/README.md)）**：不常驻索引进程即可统一查询 8 个编程 Agent 的本地会话历史，并附带 8 个可独立安装的通用工作流 Skill。
+- **零索引跨工具会话检索与独立 Skills（[`bin/aipane-sessions`](bin/aipane-sessions)、[`skills/`](skills/README.md)）**：不常驻索引进程即可统一查询 8 个编程 Agent 的本地会话历史，并附带 9 个可独立安装的通用工作流 Skill。
 - **契约测试与隔离 tmux 实机验证（[`tests/`](tests/)）**：覆盖活动态契约、重启计划校验、重试与 pending 意图状态机、发布回滚与独立 tmux 服务实测的 Python / Shell / Node 自动化测试套件。
 
 ## 功能
@@ -84,7 +84,7 @@ ai cxp --layout main-left         # 一键切分三窗格：Claude Code + Codex 
 | `killmcp [options]` | 清理过期、已分离或孤立的 MCP 辅助进程 |
 | `killrod [options]` | 强制清理匹配的 Rod/Leakless 浏览器进程和 Playwright `chrome-headless-shell` 进程 |
 | 可选 Ghostty + tmux 工作台 | Cmd↔tmux 键位桥、pane 级广播、窗口标签多行、`Cmd+Opt+P` 会话拾取器（**不会**被 `init.zsh` 加载） |
-| `skills/`（`aipane-*`） | 10 个中文 Agent Skills：含 2 个工作台配套技能（`aipane-sessions`、`aipane-agent-upgrade`）与 8 个可独立复用的通用工作流技能（代码残留审计、零前情冷审、第一性原理、README 治理、公开长文改写、Obsidian CLI、Skill 编写评审、精简 ER 图） |
+| `skills/`（`aipane-*`） | 11 个中文 Agent Skills：含 2 个工作台配套技能（`aipane-sessions`、`aipane-agent-upgrade`）与 9 个可独立复用的通用工作流技能（代码残留审计、零前情冷审、第一性原理、README 治理、公开长文改写、Obsidian CLI、Skill 编写评审、精简 ER 图、原图无损标注） |
 
 > [!WARNING]
 > 默认配置下，部分 `ai` 启动器（`c`、`x`、`g`、`k`）会附加免确认参数（`--dangerously-skip-permissions`、`--yolo`、`--always-approve`、`--auto`），清理命令会终止匹配进程。若希望保留各工具默认的交互式权限确认，请在 `source ~/.aipane/init.zsh` 前粘贴下方 [可选配置](#可选配置) 中的安全模式覆盖项；不确定清理范围时先执行 `killmcp --dry-run` / `killrod --dry-run`。
@@ -283,7 +283,7 @@ killrod --dry-run
 
 ## Agent Skills
 
-`skills/` 提供 10 个统一以 `aipane-*` 命名的中文 Agent Skills。除 2 个工作台配套技能（`aipane-sessions`、`aipane-agent-upgrade`）外，其余 8 个通用工作流技能均不依赖终端工作台，可按需独立安装：
+`skills/` 提供 11 个统一以 `aipane-*` 命名的中文 Agent Skills。除 2 个工作台配套技能（`aipane-sessions`、`aipane-agent-upgrade`）外，其余 9 个通用工作流技能均不依赖终端工作台，可按需独立安装：
 
 ```bash
 # 通过 skills CLI 安装全部技能
