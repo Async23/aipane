@@ -42,7 +42,7 @@ jobs:
         run: |
           zsh -n init.zsh aipane.zsh cmd/*.zsh lib/*.zsh tests/*.zsh
           sh -n install.sh bin/aipane-cleanup bin/aipane-claude-activity bin/rod-cleanup bin/tmux-colour-palette bin/tmux-rename-window-popup bin/tmux-window-jump tests/*.sh
-          python3 -m py_compile lib/*.py scripts/generate-media.py skills/aipane-agent-upgrade/scripts/inventory.py skills/aipane-image-annotate/scripts/annotate.py skills/aipane-image-annotate/scripts/intake.py skills/aipane-image-annotate/scripts/locate.py skills/aipane-image-annotate/scripts/render.py
+          python3 -m py_compile lib/*.py scripts/generate-media.py skills/aipane-agent-upgrade/scripts/inventory.py skills/aipane-image-annotate/scripts/annotate.py skills/aipane-image-annotate/scripts/intake.py skills/aipane-image-annotate/scripts/locate.py skills/aipane-image-annotate/scripts/render.py skills/aipane-excalidraw/scripts/obsidian_excalidraw.py
 
       - name: Smoke test init.zsh entrypoint
         run: |
@@ -76,6 +76,7 @@ jobs:
           python3 -m unittest discover -s skills/aipane-cold-critique/tests -p 'test_*.py' -v
           python3 -m unittest discover -s skills/aipane-agent-upgrade/tests -p 'test_*.py' -v
           python3 -m unittest discover -s skills/aipane-image-annotate/tests -p 'test_*.py' -v
+          python3 -m unittest discover -s skills/aipane-excalidraw/tests -p 'test_*.py' -v
 
       - name: Run image-annotate Pillow pixel tests
         env:
@@ -115,7 +116,7 @@ jobs:
         run: |
           zsh -n init.zsh aipane.zsh cmd/*.zsh lib/*.zsh tests/*.zsh
           sh -n install.sh bin/aipane-cleanup bin/aipane-claude-activity bin/rod-cleanup bin/tmux-colour-palette bin/tmux-rename-window-popup bin/tmux-window-jump tests/*.sh
-          python3 -m py_compile lib/*.py scripts/generate-media.py skills/aipane-agent-upgrade/scripts/inventory.py skills/aipane-image-annotate/scripts/annotate.py skills/aipane-image-annotate/scripts/intake.py skills/aipane-image-annotate/scripts/locate.py skills/aipane-image-annotate/scripts/render.py
+          python3 -m py_compile lib/*.py scripts/generate-media.py skills/aipane-agent-upgrade/scripts/inventory.py skills/aipane-image-annotate/scripts/annotate.py skills/aipane-image-annotate/scripts/intake.py skills/aipane-image-annotate/scripts/locate.py skills/aipane-image-annotate/scripts/render.py skills/aipane-excalidraw/scripts/obsidian_excalidraw.py
 
       - name: Smoke test init.zsh & portable zsh contracts
         run: |
@@ -140,9 +141,11 @@ jobs:
           python3 tests/test_skills_cold_critique.py
           python3 tests/test_skills_agent_upgrade.py
           python3 tests/test_skills_image_annotate.py
+          python3 tests/test_skills_excalidraw.py
           python3 -m unittest discover -s skills/aipane-cold-critique/tests -p 'test_*.py' -v
           python3 -m unittest discover -s skills/aipane-agent-upgrade/tests -p 'test_*.py' -v
           python3 -m unittest discover -s skills/aipane-image-annotate/tests -p 'test_*.py' -v
+          python3 -m unittest discover -s skills/aipane-excalidraw/tests -p 'test_*.py' -v
           node --experimental-strip-types --test tests/pi-session-binding.test.mjs
           node --experimental-strip-types --test tests/test_claude_stop_response_patch.mjs
 

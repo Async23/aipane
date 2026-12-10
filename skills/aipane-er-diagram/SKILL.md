@@ -1,6 +1,6 @@
 ---
 name: aipane-er-diagram
-description: 按真实代码或表结构绘制精简 ER 图：只画实体与基数（数量对应关系）、省略字段，手写 SVG 布局渲染 PNG 并读回自检，附基数速查表与 Mermaid 文本版。用户要求“画 ER 图 / 实体关系图”“梳理核心对象关系”“只看数量对应 / 基数”时使用；Excalidraw 或 Obsidian 画布格式走 excalidraw-skill。
+description: 按真实代码或表结构绘制精简 ER 图：只画实体与基数（数量对应关系）、省略字段，手写 SVG 布局渲染 PNG 并读回自检，附基数速查表与 Mermaid 文本版。用户要求“画 ER 图 / 实体关系图”“梳理核心对象关系”“只看数量对应 / 基数”时使用；Excalidraw 或 Obsidian 画布格式走 aipane-excalidraw。
 ---
 
 # 精简 ER 图（实体 + 基数）交付契约
@@ -59,5 +59,5 @@ description: 按真实代码或表结构绘制精简 ER 图：只画实体与基
 
 ## 边界
 
-- 产出独立 SVG / PNG（+ Mermaid 文本），不是 `.excalidraw`；用户点名 Excalidraw 或 Obsidian 画布时走 `excalidraw-skill`。
+- 产出独立 SVG / PNG（+ Mermaid 文本），不是 `.excalidraw`；用户点名 Excalidraw 或 Obsidian 画布时走 `aipane-excalidraw`。
 - 进入开源仓库的样例与引用必须先脱敏：去除内部表名、接口路径、字段名、组织名、客户与个案信息，只保留行业通用域概念。

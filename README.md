@@ -25,7 +25,7 @@ Pick only the layer you want—nothing touches your `~/.tmux.conf` or Ghostty co
 
 ### 1. Standalone Agent Skills (Any OS, zero shell/tmux setup)
 
-Install the 9 standalone Chinese workflow skills (`aipane-cold-critique`, `aipane-semantic-residue-review`, `aipane-first-principles`, `aipane-readme-governance`, etc.) into Claude Code, Codex, Cursor, or Antigravity:
+Install the 10 standalone Chinese workflow skills (`aipane-cold-critique`, `aipane-semantic-residue-review`, `aipane-first-principles`, `aipane-readme-governance`, etc.) into Claude Code, Codex, Cursor, or Antigravity:
 
 ```bash
 npx skills add Async23/aipane
@@ -72,7 +72,7 @@ Add `Cmd` key chords, per-pane input broadcast, multi-line wrapped window tabs w
 
 - **Evidence-backed activity state ([`lib/agent_activity.py`](lib/agent_activity.py), [`integrations/`](integrations/README.md))**: separates fast tmux UI markers from authoritative runtime evidence across 8 heterogeneous CLIs (`busy` / `idle` / `unknown`), updating projections only on explicit reconcile/repair paths.
 - **Crash-safe restart & single-writer guards ([`lib/recovery_plan.py`](lib/recovery_plan.py), [`docs/recovery-runtime.md`](docs/recovery-runtime.md))**: seals destructive pane restarts into versioned, digest-protected plans, persists recovery intent before pane replacement, enforces pane/socket guards and single-writer session uniqueness, and supports immutable runtime releases with atomic `current`/`previous` rollback (`bin/aipane-release`).
-- **Zero-index cross-agent session CLI & standalone Skills ([`bin/aipane-sessions`](bin/aipane-sessions), [`skills/`](skills/README.md))**: queries local transcripts across all 8 coding agents without a background indexer, paired with 9 standalone Chinese workflow skills installable via `npx skills add`.
+- **Zero-index cross-agent session CLI & standalone Skills ([`bin/aipane-sessions`](bin/aipane-sessions), [`skills/`](skills/README.md))**: queries local transcripts across all 8 coding agents without a background indexer, paired with 10 standalone Chinese workflow skills installable via `npx skills add`.
 - **Contract & live-tmux verification ([`tests/`](tests/))**: automated Python, shell, and Node test suites covering activity contracts, sealed recovery plans, retry/pending-intent state machines, release rollback, and live isolated tmux sessions.
 
 ## Features
@@ -84,7 +84,7 @@ Add `Cmd` key chords, per-pane input broadcast, multi-line wrapped window tabs w
 | `killmcp [options]` | Clean up stale detached/orphaned MCP helper processes |
 | `killrod [options]` | Force-clean matching Rod/Leakless browser processes and Playwright `chrome-headless-shell` processes |
 | Optional Ghostty + tmux workstation | Cmd↔tmux key bridge, per-pane broadcast, multi-line window list, `Cmd+Opt+P` session picker (not loaded by `init.zsh`) |
-| `skills/` (`aipane-*`) | 11 Chinese Agent Skills covering workstation companions (`aipane-sessions`, `aipane-agent-upgrade`) and 9 standalone workflow skills (residue audit, cold critique, first-principles, README governance, writing, Obsidian CLI, skill craft, ER diagram, lossless image annotation) |
+| `skills/` (`aipane-*`) | 12 Chinese Agent Skills covering workstation companions (`aipane-sessions`, `aipane-agent-upgrade`) and 10 standalone workflow skills (residue audit, cold critique, first-principles, README governance, writing, Obsidian CLI, skill craft, ER diagram, lossless image annotation, incremental Excalidraw) |
 
 > [!WARNING]
 > By default, several `ai` launchers (`c`, `x`, `g`, `k`) pass unattended flags (`--dangerously-skip-permissions`, `--yolo`, `--always-approve`, `--auto`), and `kill*` commands terminate matching processes. To keep standard interactive approval prompts enabled, add the safe-mode overrides under [Optional Configuration](#optional-configuration) before `source ~/.aipane/init.zsh`, and run `killmcp --dry-run` / `killrod --dry-run` first when in doubt.
@@ -291,7 +291,7 @@ Cleanup actions are logged to `~/logs/aipane-cleanup.log`. Age defaults can be o
 
 ## Agent Skills
 
-`skills/` ships 11 Chinese Agent Skills under the unified `aipane-*` namespace. Except for the 2 workstation companion skills (`aipane-sessions` and `aipane-agent-upgrade`), the other 9 workflow skills have no dependency on the zsh/tmux/Ghostty workstation and can be installed standalone:
+`skills/` ships 12 Chinese Agent Skills under the unified `aipane-*` namespace. Except for the 2 workstation companion skills (`aipane-sessions` and `aipane-agent-upgrade`), the other 10 workflow skills have no dependency on the zsh/tmux/Ghostty workstation and can be installed standalone:
 
 ```bash
 # Install all skills via the skills CLI
