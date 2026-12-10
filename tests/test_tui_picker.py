@@ -1166,6 +1166,8 @@ class TuiPickerPTYTests(unittest.TestCase):
 
             # Zoom split 52x15 -> 158x31: box expands to 19 lines matching direct launch.
             tm.tmux("resize-pane", "-Z", "-t", pane)
+            # The border label changes before fzf finishes reload-sync, so wait for
+            # the wide rows and header too, not just the new label.
             zoomed = tm.wait_until(
                 pane,
                 lambda s: (
@@ -1173,6 +1175,8 @@ class TuiPickerPTYTests(unittest.TestCase):
                     and "Choose an entry (v1)" in s
                     and "Row 06" in s
                     and "Enter 启动" in s
+                    and "WIDE-COL" in s
+                    and "WideMeta" in s
                 ),
                 "zoomed 158x31 dynamic picker",
             )
@@ -1235,7 +1239,12 @@ class TuiPickerPTYTests(unittest.TestCase):
             tm.tmux("resize-pane", "-Z", "-t", pane)
             zoomed = tm.wait_until(
                 pane,
-                lambda s: "detail3-01" in s and "Choose an entry (v1)" in s and "Row 12" in s,
+                lambda s: (
+                    "detail3-01" in s
+                    and "Choose an entry (v1)" in s
+                    and "Row 12" in s
+                    and "WIDE-COL" in s
+                ),
                 "zoomed 158x31 static picker",
             )
             self.assertGreater(tm.box_height(zoomed), 12)
