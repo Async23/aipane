@@ -2093,20 +2093,26 @@ class AgentActivity:
                 decision.waiting is not None
                 and pane.waiting_marker != desired_waiting
             )
-            if marker_changed or waiting_changed or repeated_busy:
-                self._wake_best_effort()
+            should_wake = marker_changed or waiting_changed or repeated_busy
             result = ActivityReportResult(
                 state=decision.state,
                 accepted=True,
                 changed=changed,
             )
         if result.accepted and isinstance(adapter, TmuxActivityAdapter):
-            self._sync_identity_from_report(
-                pane,
-                normalized,
-                owner=owner,
-                event_name=str(event_name) if isinstance(event_name, str) else "",
-            )
+            try:
+                self._sync_identity_from_report(
+                    pane,
+                    normalized,
+                    owner=owner,
+                    event_name=str(event_name) if isinstance(event_name, str) else "",
+                    refresh=not should_wake,
+                    lock_timeout=0.35,
+                )
+            except Exception:
+                pass
+        if should_wake:
+            self._wake_best_effort()
         return result
 
     def _sync_identity_from_report(
@@ -2116,6 +2122,8 @@ class AgentActivity:
         *,
         owner: str = "",
         event_name: str = "",
+        refresh: bool = True,
+        lock_timeout: float | None = None,
     ) -> None:
         """Best-effort push of harness/model/effort on accepted lifecycle hooks."""
         if event_name == "SessionEnd":
@@ -2147,6 +2155,7 @@ class AgentActivity:
                     pane.pane_id,
                     environment=self.environment,
                     socket_name=getattr(self.adapter, "socket_name", None),
+                    refresh=refresh,
                 )
             except Exception:
                 return
@@ -2171,15 +2180,19 @@ class AgentActivity:
                     harness = "dsh"
                 elif is_mcode_command(cmd) or _is_mcode_record(pane.record):
                     harness = "mcode"
-            if not harness or harness == "antigravity":
-                # agy publishes directly in bin/aipane-agy from its runtime JSON.
+            if not harness:
                 return
 
             home = Path(self.environment.get("HOME", str(Path.home()))).expanduser()
             mid = disp = eff = src = ""
             sid = str(payload.get("session_id") or payload.get("sessionId") or "").strip()
 
-            if harness == "claude":
+            if harness == "antigravity":
+                rt_obj = payload.get("agy_runtime")
+                if not isinstance(rt_obj, Mapping):
+                    return
+                mid, disp, eff, src = agent_identity.extract_agy_identity(rt_obj)
+            elif harness == "claude":
                 tpath = str(payload.get("transcript_path") or "").strip()
                 mid, disp, eff, src = agent_identity.extract_claude_identity(
                     payload=payload,
@@ -2241,6 +2254,8 @@ class AgentActivity:
                 session_id=sid,
                 environment=self.environment,
                 socket_name=getattr(self.adapter, "socket_name", None),
+                refresh=refresh,
+                lock_timeout=lock_timeout,
             )
         except Exception:
             pass
@@ -2797,6 +2812,7 @@ class AgentActivity:
                     initial.pane_id,
                     environment=self.environment,
                     socket_name=getattr(adapter, "socket_name", None),
+                    refresh=not (cleared and had_display_marker),
                 )
             except Exception:
                 pass

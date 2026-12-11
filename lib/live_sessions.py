@@ -33,7 +33,9 @@ from agent_activity_contract import (
     PANE_IDENTITY_CHIP_OPTION,
     PANE_IDENTITY_OWNER_OPTION,
     PANE_IDENTITY_RECORD_OPTION,
+    PANE_IDENTITY_TONE_OPTION,
 )
+from agent_tones import NEUTRAL_TONE, TONE_CODES
 
 FIELD_SEP = "\x1f"
 UUID_RE = re.compile(
@@ -151,6 +153,7 @@ class RawPane:
     ident_owner: str = ""
     ident_chip: str = ""
     ident_record: str = ""
+    ident_tone: str = ""
 
     @property
     def coord(self) -> str:
@@ -487,6 +490,7 @@ def _pane_format() -> str:
             f"#{{{PANE_IDENTITY_OWNER_OPTION}}}",
             f"#{{{PANE_IDENTITY_CHIP_OPTION}}}",
             f"#{{{PANE_IDENTITY_RECORD_OPTION}}}",
+            f"#{{{PANE_IDENTITY_TONE_OPTION}}}",
             # Keep #{pane_current_path} last: on tmux 3.8+, slow FUSE/cloud-mount
             # cwd lookups exceeding FORMAT_TIME_LIMIT (100ms) truncate trailing tokens.
             "#{pane_current_path}",
@@ -502,12 +506,23 @@ def _safe_int(raw: str, default: int = 0) -> int:
 
 
 def _parse_raw_pane(line: str) -> RawPane | None:
-    fields = line.split(FIELD_SEP, 22)
+    fields = line.split(FIELD_SEP, 23)
     activity = ""
     ident_owner = ""
     ident_chip = ""
     ident_record = ""
-    if len(fields) == 23 and fields[0]:
+    ident_tone = ""
+    if len(fields) == 24 and fields[0]:
+        pane_top = _safe_int(fields[16])
+        pane_left = _safe_int(fields[17])
+        if fields[18] in {"busy", "waiting"}:
+            activity = fields[18]
+        ident_owner = fields[19]
+        ident_chip = fields[20]
+        ident_record = fields[21]
+        ident_tone = fields[22]
+        cwd = fields[23]
+    elif len(fields) == 23 and fields[0]:
         pane_top = _safe_int(fields[16])
         pane_left = _safe_int(fields[17])
         if fields[18] in {"busy", "waiting"}:
@@ -552,6 +567,7 @@ def _parse_raw_pane(line: str) -> RawPane | None:
         ident_owner=ident_owner,
         ident_chip=ident_chip,
         ident_record=ident_record,
+        ident_tone=ident_tone,
     )
 
 
@@ -2319,11 +2335,14 @@ def sync_live_pane_identities(
     process_exists: Callable[[int], bool] | None = None,
     capture_pane: Callable[[str], str] | None = None,
     process_tty_lookup: Callable[[int], str] | None = None,
+    refresh: bool = True,
 ) -> bool:
     """Reconcile `@aipane-ident-*` tmux pane options across all live panes.
 
-    Strict Mode 2026 guard: uses ONE single `list_raw_panes` snapshot and issues
-    ZERO tmux `set-option` writes when no pane's semantic identity changed.
+    Strict Mode 2026 guard: uses ONE single `list_raw_panes` snapshot, issues
+    ZERO tmux `set-option` writes when no pane's semantic identity changed, and
+    guards each pane's mutation in tmux with an atomic snapshot CAS check so
+    concurrent hook updates are never clobbered by a stale sync batch.
     """
     env = dict(os.environ if environment is None else environment)
     resolved_home = (home or Path(env.get("HOME", str(Path.home())))).expanduser()
@@ -2391,63 +2410,135 @@ def sync_live_pane_identities(
 
     desired_map = agent_identity.disambiguate_chips(desired_map, pane_windows)
 
+    cas_var = f"_AIPANE_IDENT_CAS_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    cas_actual_fmt = FIELD_SEP.join(
+        (
+            "#{pane_id}",
+            "#{pane_current_command}",
+            f"#{{{PANE_IDENTITY_OWNER_OPTION}}}",
+            f"#{{{PANE_IDENTITY_CHIP_OPTION}}}",
+            f"#{{{PANE_IDENTITY_TONE_OPTION}}}",
+            f"#{{{PANE_IDENTITY_RECORD_OPTION}}}",
+        )
+    )
+    cas_cond = f"#{{==:#{{{cas_var}}},{cas_actual_fmt}}}"
+
     cmds: list[str] = []
+    visible_changed = False
+
+    def _append_cas_pane_cmds(raw_pane: RawPane, pane_cmds: list[str]) -> None:
+        expected = FIELD_SEP.join(
+            (
+                raw_pane.pane_id,
+                raw_pane.current_command,
+                raw_pane.ident_owner,
+                raw_pane.ident_chip,
+                raw_pane.ident_tone,
+                raw_pane.ident_record,
+            )
+        )
+        cmds.append(shlex.join(("set-environment", "-gh", cas_var, expected)))
+        cmds.append(shlex.join(("if-shell", "-F", "-t", raw_pane.pane_id, cas_cond, " ; ".join(pane_cmds))))
+
     for raw in raw_panes:
         desired = desired_map.get(raw.pane_id)
         if desired is None:
-            if raw.ident_owner or raw.ident_chip or raw.ident_record:
-                for opt in IDENTITY_OPTIONS:
-                    cmds.append(shlex.join(("set-option", "-pq", "-u", "-t", raw.pane_id, opt)))
+            if raw.ident_owner or raw.ident_chip or raw.ident_tone or raw.ident_record:
+                if raw.ident_owner or raw.ident_chip or raw.ident_tone:
+                    visible_changed = True
+                clear_cmds = [
+                    shlex.join(("set-option", "-pq", "-u", "-t", raw.pane_id, opt))
+                    for opt in IDENTITY_OPTIONS
+                ]
+                _append_cas_pane_cmds(raw, clear_cmds)
             continue
         existing = agent_identity.PaneIdentity.from_record_json(raw.ident_record)
-        # Preserve live process pid/started_at ONLY for the same session & owner
-        if (
+        same_identity_context = (
             existing is not None
             and existing.harness == desired.harness
             and existing.owner == desired.owner
             and (not desired.session_id or not existing.session_id or existing.session_id == desired.session_id)
-            and existing.process_pid
-            and existing.process_started_at
-        ):
-            desired = agent_identity.PaneIdentity(
-                harness=desired.harness,
-                harness_key=desired.harness_key,
-                harness_label=desired.harness_label,
-                owner=desired.owner,
-                chip=desired.chip,
-                model_id=desired.model_id,
-                model_display=desired.model_display,
-                model_short=desired.model_short,
-                effort=desired.effort,
-                source=desired.source,
-                session_id=desired.session_id,
-                pane_id=desired.pane_id,
-                pane_tty=desired.pane_tty,
-                socket_path=desired.socket_path,
-                server_pid=desired.server_pid,
-                process_pid=existing.process_pid,
-                process_started_at=existing.process_started_at,
-                updated_at=desired.updated_at,
+            and (not existing.pane_id or not raw.pane_id or existing.pane_id == raw.pane_id)
+            and (not existing.socket_path or not raw.socket_path or existing.socket_path == raw.socket_path)
+            and (not existing.server_pid or not raw.server_pid or existing.server_pid == raw.server_pid)
+            and (not existing.pane_tty or not raw.pane_tty or existing.pane_tty == raw.pane_tty)
+        )
+        # Preserve live process pid/started_at and previously resolved brand tone
+        # for the same session, owner, and model_id (avoids c <-> n oscillation when
+        # a long original display_name was compacted in the stored record).
+        if same_identity_context and existing is not None:
+            keep_proc = bool(existing.process_pid and existing.process_started_at)
+            keep_tone = (
+                bool(existing.model_id)
+                and existing.model_id == desired.model_id
+                and desired.tone == NEUTRAL_TONE
+                and existing.tone in TONE_CODES
             )
+            if keep_proc or keep_tone:
+                desired = agent_identity.PaneIdentity(
+                    harness=desired.harness,
+                    harness_key=desired.harness_key,
+                    harness_label=desired.harness_label,
+                    owner=desired.owner,
+                    chip=desired.chip,
+                    model_id=desired.model_id,
+                    model_display=desired.model_display,
+                    model_short=desired.model_short,
+                    effort=desired.effort,
+                    source=desired.source,
+                    session_id=desired.session_id,
+                    pane_id=desired.pane_id,
+                    pane_tty=desired.pane_tty,
+                    socket_path=desired.socket_path,
+                    server_pid=desired.server_pid,
+                    process_pid=existing.process_pid if keep_proc else desired.process_pid,
+                    process_started_at=existing.process_started_at if keep_proc else desired.process_started_at,
+                    updated_at=desired.updated_at,
+                    tone=existing.tone if keep_tone else desired.tone,
+                )
         if (
             existing is not None
             and raw.ident_owner == desired.owner
             and raw.ident_chip == desired.chip
+            and raw.ident_tone == desired.tone
             and existing.semantic_key() == desired.semantic_key()
         ):
             continue
+        pane_cmds: list[str] = []
         if raw.ident_owner != desired.owner:
-            cmds.append(shlex.join(("set-option", "-pq", "-t", raw.pane_id, PANE_IDENTITY_OWNER_OPTION, desired.owner)))
+            pane_cmds.append(shlex.join(("set-option", "-pq", "-t", raw.pane_id, PANE_IDENTITY_OWNER_OPTION, desired.owner)))
+            visible_changed = True
         if raw.ident_chip != desired.chip:
-            cmds.append(shlex.join(("set-option", "-pq", "-t", raw.pane_id, PANE_IDENTITY_CHIP_OPTION, desired.chip)))
-        cmds.append(
+            pane_cmds.append(shlex.join(("set-option", "-pq", "-t", raw.pane_id, PANE_IDENTITY_CHIP_OPTION, desired.chip)))
+            visible_changed = True
+        if raw.ident_tone != desired.tone:
+            pane_cmds.append(shlex.join(("set-option", "-pq", "-t", raw.pane_id, PANE_IDENTITY_TONE_OPTION, desired.tone)))
+            visible_changed = True
+        pane_cmds.append(
             shlex.join(("set-option", "-pq", "-t", raw.pane_id, PANE_IDENTITY_RECORD_OPTION, desired.to_record_json()))
         )
+        _append_cas_pane_cmds(raw, pane_cmds)
 
     if not cmds:
         return False
-    proc = _run_tmux([*base_cmd, "source-file", "-"], input_text="\n".join(cmds) + "\n")
-    return proc.returncode == 0
+    cmds.append(shlex.join(("set-environment", "-ghu", cas_var)))
+    try:
+        proc = _run_tmux([*base_cmd, "source-file", "-"], input_text="\n".join(cmds) + "\n")
+        wrote = proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if wrote and visible_changed and refresh:
+        try:
+            subprocess.run(
+                [*base_cmd, "run-shell", "-C", agent_identity._REFRESH_CLIENTS_FORMAT],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return wrote
 
 
 def resolve_pane_spec(

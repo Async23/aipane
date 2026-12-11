@@ -6,6 +6,7 @@ import pty
 import re
 import runpy
 import select
+import shlex
 import signal
 import sqlite3
 import statistics
@@ -2837,6 +2838,536 @@ class WindowWrapCliTests(unittest.TestCase):
                         self.assertIn(expected_inactive + "#[fg=colour7]2:bg", rendered)
                     self.assertLessEqual(self.maximum_tmux_format_depth(rendered), 10)
 
+    def test_config_tone_anchors_match_agent_tones_defaults(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        import agent_tones
+
+        conf_text = CONFIG.read_text(encoding="utf-8")
+        self.assertIn(
+            "set -goq @tmux-window-wrap-activity-color-mode 'brand'",
+            conf_text,
+        )
+        found = {}
+        for match in re.finditer(
+            r"^set -goq @aipane-tone-(light|dark)-([a-z]) '([0-9A-Fa-f]{6})'$",
+            conf_text,
+            re.MULTILINE,
+        ):
+            scheme, code, colour = match.groups()
+            found.setdefault(code, {})[scheme] = colour
+        self.assertEqual(set(found.keys()), set(agent_tones.DEFAULT_TONE_ANCHORS.keys()))
+        for code, (expected_light, expected_dark) in agent_tones.DEFAULT_TONE_ANCHORS.items():
+            self.assertEqual(found[code]["light"], expected_light)
+            self.assertEqual(found[code]["dark"], expected_dark)
+            self.assertIn(f",#{{@aipane-tone-light-{code}}},{expected_light}}}/", conf_text)
+            self.assertIn(f",#{{@aipane-tone-dark-{code}}},{expected_dark}}}", conf_text)
+
+    def test_single_theme_stdin_json_palette_does_not_require_unused_scheme_or_role(self):
+        # Fixed light theme with only light.active provided (legacy single-theme JSON).
+        light_active = list(TEST_ACTIVITY_PALETTES["light"]["active"])
+        light_only_payload = {
+            "width": 80,
+            "left_width": 0,
+            "right_width": 0,
+            "active": "@1",
+            "color_scheme": "light",
+            "animation_tick": 0,
+            "activity_palettes": {"light": {"active": light_active}},
+            "windows": [
+                {
+                    "id": "@1",
+                    "index": "1",
+                    "name": "act",
+                    "label": " 1:act ",
+                    "busy_activity_count": 1,
+                },
+                {
+                    "id": "@2",
+                    "index": "2",
+                    "name": "idle",
+                    "label": " 2:idle ",
+                    "busy_activity_count": 0,
+                },
+            ],
+        }
+        rendered_mono = self.run_render(light_only_payload, 0)
+        self.assertIn(f"#[fg=#{light_active[0]}]▓#[fg=colour15]1:act ", rendered_mono)
+
+        # Animated single-theme (animation_variable set, no color_scheme_option) also stays single-theme.
+        animated_mono = self.run_render(
+            {
+                **light_only_payload,
+                "animation_variable": "TMUX_WINDOW_WRAP_ANIMATION_TICK",
+            },
+            0,
+        )
+        self.assertIn(f"#[fg=#{light_active[0]}]▓", animated_mono)
+
+        # Fixed dark theme with only dark.inactive works for both mono inactive and brand neutral.
+        dark_inactive = list(TEST_ACTIVITY_PALETTES["dark"]["inactive"])
+        for mode in ("mono", "brand"):
+            with self.subTest(mode=mode):
+                rendered_dark = self.run_render(
+                    {
+                        "width": 80,
+                        "left_width": 0,
+                        "right_width": 0,
+                        "active": "@2",
+                        "color_scheme": "dark",
+                        "animation_tick": 0,
+                        "activity_color_mode": mode,
+                        "activity_palettes": {"dark": {"inactive": dark_inactive}},
+                        "windows": [
+                            {
+                                "id": "@1",
+                                "index": "1",
+                                "name": "bg",
+                                "label": " 1:bg ",
+                                "busy_activity_count": 1,
+                                "busy_tones": ["n"],
+                            },
+                            {
+                                "id": "@2",
+                                "index": "2",
+                                "name": "act",
+                                "label": " 2:act ",
+                                "busy_activity_count": 0,
+                            },
+                        ],
+                    },
+                    0,
+                )
+                self.assertIn(f"#[fg=#{dark_inactive[0]}]▓#[fg=colour7]1:bg ", rendered_dark)
+
+        # Brand mode with all known brand tones needs neither other scheme nor inactive palette.
+        rendered_branded = self.run_render(
+            {
+                "width": 80,
+                "left_width": 0,
+                "right_width": 0,
+                "active": "@1",
+                "color_scheme": "light",
+                "animation_tick": 12,
+                "activity_color_mode": "brand",
+                "activity_palettes": {"light": {}},
+                "windows": [
+                    {
+                        "id": "@1",
+                        "index": "1",
+                        "name": "qwen",
+                        "label": " 1:qwen ",
+                        "busy_activity_count": 1,
+                        "busy_tones": ["q"],
+                    },
+                ],
+            },
+            0,
+        )
+        self.assertIn("#[range=window|1]#[fg=#7450A8]▓#[fg=blue]", rendered_branded)
+
+    def test_brand_mode_render_does_not_load_activity_evidence_detectors(self):
+        program = (
+            "import builtins, runpy, sys\n"
+            "original_import = builtins.__import__\n"
+            "def import_without_detectors(name, *args, **kwargs):\n"
+            "    if name in {'agent_activity', 'agent_identity', 'sqlite3', 'dsh_activity'}:\n"
+            "        raise AssertionError('brand render loaded detector: ' + name)\n"
+            "    return original_import(name, *args, **kwargs)\n"
+            "builtins.__import__ = import_without_detectors\n"
+            "sys.argv = [sys.argv[1], 'render', '--line', '0', '--activity-color-mode', 'brand']\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        )
+        payload = {
+            "width": 80,
+            "left_width": 0,
+            "right_width": 0,
+            "active": "@1",
+            "color_scheme": "dark",
+            "animation_tick": 12,
+            "windows": [
+                {
+                    "id": "@1",
+                    "index": "1",
+                    "name": "mix",
+                    "label": " 1:mix ",
+                    "busy_activity_count": 2,
+                    "busy_tones": ["q", "k"],
+                }
+            ],
+        }
+        completed = subprocess.run(
+            [sys.executable, "-B", "-c", program, str(SCRIPT)],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("#[fg=#B995F0]▓", completed.stdout)
+
+    def test_brand_tone_mono_mode_is_byte_identical_regression(self):
+        base_payload = {
+            "width": 80,
+            "left_width": 4,
+            "right_width": 5,
+            "active": "@1",
+            "animation_tick": 3,
+            "color_scheme": "dark",
+            "activity_palettes": TEST_ACTIVITY_PALETTES,
+            "windows": [
+                {
+                    "id": "@1",
+                    "index": "1",
+                    "name": "act",
+                    "label": " 1:act ",
+                    "busy_activity_count": 3,
+                },
+                {
+                    "id": "@2",
+                    "index": "2",
+                    "name": "bg",
+                    "label": " 2:bg ",
+                    "busy_activity_count": 3,
+                },
+            ],
+        }
+        with_tones = {
+            **base_payload,
+            "windows": [
+                {**base_payload["windows"][0], "busy_tones": ["a", "x", "k"]},
+                {**base_payload["windows"][1], "busy_tones": ["q", "m", "g"]},
+            ],
+        }
+        for extra in (
+            {},
+            {"animation_variable": "TMUX_WINDOW_WRAP_ANIMATION_TICK", "client_theme": True},
+            {"client_theme": True, "live_active": True},
+        ):
+            with self.subTest(extra=extra):
+                baseline = self.run_render({**base_payload, **extra}, 0)
+                omitted_mode = self.run_render({**with_tones, **extra}, 0)
+                explicit_mono = self.run_render(
+                    {**with_tones, **extra, "activity_color_mode": "mono"},
+                    0,
+                )
+                cli_mono = self.run_cli(
+                    ["render", "--line", "0", "--activity-color-mode", "mono"],
+                    {**with_tones, **extra, "activity_color_mode": "brand"},
+                ).rstrip("\n")
+                self.assertEqual(omitted_mode, baseline)
+                self.assertEqual(explicit_mono, baseline)
+                self.assertEqual(cli_mono, baseline)
+
+    def test_brand_mode_six_brand_mix_ramps_phases_width_depth_and_static_dispatch(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        import agent_tones
+
+        namespace = runpy.run_path(str(SCRIPT))
+        window_width = namespace["window_width"]
+        level_seq = namespace["ACTIVITY_LEVEL_SEQUENCE"]
+        tones = ["a", "x", "k", "q", "m", "g"]
+        phases = (0, 4, 8, 12, 16, 20)
+        busy_win = {
+            "id": "@1",
+            "index": "1",
+            "name": "six",
+            "label": " 1:six ",
+            "agent_count": 6,
+            "busy_activity_count": 6,
+            "busy_tones": tones,
+        }
+        plain_win = {k: v for k, v in busy_win.items() if k != "busy_tones"}
+        for style in ("subscript", "plain", "off"):
+            self.assertEqual(window_width(busy_win, style), window_width(plain_win, style))
+
+        for scheme in ("light", "dark"):
+            anchor_idx = 0 if scheme == "light" else 1
+            ramps = [
+                agent_tones.derive_oklab_ramp(
+                    agent_tones.DEFAULT_TONE_ANCHORS[code][anchor_idx],
+                    scheme,
+                )
+                for code in tones
+            ]
+            for active_id in ("@1", "@2"):
+                for tick in (0, 5, 12, 19):
+                    with self.subTest(scheme=scheme, active_id=active_id, tick=tick):
+                        brand_payload = {
+                            "width": 80,
+                            "left_width": 4,
+                            "right_width": 5,
+                            "active": active_id,
+                            "animation_tick": tick,
+                            "color_scheme": scheme,
+                            "activity_color_mode": "brand",
+                            "activity_palettes": TEST_ACTIVITY_PALETTES,
+                            "windows": [
+                                busy_win,
+                                {"id": "@2", "index": "2", "name": "idle", "label": " 2:idle "},
+                            ],
+                        }
+                        mono_payload = {**brand_payload, "activity_color_mode": "mono"}
+                        self.assertEqual(self.run_plan(brand_payload), self.run_plan(mono_payload))
+                        rendered = self.run_render(brand_payload, 0)
+                        mono_rendered = self.run_render(mono_payload, 0)
+                        self.assertEqual(
+                            re.sub(r"#\[[^\]]*\]", "", rendered),
+                            re.sub(r"#\[[^\]]*\]", "", mono_rendered),
+                        )
+                        expected_glyphs = "".join(
+                            f"#[fg=#{ramp[level_seq[(tick + phase) % len(level_seq)]]}]▓"
+                            for ramp, phase in zip(ramps, phases)
+                        )
+                        if active_id == "@1":
+                            self.assertIn(
+                                f"#[range=window|1]{expected_glyphs}"
+                                "#[fg=blue]#[bg=blue]#[fg=colour15]#[bold]1₆:six "
+                                "#[bg=default]#[fg=blue]#[default]#[norange]",
+                                rendered,
+                            )
+                        else:
+                            self.assertIn(
+                                f"#[range=window|1]#[fg=colour7]{expected_glyphs}"
+                                "#[fg=colour7]1₆:six #[norange]",
+                                rendered,
+                            )
+
+        # Animated 24-frame lookup depth <= 10 for both live_active False and True.
+        for live_active in (False, True):
+            with self.subTest(live_active=live_active):
+                rendered = self.run_render(
+                    {
+                        "width": 80,
+                        "left_width": 4,
+                        "right_width": 5,
+                        "active": "@1",
+                        "animation_variable": "TMUX_WINDOW_WRAP_ANIMATION_TICK",
+                        "client_theme": True,
+                        "live_active": live_active,
+                        "activity_color_mode": "brand",
+                        "windows": [busy_win],
+                    },
+                    0,
+                )
+                self.assertLessEqual(self.maximum_tmux_format_depth(rendered), 10)
+                if live_active:
+                    self.assertIn("#{==:#{window_id},@1},#[range=window|1]", rendered)
+
+        # Static tick + --client-theme dual-theme dispatch.
+        scheme_ref = "#{?client_theme,#{client_theme},#{@tmux-window-wrap-color-scheme}}"
+        static_dual = self.run_cli(
+            [
+                "render",
+                "--line",
+                "0",
+                "--client-theme",
+                "--activity-color-mode",
+                "brand",
+            ],
+            {
+                "width": 80,
+                "left_width": 4,
+                "right_width": 5,
+                "active": "@1",
+                "animation_tick": 0,
+                "windows": [
+                    busy_win,
+                    {"id": "@2", "index": "2", "name": "idle", "label": " 2:idle "},
+                ],
+            },
+        ).rstrip("\n")
+        expected_dark = "".join(
+            f"#[fg=#{agent_tones.derive_oklab_ramp(agent_tones.DEFAULT_TONE_ANCHORS[code][1], 'dark')[level_seq[phase]]}]▓"
+            for code, phase in zip(tones, phases)
+        )
+        expected_light = "".join(
+            f"#[fg=#{agent_tones.derive_oklab_ramp(agent_tones.DEFAULT_TONE_ANCHORS[code][0], 'light')[level_seq[phase]]}]▓"
+            for code, phase in zip(tones, phases)
+        )
+        self.assertIn(
+            f"#[range=window|1]#{{?#{{==:{scheme_ref},dark}},{expected_dark},{expected_light}}}"
+            "#[fg=blue]#[bg=blue]#[fg=colour15]#[bold]1#[push-default]#[",
+            static_dual,
+        )
+        self.assertIn("]₆#[default]#[pop-default]:six ", static_dual)
+        self.assertNotIn(",dark},,}", static_dual)
+        self.assertLessEqual(self.maximum_tmux_format_depth(static_dual), 10)
+
+    def test_brand_mode_active_eviction_waiting_precedence_neutral_and_bad_anchors(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        import agent_tones
+
+        namespace = runpy.run_path(str(SCRIPT))
+        # 1. Active window with 0 busy panes preserves leading space inside blue pill.
+        idle_active = self.run_render(
+            {
+                "width": 80,
+                "left_width": 0,
+                "right_width": 0,
+                "active": "@1",
+                "activity_color_mode": "brand",
+                "windows": [
+                    {"id": "@1", "index": "1", "name": "idle", "label": " 1:idle ", "busy_activity_count": 0},
+                ],
+            },
+            0,
+        )
+        self.assertEqual(
+            idle_active,
+            "#[range=window|1]#[fg=blue]#[bg=blue]#[fg=colour15]#[bold] 1:idle "
+            "#[bg=default]#[fg=blue]#[default]#[norange]",
+        )
+
+        # 2. Brand + waiting=True stays 100% on waiting red path while sibling keeps brand.
+        waiting_brand_payload = {
+            "width": 80,
+            "left_width": 0,
+            "right_width": 0,
+            "active": "@1",
+            "animation_tick": 0,
+            "color_scheme": "dark",
+            "activity_color_mode": "brand",
+            "activity_palettes": TEST_ACTIVITY_PALETTES,
+            "windows": [
+                {
+                    "id": "@1",
+                    "index": "1",
+                    "name": "alert",
+                    "label": " 1:alert ",
+                    "busy_activity_count": 1,
+                    "busy_tones": ["q"],
+                    "waiting": True,
+                },
+                {
+                    "id": "@2",
+                    "index": "2",
+                    "name": "work",
+                    "label": " 2:work ",
+                    "busy_activity_count": 1,
+                    "busy_tones": ["k"],
+                    "waiting": False,
+                },
+            ],
+        }
+        waiting_mono_payload = {**waiting_brand_payload, "activity_color_mode": "mono"}
+        brand_out = self.run_render(waiting_brand_payload, 0)
+        mono_out = self.run_render(waiting_mono_payload, 0)
+        brand_w1, brand_w2 = brand_out.split("#[range=window|2]", 1)
+        mono_w1, _ = mono_out.split("#[range=window|2]", 1)
+        self.assertEqual(brand_w1, mono_w1)
+        self.assertIn("#[range=window|1]#[bg=red]#[fg=colour231]#[bold]", brand_w1)
+        # Sibling window @2 (phase 12 -> peak index 12) uses Kimi dark anchor 59CCC8.
+        self.assertIn("#[fg=#59CCC8]▓#[fg=colour7]2:work ", "#[range=window|2]" + brand_w2)
+
+        # 3. Neutral ('n'), invalid tone ('z', ''), and mismatched length all use inactive gray ramp
+        # for BOTH active and inactive windows in brand mode.
+        for scheme in ("light", "dark"):
+            inactive_ramp = TEST_ACTIVITY_PALETTES[scheme]["inactive"]
+            active_ramp = TEST_ACTIVITY_PALETTES[scheme]["active"]
+            for tones_field in (["n", "z"], ["?", ""], None, ["q"]):
+                for active_id in ("@1", "@2"):
+                    with self.subTest(scheme=scheme, tones_field=tones_field, active_id=active_id):
+                        win = {
+                            "id": "@1",
+                            "index": "1",
+                            "name": "neu",
+                            "label": " 1:neu ",
+                            "busy_activity_count": 2,
+                        }
+                        if tones_field is not None:
+                            win["busy_tones"] = tones_field
+                        out = self.run_render(
+                            {
+                                "width": 80,
+                                "left_width": 0,
+                                "right_width": 0,
+                                "active": active_id,
+                                "animation_tick": 0,
+                                "color_scheme": scheme,
+                                "activity_color_mode": "brand",
+                                "activity_palettes": TEST_ACTIVITY_PALETTES,
+                                "windows": [
+                                    win,
+                                    {"id": "@2", "index": "2", "name": "other", "label": " 2:other "},
+                                ],
+                            },
+                            0,
+                        )
+                        # Two busy panes -> phases 0 and 12 -> levels 0 and 12 from inactive ramp.
+                        expected = f"#[fg=#{inactive_ramp[0]}]▓#[fg=#{inactive_ramp[12]}]▓"
+                        self.assertIn(expected, out)
+                        self.assertNotIn(active_ramp[0], out)
+                        self.assertNotIn(active_ramp[12], out)
+
+        # 4. --tone-anchors valid override + bad hex fallback.
+        custom_out = self.run_cli(
+            [
+                "render",
+                "--line",
+                "0",
+                "--activity-color-mode",
+                "brand",
+                "--tone-anchors",
+                "q:NOTHEX/#FF66CC,k:112233/BADHEX,bad:000000/FFFFFF,n:111111/222222",
+            ],
+            {
+                "width": 80,
+                "left_width": 0,
+                "right_width": 0,
+                "active": "@1",
+                "animation_tick": 12,
+                "color_scheme": "dark",
+                "windows": [
+                    {
+                        "id": "@1",
+                        "index": "1",
+                        "name": "ov",
+                        "label": " 1:ov ",
+                        "busy_activity_count": 2,
+                        "busy_tones": ["q", "k"],
+                    }
+                ],
+            },
+        ).rstrip("\n")
+        # Tick 12 with phases (0, 12) -> levels (12, 0).
+        expected_q_peak = agent_tones.derive_oklab_ramp("FF66CC", "dark")[12]
+        expected_k_base = agent_tones.derive_oklab_ramp(
+            agent_tones.DEFAULT_TONE_ANCHORS["k"][1],
+            "dark",
+        )[0]
+        self.assertIn(f"#[fg=#{expected_q_peak}]▓#[fg=#{expected_k_base}]▓", custom_out)
+
+        # 5. load_tmux_payload handles both 10-field legacy and 11-field new records + mismatch fallback.
+        load_payload = namespace["load_tmux_payload"]
+        sep = namespace["WINDOW_SEPARATOR"]
+        args = namespace["argparse"].Namespace(
+            session_id="$0",
+            socket_name=None,
+            width=80,
+            left_width=0,
+            right_width=0,
+            activity_color_mode="brand",
+            tone_anchors="q:7450A8/FF66CC",
+        )
+        rows = "\n".join(
+            (
+                sep.join(("@1", "1", "legacy", "1", "0", "101", "111", "0", "1", "10")),
+                sep.join(("@2", "2", "modern", "0", "0", "101", "111", "0", "1", "10", "q0k")),
+                sep.join(("@3", "3", "mismatch", "0", "0", "11", "11", "0", "1", "12", "q")),
+                "client-width=90",
+            )
+        ) + "\n"
+        fake_run = mock.Mock(return_value=subprocess.CompletedProcess([], 0, stdout=rows, stderr=""))
+        with mock.patch.dict(load_payload.__globals__, {"run_tmux": fake_run}):
+            payload = load_payload(args)
+        self.assertEqual(payload["activity_color_mode"], "brand")
+        self.assertEqual(
+            namespace["_resolve_tone_anchors"](payload["tone_anchors"])["q"],
+            ("7450A8", "FF66CC"),
+        )
+        self.assertEqual(payload["windows"][0]["busy_tones"], ["n", "n"])
+        self.assertEqual(payload["windows"][1]["busy_tones"], ["q", "k"])
+        self.assertEqual(payload["windows"][2]["busy_tones"], ["n", "n"])
+
 
 class AnimationLogTests(unittest.TestCase):
     def setUp(self):
@@ -3035,6 +3566,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         width,
         animation_tick=0,
         pane_count_style=None,
+        extra_arguments=(),
     ):
         arguments = [
             SCRIPT,
@@ -3056,6 +3588,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         ]
         if pane_count_style is not None:
             arguments.extend(("--pane-count-style", pane_count_style))
+        arguments.extend(extra_arguments)
         return subprocess.run(
             arguments,
             text=True,
@@ -4147,6 +4680,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
             # while the caller still appends a literal suffix. Execution must
             # itself require a final successful format expansion.
             command.replace("#{@tmux-window-wrap-activity-dark-active}", work, 1),
+            command.replace("#{E:@tmux-window-wrap-tone-anchors}", work, 1),
         ]
         for request, partial in enumerate(timed_out, start=1000):
             with self.subTest(request=request):
@@ -4171,7 +4705,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
             "display-message", "-p", "-t", pane,
             "#{pane_in_mode}|#{@tmux-window-wrap-rendered-request}",
         ).stdout.strip()
-        self.assertEqual(committed, "0|1002")
+        self.assertEqual(committed, "0|1003")
 
     def wait_for_badge_colour(self, master_fd, colour, timeout=None):
         if timeout is None:
@@ -4335,9 +4869,11 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.wait_for_client_count(1)
         self.wait_for_status_text(master_fd, "▓", timeout=1)
 
+        # Under default brand mode, an unbranded ('n') active busy pane sits on
+        # the default statusline background and uses the theme's inactive ramp.
         palette_markers = {
-            "light": "6F8790",
-            "dark": "4F86B1",
+            "light": "D4D4D4",
+            "dark": "50545C",
         }
 
         def cached_rows():
@@ -5333,18 +5869,39 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.assertIn("#{T;=/#{status-right-length}:status-right}", first_row)
         self.assertEqual(second_row, "#[align=left]#{E:@tmux-window-wrap-row-1}")
         self.assertEqual(third_row, "#[align=left]#{E:@tmux-window-wrap-row-2}")
+        sys.path.insert(0, str(ROOT / "lib"))
+        import agent_tones
+
         namespace = runpy.run_path(str(SCRIPT))
         waiting_format = namespace["WAITING_WINDOW_FORMAT"]
+        busy_tones_format = namespace["BUSY_PANE_TONES_FORMAT"]
+        self.assertEqual(namespace["BRAND_TONE_CODES"], agent_tones.TONE_CODES)
+        self.assertEqual(namespace["NEUTRAL_TONE"], agent_tones.NEUTRAL_TONE)
+        self.assertEqual(
+            self.tmux(
+                "show-options", "-g", "-v", "@tmux-window-wrap-activity-color-mode"
+            ).stdout.strip(),
+            "brand",
+        )
+        for code, (expected_light, expected_dark) in agent_tones.DEFAULT_TONE_ANCHORS.items():
+            self.assertEqual(
+                self.tmux("show-options", "-g", "-v", f"@aipane-tone-light-{code}").stdout.strip(),
+                expected_light,
+            )
+            self.assertEqual(
+                self.tmux("show-options", "-g", "-v", f"@aipane-tone-dark-{code}").stdout.strip(),
+                expected_dark,
+            )
         cache_keys = (
             "TMUX_WINDOW_WRAP_GENERATION=#{TMUX_WINDOW_WRAP_GENERATION}",
             "TMUX_WINDOW_WRAP_WINDOWS=#{W:",
             "#{q:window_name}_#{||:#{e|>=:#{n:#{s/0//:#{P:#{pane_synchronized}}}},2},#{&&:#{==:#{window_panes},1},#{pane_synchronized}}}",
-            "#{P:#{&&:#{!=:#{@tmux-window-wrap-activity},},"
-            "#{==:#{@tmux-window-wrap-activity},#{pane_current_command}}}}",
+            busy_tones_format,
             waiting_format,
             "TMUX_WINDOW_WRAP_CLIENTS=#{L:",
             "#{q:client_name}_#{client_width}",
             "TMUX_WINDOW_WRAP_ACTIVE=#{q:window_id}:#{window_index}",
+            "TMUX_WINDOW_WRAP_TONES=#{E:@tmux-window-wrap-tone-mode}_#{E:@tmux-window-wrap-tone-anchors}",
             "--animation-variable TMUX_WINDOW_WRAP_ANIMATION_TICK",
             "--client-theme",
             "--pane-count-style #{@tmux-window-wrap-pane-count-style}",
@@ -5356,13 +5913,29 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
             "#{@tmux-window-wrap-activity-dark-inactive}",
             "--dark-active-palette "
             "#{@tmux-window-wrap-activity-dark-active}",
+            "--activity-color-mode #{E:@tmux-window-wrap-tone-mode}",
+            "--tone-anchors #{E:@tmux-window-wrap-tone-anchors}",
         )
         for cache_key in cache_keys:
             self.assertIn(cache_key, render_job.replace("##", "#"))
         layout_key = self.tmux(
             "show-options", "-g", "-v", "@tmux-window-wrap-layout-key"
         ).stdout.strip()
+        self.assertIn(busy_tones_format, layout_key)
         self.assertIn(waiting_format, layout_key)
+        self.assertIn(
+            "|#{E:@tmux-window-wrap-tone-mode}|#{E:@tmux-window-wrap-tone-anchors}",
+            layout_key,
+        )
+        expanded_anchors = self.tmux(
+            "display-message", "-p", "-t", self.session_id,
+            "#{E:@tmux-window-wrap-tone-anchors}",
+        ).stdout.strip()
+        expected_anchors = ",".join(
+            f"{code}:{agent_tones.DEFAULT_TONE_ANCHORS[code][0]}/{agent_tones.DEFAULT_TONE_ANCHORS[code][1]}"
+            for code in ("c", "g", "x", "k", "a", "d", "q", "m")
+        )
+        self.assertEqual(expanded_anchors, expected_anchors)
         self.assertIn("TMUX_WINDOW_WRAP_ACTIVE_DEPENDENT", layout_key)
         self.assertNotIn("#{m/r:^.+$,#{@tmux-window-wrap-activity}}", layout_key)
         self.assertEqual(
@@ -5850,6 +6423,509 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.tmux("set-option", "-p", "-t", live_pane, "@tmux-window-wrap-waiting", "sleep")
         self.assertTrue(window_state()["waiting"])
         self.assertIn("#[range=window|1]#[bg=red]#[fg=colour231]#[bold]", self.render_runtime(line=0, width=80))
+
+    def test_sourcing_config_preserves_brand_tone_overrides(self):
+        overrides = {
+            "@tmux-window-wrap-activity-color-mode": "mono",
+            "@aipane-tone-light-q": "112233",
+            "@aipane-tone-dark-q": "445566",
+            "@aipane-tone-dark-c": "AABBCC",
+        }
+        for option, value in overrides.items():
+            self.tmux("set-option", "-g", option, value)
+
+        self.source_window_wrap_config(animate=False)
+
+        for option, value in overrides.items():
+            self.assertEqual(
+                self.tmux("show-options", "-g", "-v", option).stdout.strip(),
+                value,
+            )
+
+    def test_live_brand_mode_active_slot_fresh_and_cached_frames_match_direct_render(self):
+        namespace = runpy.run_path(str(SCRIPT))
+        render = namespace["render"]
+        # 1. Special window name in brand + active + live_active keeps @aipane-status-slot-fresh intact.
+        name = "a,b}#{window_id}#[bg=red]'\"$HOME;set -g @oops 1"
+        self.tmux("rename-window", "-t", "wrap:1", name.replace("#{", "##{"))
+        win_id = self.tmux(
+            "display-message", "-p", "-t", "wrap:1", "#{window_id}",
+        ).stdout.strip()
+        pane_id = self.tmux(
+            "display-message", "-p", "-t", "wrap:1", "#{pane_id}",
+        ).stdout.strip()
+        self.tmux("set-option", "-p", "-t", pane_id, "@tmux-window-wrap-activity", "sleep")
+        self.tmux("set-option", "-p", "-t", pane_id, "@aipane-ident-owner", "sleep")
+        self.tmux("set-option", "-p", "-t", pane_id, "@aipane-ident-tone", "q")
+        self.tmux("set-environment", "-gh", "TMUX_WINDOW_WRAP_ANIMATION_TICK", "12")
+        self.store_runtime_row(
+            0,
+            width=120,
+            extra_arguments=(
+                "--animation-variable",
+                "TMUX_WINDOW_WRAP_ANIMATION_TICK",
+                "--activity-color-mode",
+                "brand",
+            ),
+        )
+        raw_row = self.tmux(
+            "show-options", "-qv", "-t", self.session_id, "@tmux-window-wrap-row-0",
+        ).stdout.rstrip("\n")
+        self.assertIn(f"#{{==:#{{window_id}},{win_id}}},#[range=window|1]", raw_row)
+        self.assertLessEqual(WindowWrapCliTests.maximum_tmux_format_depth(raw_row), 10)
+
+        workstation_text = (ROOT / "conf/tmux-workstation.conf").read_text(encoding="utf-8")
+        slot_match = re.search(
+            r"set -g @aipane-status-slot-fresh '([^']+)'", workstation_text
+        )
+        self.assertIsNotNone(slot_match)
+        self.tmux("set-option", "-g", "@aipane-status-slot-fresh", slot_match.group(1))
+        self.tmux(
+            "set-option", "-g", "status-format[0]",
+            "#{E:@tmux-window-wrap-row-0}",
+        )
+        self.assertEqual(
+            self.tmux(
+                "display-message", "-p", "-t", "wrap:1", "#{E:@aipane-status-slot-fresh}",
+            ).stdout.strip(),
+            "1",
+        )
+        escaped_literal = name.replace("#[", "##[")
+        for scheme, expected_hex in (("dark", "B995F0"), ("light", "7450A8")):
+            self.tmux("set-option", "-g", "@tmux-window-wrap-color-scheme", scheme)
+            self.tmux("select-window", "-t", "wrap:1")
+            active_row = self.tmux(
+                "display-message", "-p", "-t", self.session_id,
+                "#{E:@tmux-window-wrap-row-0}",
+            ).stdout
+            self.assertIn(
+                f"#[range=window|1]#[fg=#{expected_hex}]▓#[fg=blue]#[bg=blue]"
+                f"#[fg=colour15]#[bold]1:{escaped_literal} #[bg=default]#[fg=blue]#[default]#[norange]",
+                active_row,
+            )
+            self.assertNotIn("#{?", active_row)
+        self.assertEqual(self.tmux("show-options", "-gqv", "@oops").stdout, "")
+
+        # 2. Cached live_active + client_theme matches direct render across all 24 ticks & schemes
+        # for 6 mixed brands + neutral + waiting sibling.
+        payload = {
+            "width": 120,
+            "left_width": 0,
+            "right_width": 0,
+            "active": "@0",
+            "activity_color_mode": "brand",
+            "activity_palettes": TEST_ACTIVITY_PALETTES,
+            "windows": [
+                {
+                    "id": "@0",
+                    "index": "0",
+                    "name": "mix",
+                    "label": " 0:mix ",
+                    "busy_activity_count": 6,
+                    "busy_tones": ["a", "x", "k", "q", "m", "g"],
+                    "waiting": False,
+                },
+                {
+                    "id": "@1",
+                    "index": "1",
+                    "name": "neu",
+                    "label": " 1:neu ",
+                    "busy_activity_count": 1,
+                    "busy_tones": ["n"],
+                    "waiting": False,
+                },
+                {
+                    "id": "@2",
+                    "index": "2",
+                    "name": "wait",
+                    "label": " 2:wait ",
+                    "busy_activity_count": 1,
+                    "busy_tones": ["c"],
+                    "waiting": True,
+                },
+            ],
+        }
+        cached = render(
+            {
+                **payload,
+                "live_active": True,
+                "client_theme": True,
+                "animation_option": "@tmux-window-wrap-animation-tick",
+            },
+            0,
+        )
+        self.assertLessEqual(WindowWrapCliTests.maximum_tmux_format_depth(cached), 10)
+        subprocess.run(
+            ["tmux", "-L", self.socket_name, "source-file", "-"],
+            input=shlex.join(["set-option", "-t", self.session_id, "@cached-brand", cached]) + "\n",
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        for scheme in ("light", "dark"):
+            self.tmux("set-option", "-g", "@tmux-window-wrap-color-scheme", scheme)
+            for index in ("0", "1", "2"):
+                self.tmux("select-window", "-t", f"wrap:{index}")
+                for tick in range(24):
+                    with self.subTest(scheme=scheme, index=index, tick=tick):
+                        self.tmux(
+                            "set-option", "-g", "@tmux-window-wrap-animation-tick", str(tick),
+                        )
+                        expanded = self.tmux(
+                            "display-message", "-p", "-t", self.session_id,
+                            "#{E:@cached-brand}",
+                        ).stdout.rstrip("\n")
+                        expected = render(
+                            {
+                                **payload,
+                                "active": f"@{index}",
+                                "color_scheme": scheme,
+                                "animation_tick": tick,
+                            },
+                            0,
+                        )
+                        self.assertEqual(expanded, expected)
+
+        # Static-tick + client_theme + live_active also matches direct render in brand mode.
+        static_cached = render(
+            {
+                **payload,
+                "live_active": True,
+                "client_theme": True,
+                "animation_tick": 5,
+            },
+            0,
+        )
+        self.tmux("set-option", "-t", self.session_id, "@cached-brand-static", static_cached)
+        for scheme in ("light", "dark"):
+            self.tmux("set-option", "-g", "@tmux-window-wrap-color-scheme", scheme)
+            for index in ("0", "1", "2"):
+                self.tmux("select-window", "-t", f"wrap:{index}")
+                with self.subTest(static=True, scheme=scheme, index=index):
+                    expanded = self.tmux(
+                        "display-message", "-p", "-t", self.session_id,
+                        "#{E:@cached-brand-static}",
+                    ).stdout.rstrip("\n")
+                    expected = render(
+                        {
+                            **payload,
+                            "active": f"@{index}",
+                            "color_scheme": scheme,
+                            "animation_tick": 5,
+                        },
+                        0,
+                    )
+                    self.assertEqual(expanded, expected)
+
+    def test_runtime_brand_tones_idle_noop_busy_switch_mode_toggle_and_anchor_override(self):
+        sys.path.insert(0, str(ROOT / "lib"))
+        import agent_tones
+
+        namespace = runpy.run_path(str(SCRIPT))
+        busy_tones_format = namespace["BUSY_PANE_TONES_FORMAT"]
+        self.tmux("set-option", "-g", "@tmux-window-wrap-color-scheme", "dark")
+        self.source_window_wrap_config(animate=False)
+        self.tmux("set-environment", "-gh", "TMUX_WINDOW_WRAP_ANIMATION_TICK", "12")
+
+        pane_id = self.tmux(
+            "display-message", "-p", "-t", "wrap:1", "#{pane_id}",
+        ).stdout.strip()
+        self.tmux("set-option", "-p", "-t", pane_id, "@aipane-ident-owner", "sleep")
+        self.tmux("set-option", "-p", "-t", pane_id, "@aipane-ident-tone", "a")
+
+        _, master_fd = self.attach_client(width=100, height=24)
+        self.wait_for_client_count(1)
+        self.wait_for_active_label(master_fd, "1:手册", timeout=3)
+
+        def wait_converged(timeout=3.0):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                self.drain_client_output(master_fd)
+                eq = self.tmux(
+                    "display-message", "-p", "-t", self.session_id,
+                    "#{==:#{E:@tmux-window-wrap-layout-key},#{TMUX_WINDOW_WRAP_RENDER_KEY}}",
+                ).stdout.strip()
+                if eq == "1":
+                    return
+                time.sleep(0.03)
+            self.fail("layout-key did not converge with TMUX_WINDOW_WRAP_RENDER_KEY")
+
+        def render_request_count():
+            raw = self.tmux(
+                "show-options", "-t", self.session_id, "-qv",
+                "@tmux-window-wrap-render-request",
+            ).stdout.strip()
+            return int(raw) if raw.isdecimal() else 0
+
+        def expanded_row0():
+            return self.tmux(
+                "display-message", "-p", "-t", self.session_id,
+                "#{E:@tmux-window-wrap-row-0}",
+            ).stdout.rstrip("\n")
+
+        def expanded_layout_key():
+            return self.tmux(
+                "display-message", "-p", "-t", self.session_id,
+                "#{E:@tmux-window-wrap-layout-key}",
+            ).stdout.strip()
+
+        def pane_tone_flags():
+            return self.tmux(
+                "display-message", "-p", "-t", "wrap:1", busy_tones_format,
+            ).stdout.strip()
+
+        wait_converged()
+
+        # 1. Idle pane changing @aipane-ident-tone keeps BUSY_PANE_TONES_FORMAT == '0',
+        #    keeps layout-key unchanged, and MUST NOT increment @tmux-window-wrap-render-request.
+        self.assertEqual(pane_tone_flags(), "0")
+        idle_key = expanded_layout_key()
+        before_idle_req = render_request_count()
+        for next_tone in ("q", "m", "k", "n"):
+            self.tmux("set-option", "-p", "-t", pane_id, "@aipane-ident-tone", next_tone)
+            self.tmux("refresh-client", "-S")
+            self.assertEqual(pane_tone_flags(), "0")
+            self.assertEqual(expanded_layout_key(), idle_key)
+        time.sleep(0.25)
+        self.drain_client_output(master_fd)
+        self.assertEqual(
+            render_request_count(),
+            before_idle_req,
+            "idle pane tone changes must not trigger statusline render requests",
+        )
+
+        # 2. Mark pane busy with tone 'q' -> BUSY_PANE_TONES_FORMAT == 'q', rerenders with
+        #    Qwen dark peak (#B995F0) OUTSIDE bg=blue.
+        self.tmux("set-option", "-p", "-t", pane_id, "@aipane-ident-tone", "q")
+        self.tmux("set-option", "-p", "-t", pane_id, "@tmux-window-wrap-activity", "sleep")
+        self.assertEqual(pane_tone_flags(), "q")
+        self.tmux("refresh-client", "-S")
+        wait_converged()
+        req_after_q = render_request_count()
+        self.assertGreater(req_after_q, before_idle_req)
+        row_q = expanded_row0()
+        self.assertIn(
+            "#[range=window|1]#[fg=#B995F0]▓#[fg=blue]#[bg=blue]#[fg=colour15]#[bold]1:手册 ",
+            row_q,
+        )
+
+        # Verify qualification edge cases while busy: stale owner / invalid tone -> 'n'.
+        self.tmux("set-option", "-p", "-t", pane_id, "@aipane-ident-tone", "z")
+        self.assertEqual(pane_tone_flags(), "n")
+        self.tmux("set-option", "-p", "-t", pane_id, "@aipane-ident-tone", "q")
+        self.tmux("set-option", "-p", "-t", pane_id, "@aipane-ident-owner", "other")
+        self.assertEqual(pane_tone_flags(), "n")
+        self.tmux("set-option", "-p", "-t", pane_id, "@aipane-ident-owner", "sleep")
+
+        # 3. Busy pane switches @aipane-ident-tone q -> k -> triggers immediate rerender
+        #    and updates rendered colour to Kimi dark peak (#59CCC8).
+        self.tmux("set-option", "-p", "-t", pane_id, "@aipane-ident-tone", "k")
+        self.tmux("refresh-client", "-S")
+        wait_converged()
+        req_after_k = render_request_count()
+        self.assertGreater(req_after_k, req_after_q)
+        row_k = expanded_row0()
+        self.assertIn(
+            "#[range=window|1]#[fg=#59CCC8]▓#[fg=blue]#[bg=blue]#[fg=colour15]#[bold]1:手册 ",
+            row_k,
+        )
+
+        # 4. Toggle @tmux-window-wrap-activity-color-mode brand -> mono -> brand:
+        #    triggers immediate redraw without waiting for status-interval!
+        self.tmux("set-option", "-g", "@tmux-window-wrap-activity-color-mode", "mono")
+        wait_converged()
+        req_after_mono = render_request_count()
+        self.assertGreater(req_after_mono, req_after_k)
+        row_mono = expanded_row0()
+        self.assertIn(
+            "#[range=window|1]#[fg=blue]#[bg=blue]#[fg=colour15]#[bold]"
+            "#[fg=#222D39]▓#[fg=colour15]1:手册 ",
+            row_mono,
+        )
+
+        self.tmux("set-option", "-g", "@tmux-window-wrap-activity-color-mode", "brand")
+        self.tmux("set-option", "-p", "-t", pane_id, "@aipane-ident-tone", "q")
+        wait_converged()
+        req_after_brand = render_request_count()
+        self.assertGreater(req_after_brand, req_after_mono)
+        self.assertIn("#[range=window|1]#[fg=#B995F0]▓#[fg=blue]", expanded_row0())
+
+        # 5. Override @aipane-tone-dark-q to valid custom hex -> immediate redraw & new colour.
+        self.tmux("set-option", "-g", "@aipane-tone-dark-q", "FF66CC")
+        wait_converged()
+        req_after_custom = render_request_count()
+        self.assertGreater(req_after_custom, req_after_brand)
+        expected_custom = agent_tones.derive_oklab_ramp("FF66CC", "dark")[12]
+        self.assertIn(f"#[range=window|1]#[fg=#{expected_custom}]▓#[fg=blue]", expanded_row0())
+
+        # 6. Shell-unsafe malformed override in @aipane-tone-dark-q must not break shell
+        #    quoting or fail rendering; falls back safely to default Qwen dark anchor B995F0.
+        self.tmux("set-option", "-g", "@aipane-tone-dark-q", "bad 'hex'; echo oops")
+        wait_converged()
+        req_after_bad = render_request_count()
+        self.assertGreater(req_after_bad, req_after_custom)
+        self.assertIn("#[range=window|1]#[fg=#B995F0]▓#[fg=blue]", expanded_row0())
+        self.assertEqual(
+            self.tmux("display-message", "-p", "-t", pane_id, "#{pane_in_mode}").stdout.strip(),
+            "0",
+        )
+
+        # 7. Comma-containing malformed light override ('rgb(10,20,30)') must fall back ONLY
+        #    on the light side without corrupting a valid sibling dark override ('112233').
+        self.tmux("set-option", "-g", "@aipane-tone-light-q", "rgb(10,20,30)")
+        self.tmux("set-option", "-g", "@aipane-tone-dark-q", "112233")
+        wait_converged()
+        normalized_comma = self.tmux(
+            "display-message", "-p", "-t", self.session_id,
+            "#{E:@tmux-window-wrap-tone-anchors}",
+        ).stdout.strip()
+        self.assertIn("q:7450A8/112233", normalized_comma)
+        expected_dark_112233 = agent_tones.derive_oklab_ramp("112233", "dark")[12]
+        self.assertIn(
+            f"#[range=window|1]#[fg=#{expected_dark_112233}]▓#[fg=blue]",
+            expanded_row0(),
+        )
+        # Switch scheme to light and verify light side uses default Qwen light anchor 7450A8.
+        self.tmux("set-option", "-g", "@tmux-window-wrap-color-scheme", "light")
+        self.assertIn("#[range=window|1]#[fg=#7450A8]▓#[fg=blue]", expanded_row0())
+        self.tmux("set-option", "-g", "@tmux-window-wrap-color-scheme", "dark")
+
+        # 8. Actual newline inside an anchor option or mode option must normalize away so
+        #    layout-key and TMUX_WINDOW_WRAP_RENDER_KEY converge without thrashing.
+        self.tmux("set-option", "-g", "@aipane-tone-dark-q", "112233\nfoo")
+        self.tmux("set-option", "-g", "@tmux-window-wrap-activity-color-mode", "brand\nbar")
+        wait_converged()
+        lk_after_newline = expanded_layout_key()
+        self.assertNotIn("\n", lk_after_newline)
+        self.assertIn("|brand|", lk_after_newline)
+        self.assertIn("q:7450A8/B995F0", lk_after_newline)
+        self.assertIn("#[range=window|1]#[fg=#B995F0]▓#[fg=blue]", expanded_row0())
+        req_after_newline = render_request_count()
+        self.tmux("refresh-client", "-S")
+        time.sleep(0.25)
+        self.drain_client_output(master_fd)
+        self.assertEqual(
+            render_request_count(),
+            req_after_newline,
+            "newline in tone/mode option failed to converge and kept spawning renders",
+        )
+
+    def test_runtime_dead_remain_on_exit_pane_zeroes_busy_count_and_brand_tone(self):
+        namespace = runpy.run_path(str(SCRIPT))
+        busy_panes_format = namespace["BUSY_PANES_FORMAT"]
+        busy_tones_format = namespace["BUSY_PANE_TONES_FORMAT"]
+        load_payload = namespace["load_tmux_payload"]
+        arguments = namespace["argparse"].Namespace(
+            session_id=self.session_id,
+            socket_name=self.socket_name,
+            width=80,
+            left_width=4,
+            right_width=5,
+            activity_color_mode="brand",
+        )
+        self.source_window_wrap_config(animate=False)
+        self.tmux("set-option", "-w", "-t", "wrap:1", "remain-on-exit", "on")
+        pane_id = self.tmux(
+            "display-message", "-p", "-t", "wrap:1", "#{pane_id}",
+        ).stdout.strip()
+        self.tmux("set-option", "-p", "-t", pane_id, "@tmux-window-wrap-activity", "sleep")
+        self.tmux("set-option", "-p", "-t", pane_id, "@aipane-ident-owner", "sleep")
+        self.tmux("set-option", "-p", "-t", pane_id, "@aipane-ident-tone", "q")
+
+        def window_state():
+            payload = load_payload(arguments)
+            return next(w for w in payload["windows"] if w["index"] == "1")
+
+        # Live busy pane contributes busy count=1 and tone='q'.
+        self.assertEqual(
+            self.tmux("display-message", "-p", "-t", "wrap:1", busy_panes_format).stdout.strip(),
+            "1",
+        )
+        self.assertEqual(
+            self.tmux("display-message", "-p", "-t", "wrap:1", busy_tones_format).stdout.strip(),
+            "q",
+        )
+        before_state = window_state()
+        self.assertEqual(before_state["busy_activity_count"], 1)
+        self.assertEqual(before_state["busy_tones"], ["q"])
+        key_before = self.tmux(
+            "display-message", "-p", "-t", self.session_id,
+            "#{E:@tmux-window-wrap-layout-key}",
+        ).stdout.strip()
+        rendered_before = self.render_runtime(
+            line=0,
+            width=80,
+            animation_tick=12,
+            extra_arguments=("--color-scheme", "dark", "--activity-color-mode", "brand"),
+        )
+        self.assertIn("#[range=window|1]#[fg=#B995F0]▓#[fg=blue]", rendered_before)
+
+        # Terminate process under remain-on-exit=on: pane stays retained and
+        # pane_current_command can still read 'sleep', yet busy count & tone must zero out.
+        pane_pid = int(
+            self.tmux("display-message", "-p", "-t", pane_id, "#{pane_pid}").stdout.strip()
+        )
+        os.kill(pane_pid, signal.SIGTERM)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if self.tmux("display-message", "-p", "-t", pane_id, "#{pane_dead}").stdout.strip() == "1":
+                break
+            time.sleep(0.01)
+        self.assertEqual(
+            self.tmux("display-message", "-p", "-t", pane_id, "#{pane_dead}").stdout.strip(),
+            "1",
+        )
+        self.assertEqual(
+            self.tmux("display-message", "-p", "-t", "wrap:1", busy_panes_format).stdout.strip(),
+            "0",
+        )
+        self.assertEqual(
+            self.tmux("display-message", "-p", "-t", "wrap:1", busy_tones_format).stdout.strip(),
+            "0",
+        )
+        dead_state = window_state()
+        self.assertEqual(dead_state["busy_activity_count"], 0)
+        self.assertEqual(dead_state["busy_tones"], [])
+        key_after = self.tmux(
+            "display-message", "-p", "-t", self.session_id,
+            "#{E:@tmux-window-wrap-layout-key}",
+        ).stdout.strip()
+        self.assertNotEqual(key_after, key_before)
+        rendered_dead = self.render_runtime(
+            line=0,
+            width=80,
+            animation_tick=12,
+            extra_arguments=("--color-scheme", "dark", "--activity-color-mode", "brand"),
+        )
+        self.assertEqual(rendered_dead.count("▓"), 0)
+        self.assertIn("#[range=window|1]#[fg=blue]#[bg=blue]#[fg=colour15]#[bold] 1:手册 ", rendered_dead)
+
+        # Adding a second live busy pane alongside the retained dead pane counts only the live one.
+        live_pane = self.tmux(
+            "split-window", "-d", "-P", "-F", "#{pane_id}", "-t", "wrap:1", "sleep 120",
+        ).stdout.strip()
+        self.tmux("set-option", "-p", "-t", live_pane, "@tmux-window-wrap-activity", "sleep")
+        self.tmux("set-option", "-p", "-t", live_pane, "@aipane-ident-owner", "sleep")
+        self.tmux("set-option", "-p", "-t", live_pane, "@aipane-ident-tone", "k")
+        self.assertEqual(
+            self.tmux("display-message", "-p", "-t", "wrap:1", busy_panes_format).stdout.strip(),
+            "01",
+        )
+        self.assertEqual(
+            self.tmux("display-message", "-p", "-t", "wrap:1", busy_tones_format).stdout.strip(),
+            "0k",
+        )
+        mixed_state = window_state()
+        self.assertEqual(mixed_state["busy_activity_count"], 1)
+        self.assertEqual(mixed_state["busy_tones"], ["k"])
+        rendered_mixed = self.render_runtime(
+            line=0,
+            width=80,
+            animation_tick=12,
+            extra_arguments=("--color-scheme", "dark", "--activity-color-mode", "brand"),
+        )
+        self.assertEqual(rendered_mixed.count("▓"), 1)
+        self.assertIn("#[range=window|1]#[fg=#59CCC8]▓#[fg=blue]", rendered_mixed)
 
 
 class PowerAndBackoffUnitTests(unittest.TestCase):

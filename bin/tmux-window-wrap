@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 import argparse
-import ctypes
-import inspect
 import json
 import os
 import re
@@ -13,7 +11,6 @@ import subprocess
 import sys
 import threading
 import time
-import traceback
 import unicodedata
 import uuid
 from pathlib import Path
@@ -30,6 +27,8 @@ from agent_activity_contract import (
     ACTIVITY_MARKER_OPTION,
     ACTIVITY_WAITING_OPTION,
     PANE_AGENT_OPTION,
+    PANE_IDENTITY_OWNER_OPTION,
+    PANE_IDENTITY_TONE_OPTION,
     ActivityError,
 )
 from tmux_animation_log import AnimationLog, DEFAULT_LOG
@@ -42,13 +41,34 @@ PANE_ACTIVITY_REFERENCE = "#{" + PANE_ACTIVITY_OPTION + "}"
 PANE_WAITING_OPTION = ACTIVITY_WAITING_OPTION
 PANE_WAITING_REFERENCE = "#{" + PANE_WAITING_OPTION + "}"
 MARKED_BUSY_PANE_FORMAT = (
-    "#{&&:#{!=:"
+    "#{&&:#{!:#{pane_dead}},#{&&:#{!=:"
     + PANE_ACTIVITY_REFERENCE
     + ",},#{==:"
     + PANE_ACTIVITY_REFERENCE
-    + ",#{pane_current_command}}}"
+    + ",#{pane_current_command}}}}"
 )
 BUSY_PANES_FORMAT = "#{P:" + MARKED_BUSY_PANE_FORMAT + "}"
+BRAND_TONE_CODES = ("c", "x", "a", "g", "k", "q", "m", "d")
+NEUTRAL_TONE = "n"
+PANE_IDENTITY_OWNER_REFERENCE = "#{" + PANE_IDENTITY_OWNER_OPTION + "}"
+PANE_IDENTITY_TONE_REFERENCE = "#{" + PANE_IDENTITY_TONE_OPTION + "}"
+BRAND_TONE_REGEX = "^[" + "".join(BRAND_TONE_CODES) + "]$"
+MARKED_BUSY_PANE_TONE_FORMAT = (
+    "#{?"
+    + MARKED_BUSY_PANE_FORMAT
+    + ",#{?#{&&:#{==:"
+    + PANE_IDENTITY_OWNER_REFERENCE
+    + ",#{pane_current_command}},#{m/r:"
+    + BRAND_TONE_REGEX
+    + ","
+    + PANE_IDENTITY_TONE_REFERENCE
+    + "}},"
+    + PANE_IDENTITY_TONE_REFERENCE
+    + ","
+    + NEUTRAL_TONE
+    + "},0}"
+)
+BUSY_PANE_TONES_FORMAT = "#{P:" + MARKED_BUSY_PANE_TONE_FORMAT + "}"
 AGENT_PANES_FORMAT = (
     "#{P:#{&&:#{!:#{pane_dead}},#{==:#{" + PANE_AGENT_OPTION
     + "},#{pane_pid}:#{pane_current_command}}}}"
@@ -120,6 +140,8 @@ RENDERED_REQUEST_OPTION = "@tmux-window-wrap-rendered-request"
 RENDER_KEY_ENVIRONMENT = "TMUX_WINDOW_WRAP_RENDER_KEY"
 ACTIVE_DEPENDENT_ENVIRONMENT = "TMUX_WINDOW_WRAP_ACTIVE_DEPENDENT"
 COLOR_SCHEME_OPTION = "@tmux-window-wrap-color-scheme"
+DEFAULT_ACTIVITY_COLOR_MODE = "mono"
+ACTIVITY_COLOR_MODES = ("brand", "mono")
 DEFAULT_PANE_COUNT_STYLE = "subscript"
 PANE_COUNT_STYLES = ("subscript", "plain", "off")
 SUBSCRIPT_DIGITS = str.maketrans("0123456789", "₀₁₂₃₄₅₆₇₈₉")
@@ -321,6 +343,7 @@ WINDOW_FORMAT = WINDOW_SEPARATOR.join(
         WAITING_WINDOW_FORMAT,
         "#{variation-selector-always-wide}",
         f"#{{w: #{{window_index}}:#{{window_name}}#{{?{WINDOW_SYNC_FORMAT}, ▶,}} }}",
+        BUSY_PANE_TONES_FORMAT,
     )
 )
 STATUS_WIDTH_FORMAT = WINDOW_SEPARATOR.join(
@@ -439,10 +462,96 @@ def activity_levels(phase_offsets, animation_tick):
     )
 
 
+def _normalize_pane_palettes(phase_offsets, palette):
+    count = len(phase_offsets)
+    if count == 0:
+        return ()
+    if (
+        isinstance(palette, (tuple, list))
+        and palette
+        and not isinstance(palette[0], str)
+    ):
+        if len(palette) != count:
+            raise ValueError(
+                f"expected {count} pane palettes, got {len(palette)}"
+            )
+        return tuple(palette)
+    return (palette,) * count
+
+
+_AGENT_TONES_MODULE = None
+
+
+def _agent_tones():
+    global _AGENT_TONES_MODULE
+    if _AGENT_TONES_MODULE is None:
+        import agent_tones as module
+
+        _AGENT_TONES_MODULE = module
+    return _AGENT_TONES_MODULE
+
+
+def _resolve_tone_anchors(raw):
+    tones = _agent_tones()
+    if raw is None or raw is tones.DEFAULT_TONE_ANCHORS:
+        return tones.DEFAULT_TONE_ANCHORS
+    if isinstance(raw, str):
+        return tones.parse_tone_anchors_spec(raw)
+    if isinstance(raw, dict):
+        anchors = dict(tones.DEFAULT_TONE_ANCHORS)
+        for code, pair in raw.items():
+            if code not in anchors:
+                continue
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                cur_light, cur_dark = anchors[code]
+                light_hex = tones.normalize_hex_color(pair[0]) or cur_light
+                dark_hex = tones.normalize_hex_color(pair[1]) or cur_dark
+                anchors[code] = (light_hex, dark_hex)
+        return anchors
+    return tones.DEFAULT_TONE_ANCHORS
+
+
+def _window_busy_tones(window, count):
+    if count <= 0:
+        return ()
+    raw_tones = window.get("busy_tones")
+    if isinstance(raw_tones, (list, tuple)) and len(raw_tones) == count:
+        return tuple(raw_tones)
+    if isinstance(raw_tones, str) and len(raw_tones) == count:
+        return tuple(raw_tones)
+    return (NEUTRAL_TONE,) * count
+
+
+def _brand_pane_palettes(
+    window,
+    count,
+    scheme,
+    activity_palettes,
+    tone_anchors,
+):
+    if count <= 0:
+        return ()
+    tones = _agent_tones()
+    neutral_palette = None
+    resolved_anchors = _resolve_tone_anchors(tone_anchors)
+    palettes = []
+    for tone in _window_busy_tones(window, count):
+        anchor = tones.tone_anchor_for_scheme(tone, scheme, resolved_anchors)
+        if anchor:
+            palettes.append(tones.derive_oklab_ramp(anchor, scheme))
+        else:
+            if neutral_palette is None:
+                neutral_palette = activity_palettes[scheme]["inactive"]
+            palettes.append(neutral_palette)
+    return tuple(palettes)
+
+
 def activity_indicator(phase_offsets, animation_tick, palette):
+    pane_palettes = _normalize_pane_palettes(phase_offsets, palette)
+    levels = activity_levels(phase_offsets, animation_tick)
     return "".join(
-        f"#[fg=#{palette[level]}]{ACTIVITY_GLYPH}"
-        for level in activity_levels(phase_offsets, animation_tick)
+        f"#[fg=#{pane_palette[level]}]{ACTIVITY_GLYPH}"
+        for pane_palette, level in zip(pane_palettes, levels)
     )
 
 
@@ -497,6 +606,40 @@ def color_scheme_reference(option):
         # The animator's OS probe is only a fallback for older terminals.
         return "#{?client_theme,#{client_theme},#{" + COLOR_SCHEME_OPTION + "}}"
     return "#{" + option + "}"
+
+
+def static_activity_indicator_format(
+    phase_offsets,
+    animation_tick,
+    color_scheme_option,
+    light_palette,
+    dark_palette,
+):
+    light_indicator = activity_indicator(
+        phase_offsets,
+        animation_tick,
+        light_palette,
+    )
+    if not light_indicator:
+        return ""
+    if not color_scheme_option:
+        return light_indicator
+
+    dark_indicator = activity_indicator(
+        phase_offsets,
+        animation_tick,
+        dark_palette,
+    )
+    scheme_reference = color_scheme_reference(color_scheme_option)
+    return (
+        "#{?#{==:"
+        + scheme_reference
+        + ",dark},"
+        + dark_indicator
+        + ","
+        + light_indicator
+        + "}"
+    )
 
 
 def activity_indicator_format(
@@ -712,6 +855,8 @@ def render_window(
     pane_count_text_style="",
     pane_count_active_text_style="",
     live_active=False,
+    activity_color_mode=DEFAULT_ACTIVITY_COLOR_MODE,
+    tone_anchors=None,
 ):
     if live_active:
         # Cache both appearances, not the selection from this job's snapshot.
@@ -723,6 +868,8 @@ def render_window(
                 activity_palettes, color_scheme, animation_variable,
                 color_scheme_option, pane_count_style, pane_count_text_style,
                 pane_count_active_text_style,
+                activity_color_mode=activity_color_mode,
+                tone_anchors=tone_anchors,
             )
             for selected_id in (window["id"], None)
         ]
@@ -735,54 +882,72 @@ def render_window(
     synchronized = window.get("synchronized", False)
     waiting = bool(window.get("waiting", False))
     active = window["id"] == active_id
-    palette_role = "active" if active else "inactive"
-    palettes = (
-        DEFAULT_WAITING_ACTIVITY_PALETTES if waiting else activity_palettes
-    )
-    if animation_variable and color_scheme_option:
-        pane_activity = activity_indicator_format(
-            activity_phase_offsets,
-            animation_variable,
-            color_scheme_option,
-            palettes["light"][palette_role],
-            palettes["dark"][palette_role],
-        )
-    elif animation_variable:
-        pane_activity = animated_activity_indicator(
-            activity_phase_offsets,
-            animation_variable,
-            palettes[color_scheme][palette_role],
-        )
-    elif color_scheme_option:
-        light_indicator = activity_indicator(
-            activity_phase_offsets,
-            animation_tick,
-            palettes["light"][palette_role],
-        )
-        if light_indicator:
-            dark_indicator = activity_indicator(
+    use_brand_tones = not waiting and activity_color_mode == "brand"
+    if not activity_phase_offsets:
+        pane_activity = ""
+    else:
+        if use_brand_tones:
+            pane_count = len(activity_phase_offsets)
+            if color_scheme_option:
+                light_palette = _brand_pane_palettes(
+                    window, pane_count, "light", activity_palettes, tone_anchors,
+                )
+                dark_palette = _brand_pane_palettes(
+                    window, pane_count, "dark", activity_palettes, tone_anchors,
+                )
+                scheme_palette = None
+            else:
+                light_palette = None
+                dark_palette = None
+                scheme_palette = _brand_pane_palettes(
+                    window,
+                    pane_count,
+                    color_scheme,
+                    activity_palettes,
+                    tone_anchors,
+                )
+        else:
+            palette_role = "active" if active else "inactive"
+            palettes = (
+                DEFAULT_WAITING_ACTIVITY_PALETTES if waiting else activity_palettes
+            )
+            if color_scheme_option:
+                light_palette = palettes["light"][palette_role]
+                dark_palette = palettes["dark"][palette_role]
+                scheme_palette = None
+            else:
+                light_palette = None
+                dark_palette = None
+                scheme_palette = palettes[color_scheme][palette_role]
+
+        if animation_variable and color_scheme_option:
+            pane_activity = activity_indicator_format(
+                activity_phase_offsets,
+                animation_variable,
+                color_scheme_option,
+                light_palette,
+                dark_palette,
+            )
+        elif animation_variable:
+            pane_activity = animated_activity_indicator(
+                activity_phase_offsets,
+                animation_variable,
+                scheme_palette,
+            )
+        elif color_scheme_option:
+            pane_activity = static_activity_indicator_format(
                 activity_phase_offsets,
                 animation_tick,
-                palettes["dark"][palette_role],
-            )
-            scheme_reference = color_scheme_reference(color_scheme_option)
-            pane_activity = (
-                "#{?#{==:"
-                + scheme_reference
-                + ",dark},"
-                + dark_indicator
-                + ","
-                + light_indicator
-                + "}"
+                color_scheme_option,
+                light_palette,
+                dark_palette,
             )
         else:
-            pane_activity = ""
-    else:
-        pane_activity = activity_indicator(
-            activity_phase_offsets,
-            animation_tick,
-            palettes[color_scheme][palette_role],
-        )
+            pane_activity = activity_indicator(
+                activity_phase_offsets,
+                animation_tick,
+                scheme_palette,
+            )
     waiting_inactive_style = ""
     waiting_inactive_fg = ""
     if waiting and not active:
@@ -793,7 +958,7 @@ def render_window(
     if pane_activity:
         if waiting:
             pane_activity += "#[fg=colour231]" if active else waiting_inactive_fg
-        else:
+        elif not (use_brand_tones and active):
             name_colour = "colour15" if active else "colour7"
             pane_activity += f"#[fg={name_colour}]"
     escaped_name = window["name"].replace("#", "##")
@@ -821,12 +986,19 @@ def render_window(
             if synchronized:
                 rendered += "▶ "
             return rendered + "#[bg=default]#[default]#[norange]"
-        rendered = (
-            f"{window_range}#[fg=blue]#[bg=blue]"
-            f"#[fg=colour15]#[bold]"
-            f"{inner_padding}{pane_activity}"
-            f"{index_label}:{escaped_name} "
-        )
+        if use_brand_tones and pane_activity:
+            rendered = (
+                f"{window_range}{pane_activity}#[fg=blue]#[bg=blue]"
+                f"#[fg=colour15]#[bold]"
+                f"{index_label}:{escaped_name} "
+            )
+        else:
+            rendered = (
+                f"{window_range}#[fg=blue]#[bg=blue]"
+                f"#[fg=colour15]#[bold]"
+                f"{inner_padding}{pane_activity}"
+                f"{index_label}:{escaped_name} "
+            )
         if synchronized:
             rendered += "#[fg=red]▶ "
         return rendered + "#[bg=default]#[fg=blue]#[default]#[norange]"
@@ -908,10 +1080,27 @@ def render(payload, line):
         "activity_palettes",
         DEFAULT_ACTIVITY_PALETTES,
     )
+    activity_color_mode = payload.get(
+        "activity_color_mode",
+        DEFAULT_ACTIVITY_COLOR_MODE,
+    )
+    if activity_color_mode not in ACTIVITY_COLOR_MODES:
+        activity_color_mode = DEFAULT_ACTIVITY_COLOR_MODE
     activity_phases_by_window = distribute_activity_phases(
         payload["windows"]
     )
     windows_by_id = {window["id"]: window for window in payload["windows"]}
+    raw_tone_anchors = payload.get("tone_anchors")
+    tone_anchors = (
+        _resolve_tone_anchors(raw_tone_anchors)
+        if activity_color_mode == "brand"
+        and any(
+            not windows_by_id[window_id].get("waiting")
+            and activity_phases_by_window[window_id]
+            for window_id in layout["lines"][line]
+        )
+        else raw_tone_anchors
+    )
     if line > 0:
         overflow = payload["windows"][len(layout["lines"][0]) :]
         prefix = " " * second_line_indent(payload, overflow)
@@ -931,6 +1120,8 @@ def render(payload, line):
             count_text_style,
             count_active_text_style,
             payload.get("live_active", False),
+            activity_color_mode=activity_color_mode,
+            tone_anchors=tone_anchors,
         )
         for window_id in layout["lines"][line]
     )
@@ -1293,6 +1484,9 @@ class _DarwinSystemProbes:
     _CF_NUMBER_INT_TYPE = 9
 
     def __init__(self):
+        import ctypes
+
+        self._ctypes = ctypes
         self.cf = ctypes.CDLL(
             "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
         )
@@ -1401,9 +1595,9 @@ class _DarwinSystemProbes:
         if type_id == self._bool_type_id:
             return bool(self.cf.CFBooleanGetValue(value))
         if type_id == self._num_type_id:
-            num = ctypes.c_int(0)
+            num = self._ctypes.c_int(0)
             if self.cf.CFNumberGetValue(
-                value, self._CF_NUMBER_INT_TYPE, ctypes.byref(num)
+                value, self._CF_NUMBER_INT_TYPE, self._ctypes.byref(num)
             ):
                 return bool(num.value)
         return None
@@ -1415,7 +1609,7 @@ class _DarwinSystemProbes:
         if not value:
             return "light"
         try:
-            buf = ctypes.create_string_buffer(64)
+            buf = self._ctypes.create_string_buffer(64)
             if self.cf.CFStringGetCString(value, buf, 64, self._UTF8):
                 text = buf.value.decode("utf-8", "replace").strip().lower()
                 return "dark" if text == "dark" else "light"
@@ -1461,7 +1655,7 @@ class _DarwinSystemProbes:
                             source_type, self._UTF8
                         )
                         if not raw:
-                            buf = ctypes.create_string_buffer(64)
+                            buf = self._ctypes.create_string_buffer(64)
                             if self.cf.CFStringGetCString(
                                 source_type, buf, 64, self._UTF8
                             ):
@@ -1607,6 +1801,8 @@ def _snapshot_presence_table(process_snapshot, listed_panes):
         if pid > 0:
             pane_pids.append(pid)
     try:
+        import inspect
+
         params = inspect.signature(process_snapshot.presence_table).parameters
     except (TypeError, ValueError):
         params = {}
@@ -2613,6 +2809,8 @@ def run_animation_with_error_log(
         reason = "activity_error"
         log.emit("activity_error", level="error", error=str(error)[:4096])
     except Exception:
+        import traceback
+
         reason = "crashed"
         log.emit(
             "crashed", level="error", message="tmux-window-wrap animator crashed",
@@ -2729,18 +2927,35 @@ def load_tmux_payload(arguments):
             if value.isdecimal() and int(value) > 0:
                 client_widths.append(int(value))
             continue
-        (
-            window_id,
-            index,
-            name,
-            active,
-            synchronized,
-            pane_activity_flags,
-            agent_flags,
-            waiting_flag,
-            variation_selector_always_wide,
-            label_width,
-        ) = record.split(WINDOW_SEPARATOR, 9)
+        fields = record.split(WINDOW_SEPARATOR, 10)
+        if len(fields) == 11:
+            (
+                window_id,
+                index,
+                name,
+                active,
+                synchronized,
+                pane_activity_flags,
+                agent_flags,
+                waiting_flag,
+                variation_selector_always_wide,
+                label_width,
+                busy_tone_flags,
+            ) = fields
+        else:
+            (
+                window_id,
+                index,
+                name,
+                active,
+                synchronized,
+                pane_activity_flags,
+                agent_flags,
+                waiting_flag,
+                variation_selector_always_wide,
+                label_width,
+            ) = fields
+            busy_tone_flags = ""
         is_synchronized = synchronized == "1"
         label = f" {index}:{name}"
         if is_synchronized:
@@ -2749,6 +2964,12 @@ def load_tmux_payload(arguments):
         measured_width = int(label_width)
         if variation_selector_always_wide != "0":
             measured_width += vs16_width_adjustment(label)
+        busy_activity_count = pane_activity_flags.count("1")
+        busy_tones = [
+            character for character in busy_tone_flags if character != "0"
+        ]
+        if len(busy_tones) != busy_activity_count:
+            busy_tones = [NEUTRAL_TONE] * busy_activity_count
         windows.append(
             {
                 "id": window_id,
@@ -2758,7 +2979,8 @@ def load_tmux_payload(arguments):
                 "display_width": measured_width,
                 "synchronized": is_synchronized,
                 "agent_count": agent_flags.count("1"),
-                "busy_activity_count": pane_activity_flags.count("1"),
+                "busy_activity_count": busy_activity_count,
+                "busy_tones": busy_tones,
                 "waiting": waiting_flag == "1",
             }
         )
@@ -2838,6 +3060,11 @@ def load_tmux_payload(arguments):
                 ),
             },
         },
+        "activity_color_mode": (
+            getattr(arguments, "activity_color_mode", None)
+            or DEFAULT_ACTIVITY_COLOR_MODE
+        ),
+        "tone_anchors": getattr(arguments, "tone_anchors", None),
         "active": active_id,
         "windows": windows,
     }
@@ -2998,6 +3225,17 @@ def main():
         type=parse_palette,
         default=DEFAULT_ACTIVITY_PALETTES["dark"]["active"],
     )
+    render_parser.add_argument(
+        "--activity-color-mode",
+        choices=ACTIVITY_COLOR_MODES,
+        default=None,
+        help="colour mode for busy activity cells: per-brand tones or monochrome",
+    )
+    render_parser.add_argument(
+        "--tone-anchors",
+        default=None,
+        help="comma-separated code:LIGHT/DARK hex overrides for brand tone anchors",
+    )
     storage = render_parser.add_mutually_exclusive_group()
     storage.add_argument("--store-option")
     storage.add_argument(
@@ -3115,6 +3353,8 @@ def main():
             "pane_count_style",
             "pane_count_text_style",
             "pane_count_active_text_style",
+            "activity_color_mode",
+            "tone_anchors",
         ):
             value = getattr(arguments, key)
             if value is not None:

@@ -5649,6 +5649,386 @@ class AgentActivityTests(unittest.TestCase):
                 )
             )
 
+    def test_report_syncs_identity_before_wake_coalesces_refresh_and_swallows_errors(self) -> None:
+        import agent_identity
+        from agent_activity import ACTIVITY_FIELD_SEPARATOR, TmuxActivityAdapter
+
+        options: dict[str, str] = {}
+
+        def pane_row() -> str:
+            return ACTIVITY_FIELD_SEPARATOR.join(
+                (
+                    "%7",
+                    "claude",
+                    "work:@1.%7",
+                    "/dev/ttys007",
+                    "/private/tmp/tmux-501/default",
+                    "1001",
+                    "20001",
+                    options.get("@tmux-window-wrap-activity", ""),
+                    options.get("@tmux-window-wrap-activity-reporter", ""),
+                    options.get("@tmux-window-wrap-activity-updated-at", ""),
+                    options.get("@tmux-window-wrap-activity-record", ""),
+                    options.get("@tmux-window-wrap-waiting", ""),
+                )
+            )
+
+        def fake_runner(_sock, *args):
+            if args[:3] == ("display-message", "-p", "-t"):
+                return subprocess.CompletedProcess(args, 0, pane_row() + "\n", "")
+            if args[:2] == ("set-option", "-p"):
+                if args[2] == "-u":
+                    options.pop(args[5], None)
+                else:
+                    options[args[4]] = args[5]
+                return subprocess.CompletedProcess(args, 0, "", "")
+            if args and args[0] in {"set-environment", "list-clients", "refresh-client"}:
+                return subprocess.CompletedProcess(args, 0, "", "")
+            return subprocess.CompletedProcess(args, 1, "", f"unexpected: {args}")
+
+        adapter = TmuxActivityAdapter(socket_name="order-test", runner=fake_runner, environment={})
+        activity = AgentActivity(
+            adapter=adapter,
+            environment={},
+            process_identity=lambda _p: {"pid": 123, "started_at": "Thu Dec 10 13:00:00 2026"},
+            process_matches=lambda proc, _p: proc.get("pid") == 123,
+        )
+
+        # 1. Busy transition (should_wake=True): busy marker persisted first, then
+        #    publish_pane_identity runs before _wake_best_effort with refresh=False
+        #    and bounded lock_timeout so wake broadcasts a single unified refresh.
+        events: list[tuple[object, ...]] = []
+
+        def fake_publish(pane_id, **kwargs):
+            self.assertEqual(options.get("@tmux-window-wrap-activity"), "claude")
+            events.append(("publish", pane_id, kwargs.get("refresh"), kwargs.get("lock_timeout")))
+            return True
+
+        def fake_wake():
+            events.append(("wake",))
+
+        with mock.patch.object(agent_identity, "publish_pane_identity", side_effect=fake_publish), \
+             mock.patch.object(activity, "_wake_best_effort", side_effect=fake_wake):
+            result = activity.report(
+                "%7",
+                "busy",
+                {
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "sid-1",
+                    "model": {"id": "qwen4-max", "display_name": "Qwen 4 Max"},
+                },
+                owner="claude",
+                now_ms=1_700_000_000_000,
+            )
+        self.assertTrue(result.accepted)
+        self.assertTrue(result.changed)
+        self.assertEqual(result.state, "busy")
+        self.assertEqual(
+            events,
+            [("publish", "%7", False, 0.35), ("wake",)],
+        )
+
+        # 2. Unchanged busy StatusLine poll (should_wake=False): no wake, so
+        #    publish_pane_identity receives refresh=True to refresh the top bar itself.
+        events.clear()
+        with mock.patch.object(agent_identity, "publish_pane_identity", side_effect=fake_publish), \
+             mock.patch.object(activity, "_wake_best_effort", side_effect=fake_wake):
+            poll_result = activity.report(
+                "%7",
+                "busy",
+                {
+                    "hook_event_name": "StatusLine",
+                    "session_id": "sid-1",
+                    "model": {"id": "kimi-k3", "display_name": "Kimi K3"},
+                },
+                owner="claude",
+                now_ms=1_700_000_000_500,
+            )
+        self.assertTrue(poll_result.accepted)
+        self.assertFalse(poll_result.changed)
+        self.assertEqual(
+            events,
+            [("publish", "%7", True, 0.35)],
+        )
+
+        # 3. If _sync_identity_from_report raises, report() swallows the error and still wakes.
+        wake_calls: list[str] = []
+        with mock.patch.object(
+            activity,
+            "_sync_identity_from_report",
+            side_effect=RuntimeError("synthetic identity failure"),
+        ), mock.patch.object(
+            activity,
+            "_wake_best_effort",
+            side_effect=lambda: wake_calls.append("wake"),
+        ):
+            idle_result = activity.report(
+                "%7",
+                "idle",
+                {"hook_event_name": "Stop", "session_id": "sid-1"},
+                owner="claude",
+                now_ms=1_700_000_001_000,
+            )
+        self.assertTrue(idle_result.accepted)
+        self.assertTrue(idle_result.changed)
+        self.assertEqual(idle_result.state, "idle")
+        self.assertEqual(wake_calls, ["wake"])
+
+    def test_report_and_aipane_agy_persist_activity_under_contended_identity_lock(self) -> None:
+        import importlib.machinery
+        import importlib.util
+        import io
+        import time as time_mod
+        import agent_identity
+        from agent_activity import ACTIVITY_FIELD_SEPARATOR, TmuxActivityAdapter
+
+        agy_path = ROOT / "bin" / "aipane-agy"
+        loader = importlib.machinery.SourceFileLoader("aipane_agy_mod", str(agy_path))
+        spec = importlib.util.spec_from_loader("aipane_agy_mod", loader)
+        assert spec is not None
+        agy_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(agy_mod)
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            env = {
+                "HOME": raw_tmp,
+                "XDG_STATE_HOME": raw_tmp,
+                "XDG_RUNTIME_DIR": raw_tmp,
+                "AGY_NOTIFY_DRY_RUN": "1",
+            }
+            lock_key = "/private/tmp/tmux-501/default:1001"
+
+            def make_tmux_harness(command: str, initial_options: dict[str, str]):
+                options = dict(initial_options)
+                wake_events: list[str] = []
+
+                def pane_row() -> str:
+                    return ACTIVITY_FIELD_SEPARATOR.join(
+                        (
+                            "%7",
+                            command,
+                            "work:@1.%7",
+                            "/dev/ttys007",
+                            "/private/tmp/tmux-501/default",
+                            "1001",
+                            "20001",
+                            options.get("@tmux-window-wrap-activity", ""),
+                            options.get("@tmux-window-wrap-activity-reporter", ""),
+                            options.get("@tmux-window-wrap-activity-updated-at", ""),
+                            options.get("@tmux-window-wrap-activity-record", ""),
+                            options.get("@tmux-window-wrap-waiting", ""),
+                        )
+                    )
+
+                def fake_runner(_sock, *args):
+                    if args[:3] == ("display-message", "-p", "-t"):
+                        return subprocess.CompletedProcess(args, 0, pane_row() + "\n", "")
+                    if args[:2] == ("set-option", "-p"):
+                        if args[2] == "-u":
+                            options.pop(args[5], None)
+                        else:
+                            options[args[4]] = args[5]
+                        return subprocess.CompletedProcess(args, 0, "", "")
+                    if args and args[0] == "set-environment":
+                        wake_events.append("wake")
+                        return subprocess.CompletedProcess(args, 0, "", "")
+                    if args and args[0] in {"list-clients", "refresh-client"}:
+                        return subprocess.CompletedProcess(args, 0, "", "")
+                    return subprocess.CompletedProcess(args, 1, "", f"unexpected: {args}")
+
+                def fake_identity_subprocess(cmd, **_kwargs):
+                    if "display-message" in cmd:
+                        ident_row = ACTIVITY_FIELD_SEPARATOR.join(
+                            (
+                                "%7",
+                                command,
+                                "/dev/ttys007",
+                                "/private/tmp/tmux-501/default",
+                                "1001",
+                                "20001",
+                                "0",
+                                options.get("@aipane-ident-owner", ""),
+                                options.get("@aipane-ident-chip", ""),
+                                options.get("@aipane-ident-tone", ""),
+                                options.get("@aipane-ident-record", ""),
+                            )
+                        )
+                        return subprocess.CompletedProcess(cmd, 0, ident_row + "\n", "")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                return options, wake_events, fake_runner, fake_identity_subprocess
+
+            # 1. AgentActivity.report() under a permanently held identity lock skips
+            #    the lock within its short timeout and still persists busy + wakes.
+            options, wake_events, fake_runner, fake_ident_run = make_tmux_harness("claude", {})
+            adapter = TmuxActivityAdapter(socket_name="lock-claude", runner=fake_runner, environment=env)
+            activity = AgentActivity(
+                adapter=adapter,
+                environment=env,
+                process_identity=lambda _p: {"pid": 123, "started_at": "Thu Dec 10 13:00:00 2026"},
+                process_matches=lambda proc, _p: proc.get("pid") == 123,
+            )
+            with agent_identity._pane_identity_lock(lock_key, "%7", env) as held:
+                self.assertTrue(held)
+                with mock.patch.object(agent_identity.subprocess, "run", side_effect=fake_ident_run):
+                    started = time_mod.monotonic()
+                    res = activity.report(
+                        "%7",
+                        "busy",
+                        {
+                            "hook_event_name": "UserPromptSubmit",
+                            "session_id": "sid-lock",
+                            "model": {"id": "qwen4-max", "display_name": "Qwen 4 Max"},
+                        },
+                        owner="claude",
+                        now_ms=1_700_000_000_000,
+                    )
+                    elapsed = time_mod.monotonic() - started
+            self.assertTrue(res.accepted)
+            self.assertTrue(res.changed)
+            self.assertEqual(options.get("@tmux-window-wrap-activity"), "claude")
+            self.assertEqual(wake_events, ["wake"])
+            self.assertLess(elapsed, 1.5, f"contended identity lock blocked report for {elapsed:.2f}s")
+
+            # 2. bin/aipane-agy Stop under a permanently held identity lock persists
+            #    idle immediately (clearing busy marker) and completes well inside 5s.
+            agy_options, agy_wakes, agy_runner, agy_ident_run = make_tmux_harness(
+                "agy",
+                {
+                    "@tmux-window-wrap-activity": "agy",
+                    "@tmux-window-wrap-activity-reporter": "agy",
+                    "@tmux-window-wrap-activity-updated-at": "1700000000000",
+                },
+            )
+            stop_record = {
+                "pane": "%7",
+                "state": "idle",
+                "session_id": "conv-123",
+                "title": "Stop Title",
+                "model": {"id": "gemini-4-neon", "display_name": "Gemini 4 Neon", "effort": "high"},
+            }
+
+            class FakeStopIntegration:
+                def __init__(self, _env):
+                    pass
+
+                def hook(self, _mode, _payload, *, paired_questions=True):
+                    return stop_record, []
+
+            def build_agy_adapter(*, environment=None, **_kwargs):
+                return TmuxActivityAdapter(socket_name="lock-agy", runner=agy_runner, environment=environment)
+
+            with agent_identity._pane_identity_lock(lock_key, "%7", env) as held:
+                self.assertTrue(held)
+                with mock.patch.object(agy_mod, "AgyIntegration", FakeStopIntegration), \
+                     mock.patch.object(agy_mod, "TmuxActivityAdapter", side_effect=build_agy_adapter), \
+                     mock.patch("agy_sessions.current_session", return_value=stop_record), \
+                     mock.patch.object(agent_identity.subprocess, "run", side_effect=agy_ident_run), \
+                     mock.patch.object(sys, "argv", ["aipane-agy", "Stop"]), \
+                     mock.patch.object(sys, "stdin", io.StringIO("{}")), \
+                     mock.patch.object(sys, "stdout", io.StringIO()), \
+                     mock.patch.dict(os.environ, env):
+                    started = time_mod.monotonic()
+                    rc = agy_mod.main()
+                    elapsed = time_mod.monotonic() - started
+            self.assertEqual(rc, 0)
+            self.assertEqual(agy_options.get("@tmux-window-wrap-activity", ""), "")
+            self.assertEqual(agy_wakes, ["wake"])
+            self.assertLess(elapsed, 1.5, f"contended identity lock blocked bin/aipane-agy for {elapsed:.2f}s")
+
+            # 3. bin/aipane-agy uncontended new turn (should_wake=True) persists busy first,
+            #    publishes identity with refresh=False + lock_timeout=0.35 before wake;
+            #    unchanged StatusLine poll (should_wake=False) publishes with refresh=True;
+            #    and publish failure does not block activity persistence or wake.
+            live_options, live_wakes, live_runner, _ = make_tmux_harness("agy", {})
+            turn_events: list[tuple[object, ...]] = []
+            current_record = {
+                "pane": "%7",
+                "state": "busy",
+                "session_id": "conv-123",
+                "title": "Turn Title",
+                "model": {"id": "gemini-4-neon", "display_name": "Gemini 4 Neon", "effort": "high"},
+            }
+
+            class FakeTurnIntegration:
+                def __init__(self, _env):
+                    pass
+
+                def status(self, _payload):
+                    return current_record, []
+
+                def hook(self, _mode, _payload, *, paired_questions=True):
+                    return current_record, []
+
+            def build_live_adapter(*, environment=None, **_kwargs):
+                return TmuxActivityAdapter(socket_name="live-agy", runner=live_runner, environment=environment)
+
+            def record_publish(pane_id, **kwargs):
+                self.assertEqual(live_options.get("@tmux-window-wrap-activity"), "agy")
+                turn_events.append((
+                    "publish",
+                    pane_id,
+                    kwargs.get("harness"),
+                    kwargs.get("model_id"),
+                    kwargs.get("refresh"),
+                    kwargs.get("lock_timeout"),
+                ))
+                return True
+
+            orig_wake = AgentActivity._wake_best_effort
+
+            def record_wake(self_act):
+                turn_events.append(("wake",))
+                orig_wake(self_act)
+
+            with mock.patch.object(agy_mod, "AgyIntegration", FakeTurnIntegration), \
+                 mock.patch.object(agy_mod, "TmuxActivityAdapter", side_effect=build_live_adapter), \
+                 mock.patch("agy_sessions.current_session", side_effect=lambda **_kw: current_record), \
+                 mock.patch.object(agent_identity, "publish_pane_identity", side_effect=record_publish), \
+                 mock.patch.object(AgentActivity, "_wake_best_effort", record_wake), \
+                 mock.patch.dict(os.environ, env):
+                with mock.patch.object(sys, "argv", ["aipane-agy", "PreInvocation"]), \
+                     mock.patch.object(sys, "stdin", io.StringIO("{}")), \
+                     mock.patch.object(sys, "stdout", io.StringIO()):
+                    self.assertEqual(agy_mod.main(), 0)
+                self.assertEqual(
+                    turn_events,
+                    [("publish", "%7", "antigravity", "gemini-4-neon", False, 0.35), ("wake",)],
+                )
+
+                turn_events.clear()
+                current_record = {
+                    **current_record,
+                    "model": {"id": "gemini-4-carbon", "display_name": "Gemini 4 Carbon", "effort": "max"},
+                }
+                with mock.patch.object(sys, "argv", ["aipane-agy", "status"]), \
+                     mock.patch.object(sys, "stdin", io.StringIO("{}")), \
+                     mock.patch.object(sys, "stdout", io.StringIO()):
+                    self.assertEqual(agy_mod.main(), 0)
+                self.assertEqual(
+                    turn_events,
+                    [("publish", "%7", "antigravity", "gemini-4-carbon", True, 0.35)],
+                )
+
+            # Publish failure during Stop must still clear busy marker and wake.
+            live_wakes.clear()
+            current_record = {**current_record, "state": "idle"}
+            with mock.patch.object(agy_mod, "AgyIntegration", FakeTurnIntegration), \
+                 mock.patch.object(agy_mod, "TmuxActivityAdapter", side_effect=build_live_adapter), \
+                 mock.patch("agy_sessions.current_session", side_effect=lambda **_kw: current_record), \
+                 mock.patch.object(
+                     agent_identity,
+                     "publish_pane_identity",
+                     side_effect=RuntimeError("identity boom"),
+                 ), \
+                 mock.patch.object(sys, "argv", ["aipane-agy", "Stop"]), \
+                 mock.patch.object(sys, "stdin", io.StringIO("{}")), \
+                 mock.patch.object(sys, "stdout", io.StringIO()), \
+                 mock.patch.dict(os.environ, env):
+                self.assertEqual(agy_mod.main(), 0)
+            self.assertEqual(live_options.get("@tmux-window-wrap-activity", ""), "")
+            self.assertEqual(live_wakes, ["wake"])
+
 
 if __name__ == "__main__":
     unittest.main()

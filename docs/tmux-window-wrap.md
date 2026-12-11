@@ -160,13 +160,28 @@ the status cache during activity reconciliation so tabs update immediately.
 Beside the activity badge, each live agent pane shows a compact pure-ASCII
 identity chip (`<ai-key>/<model-short>`, e.g. `a/neon`, `c/qwen4`, `c/k3`,
 `g/4.7`, `x/astra`, `d/flash`, `k/k3.1`, `m/m4`) before `#{pane_title}` without
-adding extra colours or square brackets. When the active model is not yet
-confirmed, only the harness key (`a`/`c`/`x`/`g`/`d`/`p`/`k`/`m`) is shown.
-Identity persists while an agent is idle and hides automatically as soon as the
-pane exits to a shell or dies (guarded by `@aipane-ident-owner ==
+background pills or square brackets. When the active model is not yet confirmed,
+only the harness key (`a`/`c`/`x`/`g`/`d`/`p`/`k`/`m`) is shown. Identity
+persists while an agent is idle and hides automatically as soon as the pane
+exits to a shell or dies (guarded by `@aipane-ident-owner ==
 #{pane_current_command}`). Full harness name, model display name, raw model ID,
 and reasoning `effort` appear in the `⌘⌥P` (`prefix+Q`) session picker columns
 and preview pane, and are searchable directly in the filter box.
+
+Each live pane also projects a single-character brand tone code in
+`@aipane-ident-tone` derived from its active model family (`lib/agent_tones.py`):
+`c` (Claude), `g` (Grok), `x` (OpenAI), `k` (Kimi), `a` (Gemini), `d` (DeepSeek),
+`q` (Qwen), `m` (MiniMax), or `n` (neutral, including `glm-*`, `mimo-*`, and
+unknown models). When a model is not yet confirmed, single-brand CLIs fall back
+to their native brand (`a`/`x`/`g`/`k`/`m`/`d`), while multi-model routers
+(`claude`, `pi`) stay neutral (`n`) so tabs do not flash a wrong colour on
+startup. In the pane top bar, `@aipane-pane-ident` retains its plain-text value
+while the workstation border colours the chip text with the active theme's peak
+brand foreground colour (bold when focused or busy/waiting, regular weight when
+idle in the background, leaving borders, titles, badges, and pick modes
+untouched; `n` stays uncoloured). Controlled via `@aipane-pane-ident-color`
+(`auto` default, which disables chip tinting when
+`@tmux-window-wrap-activity-color-mode` is `mono`, plus `on` and `off`).
 
 The existing activity probe projects waiting only on changes. It reads
 Antigravity's approval flag and matched `ask_question` hook IDs, Claude's
@@ -542,25 +557,68 @@ writing to an obsolete backup. If file creation, writing, or rotation fails,
 the diagnostic and event fall back to stderr without stopping the animation.
 
 Four thirteen-colour palettes cover active/inactive windows in light/dark
-terminal themes:
+terminal themes, and brand tones add per-pane colour coding on top:
 
 ```tmux
+# Brand tone mode: 'brand' (default) colours each busy ▓ by model family;
+# 'mono' restores the monochrome palettes below.
+set -g @tmux-window-wrap-activity-color-mode 'brand'
+# Pane top-bar chip tinting: 'auto' (follows activity mode), 'on', or 'off'.
+set -g @aipane-pane-ident-color 'auto'
+
+# Override any of the 8 brand peak anchors (6-digit hex, light / dark):
+# codes: c (claude), g (grok), x (openai), k (kimi),
+#        a (gemini), d (deepseek), q (qwen), m (minimax)
+set -g @aipane-tone-light-c '9E561B'
+set -g @aipane-tone-dark-c 'E89A60'
+set -g @aipane-tone-light-g '846B12'
+set -g @aipane-tone-dark-g 'DFC163'
+set -g @aipane-tone-light-x '2D7743'
+set -g @aipane-tone-dark-x '7AC986'
+set -g @aipane-tone-light-k '0E777A'
+set -g @aipane-tone-dark-k '59CCC8'
+set -g @aipane-tone-light-a '1A6BA8'
+set -g @aipane-tone-dark-a '65B4F0'
+set -g @aipane-tone-light-d '4B59A8'
+set -g @aipane-tone-dark-d '8E9BF0'
+set -g @aipane-tone-light-q '7450A8'
+set -g @aipane-tone-dark-q 'B995F0'
+set -g @aipane-tone-light-m '99488C'
+set -g @aipane-tone-dark-m 'DE8BCE'
+
+# Monochrome fallback palettes (also used for neutral 'n' busy panes in brand mode):
 set -g @tmux-window-wrap-activity-light-inactive 'RRGGBB,...'
 set -g @tmux-window-wrap-activity-light-active 'RRGGBB,...'
 set -g @tmux-window-wrap-activity-dark-inactive 'RRGGBB,...'
 set -g @tmux-window-wrap-activity-dark-active 'RRGGBB,...'
 ```
 
-Set personal palettes before sourcing `conf/tmux-window-wrap.conf`. The public
-fragment supplies neutral fallbacks. Its `render --client-theme` mode resolves
-both indicator palettes and count styles per client at redraw time. On macOS
-the animation driver checks the system appearance every five seconds and
-updates `@tmux-window-wrap-color-scheme` as a fallback for terminals that do not
-report a theme. A reported terminal theme always takes precedence, including
-when the terminal uses a theme different from the OS. Without terminal theme
-reports, automatic switching still requires the animation driver.
-After each indicator, the renderer restores the normal window-name foreground
-colour.
+In `brand` mode (the public default), each busy pane's `▓` cell uses a 13-step
+OKLab breathing ramp derived from its brand anchor toward the theme background
+(`#FAF4ED` light / `#1F1F28` dark), while neutral (`n`) or unconfirmed busy
+panes use `@tmux-window-wrap-activity-{light,dark}-inactive`. Global phase
+distribution across all busy panes stays unchanged so colour identifies the
+brand and phase separates individual panes without adding columns. On a selected
+non-waiting window with busy panes, `brand` mode places the `▓` cells right
+after `#[range=window|idx]` and before the `bg=blue` pill so they sit on the
+default statusline background with consistent hue (while remaining clickable and
+keeping `@aipane-status-slot-fresh` intact); selected windows with no busy panes
+keep their leading space inside the blue pill. Waiting windows keep strict red
+alert precedence (`bg=red` / soft red pill and built-in red breathing palettes)
+regardless of colour mode. Invalid hex overrides in `@aipane-tone-*` fall back
+safely to the built-in brand anchors. Idle panes emit `0` in the layout key, so
+model or tone changes on idle panes do not spawn statusline renders.
+
+Set personal palettes or tone overrides before sourcing
+`conf/tmux-window-wrap.conf` (or update them at runtime). The public fragment
+supplies defaults via `set -goq`. Its `render --client-theme` mode resolves both
+indicator palettes and count styles per client at redraw time. On macOS the
+animation driver checks the system appearance every five seconds and updates
+`@tmux-window-wrap-color-scheme` as a fallback for terminals that do not report
+a theme. A reported terminal theme always takes precedence, including when the
+terminal uses a theme different from the OS. Without terminal theme reports,
+automatic switching still requires the animation driver. After each indicator,
+the renderer restores the normal window-name foreground colour.
 
 ## Agent process detection
 
@@ -587,8 +645,10 @@ confirmation so detector failure cannot silently destroy a window.
 | `bin/aipane-activity` | canonical Agent Activity CLI |
 | `bin/tmux-window-wrap` | status renderer, animator, pane Agent detector, and compatibility Adapter |
 | `lib/agent_activity.py` | Agent Activity interface, protocol, tmux Adapter, and private evidence readers |
+| `lib/agent_tones.py` | pure-stdlib brand tone classifier, anchor parser, and OKLab 13-step ramp generator |
 | `conf/tmux-window-wrap.conf` | Public fragment: `status-format` + lifecycle hooks |
 | `tests/test_agent_activity.py` | Interface and evidence behavior tests |
+| `tests/test_agent_tones.py` | Brand tone classification and OKLab color-math tests |
 | `tests/test_aipane_doctor.py` | installation audit behavior tests |
 | `tests/test_tmux_window_wrap.py` | Unit + live tmux tests |
 | `tests/test_dsh_activity.mjs` | dsh lifecycle aggregation and report ordering |

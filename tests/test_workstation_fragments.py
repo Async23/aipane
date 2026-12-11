@@ -13,6 +13,7 @@ import select
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import termios
 import time
@@ -1977,6 +1978,326 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                 check=False,
                 capture_output=True,
             )
+
+    def test_workstation_tone_anchors_match_agent_tones_source_of_truth(self):
+        if str(ROOT / "lib") not in sys.path:
+            sys.path.insert(0, str(ROOT / "lib"))
+        from agent_tones import DEFAULT_TONE_ANCHORS
+
+        text = TMUX_WS.read_text(encoding="utf-8")
+        self.assertIn("set -goq @tmux-window-wrap-activity-color-mode 'brand'", text)
+        self.assertIn("set -goq @aipane-pane-ident-color 'auto'", text)
+
+        found: dict[str, dict[str, str]] = {}
+        for match in re.finditer(
+            r"^set -goq @aipane-tone-(light|dark)-([a-z]) '([0-9A-Fa-f]{6})'$",
+            text,
+            re.MULTILINE,
+        ):
+            scheme, code, hex_color = match.groups()
+            found.setdefault(code, {})[scheme] = hex_color
+
+        self.assertEqual(set(found.keys()), set(DEFAULT_TONE_ANCHORS.keys()))
+        for code, (expected_light, expected_dark) in DEFAULT_TONE_ANCHORS.items():
+            self.assertEqual(
+                (found[code].get("light"), found[code].get("dark")),
+                (expected_light, expected_dark),
+                f"anchor mismatch for tone {code!r}",
+            )
+
+    def test_pane_border_identity_tone_coloring_fallbacks_overrides_and_zero_bleed(self):
+        if str(ROOT / "lib") not in sys.path:
+            sys.path.insert(0, str(ROOT / "lib"))
+        from agent_tones import DEFAULT_TONE_ANCHORS
+
+        socket = f"ws-ident-tone-{os.getpid()}-{id(self)}"
+        environment = os.environ.copy()
+        environment.pop("TMUX", None)
+        environment.pop("TMUX_PANE", None)
+        environment["TERM"] = "xterm-256color"
+        child_pid = None
+        master_fd = None
+        terminal_output = bytearray()
+
+        def tmux(*args: str, check: bool = True):
+            return subprocess.run(
+                ["tmux", "-L", socket, *args],
+                check=check,
+                capture_output=True,
+                text=True,
+                env=environment,
+            )
+
+        def expand(target: str, fmt: str, client: str | None = None) -> str:
+            cmd = ["display-message", "-p"]
+            if client:
+                cmd.extend(["-c", client])
+            cmd.extend(["-t", target, fmt])
+            return tmux(*cmd).stdout.rstrip("\n")
+
+        def wait_until(predicate, timeout: float = 3.0) -> bool:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if master_fd is not None:
+                    while True:
+                        try:
+                            chunk = os.read(master_fd, 65536)
+                            if not chunk:
+                                break
+                            terminal_output.extend(chunk)
+                        except BlockingIOError:
+                            break
+                if predicate():
+                    return True
+                time.sleep(0.02)
+            return predicate()
+
+        try:
+            tmux(
+                "-f", "/dev/null", "new-session", "-d", "-s", "tones",
+                "-x", "140", "-y", "16", "sleep 120",
+            )
+            # Pre-source user overrides must survive set -goq.
+            tmux("set-option", "-g", "@aipane-tone-dark-q", "12AB34")
+            tmux("source-file", str(TMUX_WS))
+
+            self.assertEqual(
+                tmux("show-option", "-gqv", "@aipane-tone-dark-q").stdout.strip(),
+                "12AB34",
+            )
+            self.assertEqual(
+                tmux("show-option", "-gqv", "@tmux-window-wrap-activity-color-mode").stdout.strip(),
+                "brand",
+            )
+            self.assertEqual(
+                tmux("show-option", "-gqv", "@aipane-pane-ident-color").stdout.strip(),
+                "auto",
+            )
+
+            p1 = tmux("display-message", "-p", "-t", "tones:0.0", "#{pane_id}").stdout.strip()
+            p2 = tmux("split-window", "-h", "-d", "-P", "-F", "#{pane_id}", "-t", "tones:0", "sleep 120").stdout.strip()
+            p3 = tmux("split-window", "-v", "-d", "-P", "-F", "#{pane_id}", "-t", p2, "sleep 120").stdout.strip()
+            tmux("select-pane", "-t", p1, "-T", "TITLE_ACTIVE")
+            tmux("select-pane", "-t", p2, "-T", "TITLE_IDLE")
+            tmux("select-pane", "-t", p3, "-T", "TITLE_BUSY")
+
+            for pane_id, chip, tone in ((p1, "c/qwen4", "q"), (p2, "c/k3", "k"), (p3, "c/m4", "m")):
+                tmux("set-option", "-p", "-t", pane_id, "@aipane-ident-owner", "sleep")
+                tmux("set-option", "-p", "-t", pane_id, "@aipane-ident-chip", chip)
+                tmux("set-option", "-p", "-t", pane_id, "@aipane-ident-tone", tone)
+            tmux("set-option", "-p", "-t", p3, "@tmux-window-wrap-activity", "sleep")
+
+            # Raw @aipane-pane-ident stays plain text without style tags.
+            self.assertEqual(expand(p1, "#{E:@aipane-pane-ident}"), " c/qwen4")
+            self.assertEqual(expand(p2, "#{E:@aipane-pane-ident}"), " c/k3")
+            self.assertEqual(expand(p3, "#{E:@aipane-pane-ident}"), " c/m4")
+
+            # User override takes effect immediately in dark scheme.
+            tmux("set-option", "-g", "@tmux-window-wrap-color-scheme", "dark")
+            self.assertEqual(
+                expand(p1, "#{E:@aipane-pane-ident-styled}"),
+                "#[push-default]#[fg=#12AB34]#[bold] c/qwen4#[default]#[pop-default]",
+            )
+            # Restore default dark-q anchor for full matrix checks.
+            tmux("set-option", "-g", "@aipane-tone-dark-q", DEFAULT_TONE_ANCHORS["q"][1])
+
+            # Light default when @tmux-window-wrap-color-scheme is unset.
+            tmux("set-option", "-gu", "@tmux-window-wrap-color-scheme")
+            self.assertEqual(
+                expand(p1, "#{E:@aipane-pane-ident-styled}"),
+                "#[push-default]#[fg=#7450A8]#[bold] c/qwen4#[default]#[pop-default]",
+            )
+            self.assertEqual(
+                expand(p2, "#{E:@aipane-pane-ident-styled}"),
+                "#[push-default]#[fg=#0E777A]#[nobold] c/k3#[default]#[pop-default]",
+            )
+            self.assertEqual(
+                expand(p3, "#{E:@aipane-pane-ident-styled}"),
+                "#[push-default]#[fg=#99488C]#[bold] c/m4#[default]#[pop-default]",
+            )
+
+            # Dark scheme: verify active bold, inactive idle nobold, inactive busy bold, and waiting bold.
+            tmux("set-option", "-g", "@tmux-window-wrap-color-scheme", "dark")
+            self.assertEqual(
+                expand(p1, "#{E:@aipane-pane-ident-styled}"),
+                "#[push-default]#[fg=#B995F0]#[bold] c/qwen4#[default]#[pop-default]",
+            )
+            self.assertEqual(
+                expand(p2, "#{E:@aipane-pane-ident-styled}"),
+                "#[push-default]#[fg=#59CCC8]#[nobold] c/k3#[default]#[pop-default]",
+            )
+            self.assertEqual(
+                expand(p3, "#{E:@aipane-pane-ident-styled}"),
+                "#[push-default]#[fg=#DE8BCE]#[bold] c/m4#[default]#[pop-default]",
+            )
+            b1 = expand(p1, "#{E:pane-border-format}")
+            b2 = expand(p2, "#{E:pane-border-format}")
+            b3 = expand(p3, "#{E:pane-border-format}")
+            self.assertIn("#[push-default]#[fg=#B995F0]#[bold] c/qwen4#[default]#[pop-default] TITLE_ACTIVE", b1)
+            self.assertIn("#[fg=colour8] 2#[push-default]#[fg=#59CCC8]#[nobold] c/k3#[default]#[pop-default] TITLE_IDLE", b2)
+            self.assertIn(" * ", b3)
+            self.assertIn("#[fg=default]#[push-default]#[fg=#DE8BCE]#[bold] c/m4#[default]#[pop-default] TITLE_BUSY", b3)
+
+            # Inactive waiting pane keeps ? badge untouched and bolds the brand chip.
+            tmux("set-option", "-p", "-t", p3, "@tmux-window-wrap-waiting", "sleep")
+            b3_wait = expand(p3, "#{E:pane-border-format}")
+            self.assertIn(" ? ", b3_wait)
+            self.assertIn("#[fg=default]#[push-default]#[fg=#DE8BCE]#[bold] c/m4#[default]#[pop-default] TITLE_BUSY", b3_wait)
+            tmux("set-option", "-p", "-u", "-t", p3, "@tmux-window-wrap-waiting")
+
+            # Verify all 8 brand codes resolve to their exact light & dark anchors.
+            for scheme, idx in (("light", 0), ("dark", 1)):
+                tmux("set-option", "-g", "@tmux-window-wrap-color-scheme", scheme)
+                for code, pair in DEFAULT_TONE_ANCHORS.items():
+                    tmux("set-option", "-p", "-t", p1, "@aipane-ident-tone", code)
+                    self.assertEqual(
+                        expand(p1, "#{E:@aipane-pane-ident-styled}"),
+                        f"#[push-default]#[fg=#{pair[idx]}]#[bold] c/qwen4#[default]#[pop-default]",
+                    )
+            tmux("set-option", "-p", "-t", p1, "@aipane-ident-tone", "q")
+            tmux("set-option", "-g", "@tmux-window-wrap-color-scheme", "dark")
+
+            # Neutral, empty, invalid tones, and malformed override hexes fall back to plain bold.
+            for bad_tone in ("n", "", "z", "Q", "q2", "a,b", "}"):
+                tmux("set-option", "-p", "-t", p1, "@aipane-ident-tone", bad_tone)
+                self.assertEqual(
+                    expand(p1, "#{E:@aipane-pane-ident-styled}"),
+                    "#[bold] c/qwen4#[nobold]",
+                    f"bad tone {bad_tone!r} should fall back to plain bold",
+                )
+            tmux("set-option", "-p", "-t", p1, "@aipane-ident-tone", "q")
+
+            for bad_hex in ("ZZZZZZ", "#B995F0", "B995F", "B995F01", "", "B995F0,foo", "B995F0}", "#{pane_id}"):
+                tmux("set-option", "-g", "@aipane-tone-dark-q", bad_hex)
+                self.assertEqual(
+                    expand(p1, "#{E:@aipane-pane-ident-styled}"),
+                    "#[bold] c/qwen4#[nobold]",
+                    f"malformed hex {bad_hex!r} should fall back to plain bold",
+                )
+            tmux("set-option", "-g", "@aipane-tone-dark-q", DEFAULT_TONE_ANCHORS["q"][1])
+
+            # @aipane-pane-ident-color x @tmux-window-wrap-activity-color-mode matrix.
+            for ident_color, color_mode, expect_colored in (
+                ("off", "brand", False),
+                ("off", "mono", False),
+                ("auto", "mono", False),
+                ("on", "mono", True),
+                ("auto", "brand", True),
+                ("on", "brand", True),
+            ):
+                tmux("set-option", "-g", "@aipane-pane-ident-color", ident_color)
+                tmux("set-option", "-g", "@tmux-window-wrap-activity-color-mode", color_mode)
+                rendered = expand(p1, "#{E:@aipane-pane-ident-styled}")
+                if expect_colored:
+                    self.assertIn("#[fg=#B995F0]", rendered, (ident_color, color_mode))
+                else:
+                    self.assertEqual(rendered, "#[bold] c/qwen4#[nobold]", (ident_color, color_mode))
+            tmux("set-option", "-g", "@aipane-pane-ident-color", "auto")
+            tmux("set-option", "-g", "@tmux-window-wrap-activity-color-mode", "brand")
+
+            # Owner mismatch hides the chip completely.
+            tmux("set-option", "-p", "-t", p1, "@aipane-ident-owner", "codex")
+            self.assertEqual(expand(p1, "#{E:@aipane-pane-ident}"), "")
+            self.assertEqual(expand(p1, "#{E:@aipane-pane-ident-styled}"), "")
+            self.assertNotIn("c/qwen4", expand(p1, "#{E:pane-border-format}"))
+            tmux("set-option", "-p", "-t", p1, "@aipane-ident-owner", "sleep")
+
+            # Attach a real PTY client to verify zero color bleed in rendered ANSI,
+            # native client_theme DSR 997 switching, and unaffected pick-mode branches.
+            child_pid, master_fd = pty.fork()
+            if child_pid == 0:
+                termios.tcsetwinsize(0, (16, 140))
+                os.execvpe(
+                    "tmux", ["tmux", "-L", socket, "attach-session", "-t", "tones"],
+                    environment,
+                )
+            os.set_blocking(master_fd, False)
+            client = ""
+            self.assertTrue(wait_until(lambda: bool(tmux("list-clients", "-F", "#{client_name}").stdout.strip())))
+            client = tmux("list-clients", "-F", "#{client_name}").stdout.strip()
+            self.assertTrue(
+                wait_until(
+                    lambda: (
+                        b"c/qwen4" in terminal_output
+                        and b"TITLE_IDLE" in terminal_output
+                        and b"TITLE_BUSY" in terminal_output
+                    )
+                ),
+                "initial pane borders did not render to PTY",
+            )
+            rendered_ansi = terminal_output.decode("utf-8", errors="replace")
+            # Active pane: chip gets #B995F0 (185;149;240), title restores blue (\x1b[34m).
+            self.assertIn("\x1b[38;2;185;149;240m c/qwen4\x1b(B\x1b[m\x1b[34m TITLE_ACTIVE", rendered_ansi)
+            # Inactive idle pane: chip gets #59CCC8 (89;204;200) nobold, title restores colour8 (\x1b[90m).
+            self.assertIn("\x1b[38;2;89;204;200m c/k3\x1b[90m TITLE_IDLE", rendered_ansi)
+            # Inactive busy pane: chip gets #DE8BCE (222;139;206) bold, title restores border default (\x1b[37m).
+            self.assertIn("\x1b[38;2;222;139;206m c/m4\x1b(B\x1b[m\x1b[37m TITLE_BUSY", rendered_ansi)
+
+            # Native DSR 997 light report overrides stale @tmux-window-wrap-color-scheme=dark.
+            terminal_output.clear()
+            os.write(master_fd, b"\x1b[?997;2n")
+            self.assertTrue(
+                wait_until(lambda: expand(p1, "#{client_theme}", client=client) == "light"),
+                "tmux did not adopt DSR 997 light client_theme",
+            )
+            self.assertEqual(
+                expand(p1, "#{E:@aipane-pane-ident-styled}", client=client),
+                "#[push-default]#[fg=#7450A8]#[bold] c/qwen4#[default]#[pop-default]",
+            )
+            os.write(master_fd, b"\x1b[?997;1n")
+            self.assertTrue(
+                wait_until(lambda: expand(p1, "#{client_theme}", client=client) == "dark"),
+                "tmux did not adopt DSR 997 dark client_theme",
+            )
+            self.assertEqual(
+                expand(p1, "#{E:@aipane-pane-ident-styled}", client=client),
+                "#[push-default]#[fg=#B995F0]#[bold] c/qwen4#[default]#[pop-default]",
+            )
+
+            # close-pick / sync-pick / session-pick branches remain completely unaffected.
+            for table, opts, expected_label in (
+                (
+                    "close-pick",
+                    {"@aipane-close-draft": f" {p1} "},
+                    "CLOSE",
+                ),
+                (
+                    "sync-pick",
+                    {"@aipane-sync-draft": f" {p1} "},
+                    "SELECTED",
+                ),
+                (
+                    "session-pick",
+                    {"@aipane-session-draft": f" {p1} ", "@aipane-session-tag": "codex"},
+                    "COPY",
+                ),
+            ):
+                for opt_name, opt_val in opts.items():
+                    tmux("set-option", "-w", "-t", p1, opt_name, opt_val)
+                tmux("switch-client", "-c", client, "-T", table)
+                pick_border = expand(p1, "#{E:pane-border-format}", client=client)
+                self.assertIn(expected_label, pick_border, table)
+                self.assertNotIn("c/qwen4", pick_border, table)
+                self.assertNotIn("#[fg=#B995F0]", pick_border, table)
+                tmux("switch-client", "-c", client, "-T", "root")
+                for opt_name in opts:
+                    tmux("set-option", "-w", "-u", "-t", p1, opt_name)
+        finally:
+            tmux("kill-server", check=False)
+            if master_fd is not None:
+                os.close(master_fd)
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGHUP)
+                except ProcessLookupError:
+                    pass
+                for _ in range(50):
+                    if os.waitpid(child_pid, os.WNOHANG)[0]:
+                        break
+                    time.sleep(0.02)
+                else:
+                    os.kill(child_pid, signal.SIGKILL)
+                    os.waitpid(child_pid, 0)
 
     def test_circular_window_reorder_rotates_endpoints_without_swapping_extremes(self):
         socket = f"ws-rotate-{os.getpid()}-{id(self)}"

@@ -97,9 +97,9 @@ class LiveSessionsUnitTests(unittest.TestCase):
     def test_pane_format_queries_pane_current_path_last(self) -> None:
         fmt = live_mod._pane_format()
         fields = fmt.split(live_mod.FIELD_SEP)
-        self.assertEqual(len(fields), 23)
+        self.assertEqual(len(fields), 24)
         self.assertEqual(
-            fields[-7:-1],
+            fields[-8:-1],
             [
                 "#{pane_top}",
                 "#{pane_left}",
@@ -107,6 +107,7 @@ class LiveSessionsUnitTests(unittest.TestCase):
                 "#{@aipane-ident-owner}",
                 "#{@aipane-ident-chip}",
                 "#{@aipane-ident-record}",
+                "#{@aipane-ident-tone}",
             ],
         )
         self.assertEqual(fields[-1], "#{pane_current_path}")
@@ -119,6 +120,7 @@ class LiveSessionsUnitTests(unittest.TestCase):
         self.assertEqual(parsed_legacy.cwd, "/Users/demo/CloudDrives/BaiduPan/sub dir")
         self.assertTrue(parsed_legacy.pane_in_mode)
         self.assertEqual((parsed_legacy.pane_top, parsed_legacy.pane_left), (0, 0))
+        self.assertEqual(parsed_legacy.ident_tone, "")
         # The previous 19-field format also preserves coordinates and the trailing cwd.
         parts = raw_legacy.split(live_mod.FIELD_SEP)
         raw_19 = live_mod.FIELD_SEP.join((*parts[:-1], "12", "48", parts[-1]))
@@ -127,6 +129,20 @@ class LiveSessionsUnitTests(unittest.TestCase):
         assert parsed_19 is not None
         self.assertEqual((parsed_19.pane_top, parsed_19.pane_left), (12, 48))
         self.assertEqual(parsed_19.cwd, "/Users/demo/CloudDrives/BaiduPan/sub dir")
+        # Legacy 23-field format (without @aipane-ident-tone) stays parseable.
+        raw_23 = live_mod.FIELD_SEP.join((*parts[:-1], "1", "2", "busy", "codex", "x/astra", "{}", parts[-1]))
+        parsed_23 = live_mod._parse_raw_pane(raw_23)
+        self.assertIsNotNone(parsed_23)
+        assert parsed_23 is not None
+        self.assertEqual((parsed_23.ident_owner, parsed_23.ident_chip, parsed_23.ident_record, parsed_23.ident_tone), ("codex", "x/astra", "{}", ""))
+        self.assertEqual(parsed_23.cwd, "/Users/demo/CloudDrives/BaiduPan/sub dir")
+        # Current 24-field format parses ident_tone right before cwd.
+        raw_24 = live_mod.FIELD_SEP.join((*parts[:-1], "1", "2", "busy", "codex", "x/astra", "{}", "x", parts[-1]))
+        parsed_24 = live_mod._parse_raw_pane(raw_24)
+        self.assertIsNotNone(parsed_24)
+        assert parsed_24 is not None
+        self.assertEqual((parsed_24.ident_owner, parsed_24.ident_chip, parsed_24.ident_record, parsed_24.ident_tone), ("codex", "x/astra", "{}", "x"))
+        self.assertEqual(parsed_24.cwd, "/Users/demo/CloudDrives/BaiduPan/sub dir")
 
     def test_resolves_all_eight_agents_and_rejects_plain_node(self) -> None:
         from contextlib import closing
@@ -1804,6 +1820,7 @@ class ClaudeBgLiveSessionsTests(unittest.TestCase):
 
         captured_panes: list[str] = []
         written_batches: list[str] = []
+        refresh_calls: list[list[str]] = []
 
         def fake_tmux(args: list[str]) -> subprocess.CompletedProcess[str]:
             if "capture-pane" in args:
@@ -1816,6 +1833,9 @@ class ClaudeBgLiveSessionsTests(unittest.TestCase):
             if "source-file" in args:
                 written_batches.append(input or "")
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            if "run-shell" in args and "-C" in args:
+                refresh_calls.append(list(args))
+                return subprocess.CompletedProcess(args, 1, stdout="", stderr="client gone")
             return subprocess.CompletedProcess(args, 1, stdout="", stderr="")
 
         env = {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": str(self.config_dir)}
@@ -1828,12 +1848,442 @@ class ClaudeBgLiveSessionsTests(unittest.TestCase):
                 process_exists=lambda pid: pid in {22636, 22638, 26906},
                 process_tty_lookup=lambda pid: tty_map.get(pid, ""),
             )
+        # Even though best-effort refresh returned rc=1, option writes succeeded -> True!
         self.assertTrue(changed)
         # Only attached pane %197 called capture-pane; unattached %198 paid zero captures.
         self.assertEqual(captured_panes, ["%197"])
         self.assertEqual(len(written_batches), 1)
         self.assertIn("c/son4.6", written_batches[0])
+        self.assertIn("@aipane-ident-tone", written_batches[0])
+        self.assertIn("if-shell -F -t %197", written_batches[0])
+        self.assertNotIn("refresh-client -S", written_batches[0])
+        self.assertEqual(len(refresh_calls), 1)
+        self.assertIn("refresh-client -S", refresh_calls[0][-1])
         self.assertIn(bg_sid, written_batches[0])
+
+    def test_sync_live_pane_identities_tone_backfill_zero_write_effort_refresh_and_clear(self) -> None:
+        from unittest import mock
+        import agent_identity
+        from agent_activity_contract import (
+            PANE_IDENTITY_CHIP_OPTION,
+            PANE_IDENTITY_OWNER_OPTION,
+            PANE_IDENTITY_RECORD_OPTION,
+            PANE_IDENTITY_TONE_OPTION,
+        )
+
+        sid = "a1b2c3d4-07a4-4ccf-b039-0c5031cbe800"
+        cwd = str(self.home / "tone-sync-ws")
+        slug = re.sub(r"[^A-Za-z0-9]", "-", cwd)
+        transcript = self.config_dir / "projects" / slug / f"{sid}.jsonl"
+        self._write_transcript(
+            transcript,
+            {"type": "assistant", "message": {"model": "qwen4-max"}},
+        )
+        self._write_json(
+            "sessions/22636.json",
+            {
+                "pid": 22636,
+                "sessionId": sid,
+                "cwd": cwd,
+                "procStart": "Thu Dec 10 05:06:32 2026",
+                "kind": "interactive",
+                "tmux": "0:@51.%197",
+            },
+        )
+
+        # Build matching identity with existing live process pid/started_at
+        existing_ident = agent_identity.build_pane_identity(
+            harness="claude",
+            owner="2.1.341",
+            model_id="qwen4-max",
+            effort="high",
+            source="claude_transcript",
+            session_id=sid,
+            pane_id="%197",
+            pane_tty="/dev/ttys128",
+            socket_path=self.sock,
+            server_pid=self.srv,
+            process_pid=22636,
+            process_started_at="Thu Dec 10 05:06:32 2026",
+        )
+        assert existing_ident is not None
+        self.assertEqual(existing_ident.tone, "q")
+
+        def make_24_line(
+            pane_id: str,
+            *,
+            cmd: str = "2.1.341",
+            ident_owner: str = "",
+            ident_chip: str = "",
+            ident_record: str = "",
+            ident_tone: str = "",
+        ) -> str:
+            base = self._make_23_raw_line(
+                pane_id,
+                cmd=cmd,
+                cwd=cwd,
+                pane_pid="22636",
+                tty="/dev/ttys128",
+                ident_owner=ident_owner,
+                ident_chip=ident_chip,
+                ident_record=ident_record,
+            )
+            parts = base.split(live_mod.FIELD_SEP)
+            return live_mod.FIELD_SEP.join((*parts[:-1], ident_tone, parts[-1]))
+
+        env = {"HOME": str(self.home), "CLAUDE_CONFIG_DIR": str(self.config_dir)}
+        tty_map = {22636: "ttys128"}
+
+        def run_sync(tmux_lines: list[str], *, refresh: bool = True) -> tuple[bool, list[str], list[list[str]]]:
+            batches: list[str] = []
+            refreshes: list[list[str]] = []
+            stdout = "\n".join(tmux_lines) + "\n"
+
+            def fake_tmux(args: list[str]) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(args, 0, stdout=stdout, stderr="")
+
+            def fake_run(args, *, input=None, **kwargs):
+                if "source-file" in args:
+                    batches.append(input or "")
+                    return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+                if "run-shell" in args and "-C" in args:
+                    refreshes.append(list(args))
+                    return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(args, 1, stdout="", stderr="")
+
+            with mock.patch.object(live_mod.subprocess, "run", side_effect=fake_run), \
+                 mock.patch.object(live_mod, "_collect_tty_command_args", return_value={}):
+                changed = live_mod.sync_live_pane_identities(
+                    environment=env,
+                    home=self.home,
+                    tmux_runner=fake_tmux,
+                    process_exists=lambda pid: pid == 22636,
+                    process_tty_lookup=lambda pid: tty_map.get(pid, ""),
+                    refresh=refresh,
+                )
+            return changed, batches, refreshes
+
+        # 1. Existing v1 record with missing @aipane-ident-tone scalar -> backfills ONCE + separate refresh-client -S
+        legacy_rec_dict = existing_ident.to_record_dict()
+        legacy_rec_dict.pop("tone")
+        legacy_rec_dict["effort"] = ""
+        changed1, batches1, refreshes1 = run_sync([
+            make_24_line(
+                "%197",
+                ident_owner="2.1.341",
+                ident_chip="c/qwen4",
+                ident_record=json.dumps(legacy_rec_dict),
+                ident_tone="",
+            )
+        ])
+        self.assertTrue(changed1)
+        self.assertEqual(len(batches1), 1)
+        self.assertIn(f"set-option -pq -t %197 {PANE_IDENTITY_TONE_OPTION} q", batches1[0])
+        self.assertNotIn(f"set-option -pq -t %197 {PANE_IDENTITY_OWNER_OPTION}", batches1[0])
+        self.assertNotIn(f"set-option -pq -t %197 {PANE_IDENTITY_CHIP_OPTION}", batches1[0])
+        self.assertNotIn("refresh-client -S", batches1[0])
+        self.assertEqual(len(refreshes1), 1)
+        self.assertIn("refresh-client -S", refreshes1[0][-1])
+        # Preserved process_started_at AND tone="q" inside record JSON
+        self.assertIn('"tone":"q"', batches1[0])
+        self.assertIn("Thu Dec 10 05:06:32 2026", batches1[0])
+
+        # 1b. refresh=False skips separate refresh-client -S
+        changed1b, batches1b, refreshes1b = run_sync([
+            make_24_line(
+                "%197",
+                ident_owner="2.1.341",
+                ident_chip="c/qwen4",
+                ident_record=json.dumps(legacy_rec_dict),
+                ident_tone="",
+            )
+        ], refresh=False)
+        self.assertTrue(changed1b)
+        self.assertEqual(len(batches1b), 1)
+        self.assertEqual(refreshes1b, [])
+
+        # 2. Fully synced pane (matching owner, chip, tone, semantic_key) -> STRICT ZERO WRITES!
+        synced_ident = agent_identity.build_pane_identity(
+            harness="claude",
+            owner="2.1.341",
+            model_id="qwen4-max",
+            effort="",
+            source="claude_transcript",
+            session_id=sid,
+            pane_id="%197",
+            pane_tty="/dev/ttys128",
+            socket_path=self.sock,
+            server_pid=self.srv,
+            process_pid=22636,
+            process_started_at="Thu Dec 10 05:06:32 2026",
+        )
+        assert synced_ident is not None
+        changed2, batches2, refreshes2 = run_sync([
+            make_24_line(
+                "%197",
+                ident_owner="2.1.341",
+                ident_chip="c/qwen4",
+                ident_record=synced_ident.to_record_json(),
+                ident_tone="q",
+            )
+        ])
+        self.assertFalse(changed2)
+        self.assertEqual(batches2, [])
+        self.assertEqual(refreshes2, [])
+
+        # 3. Effort-only change (owner, chip, tone unchanged) -> writes record ONLY, NO refresh-client -S!
+        with transcript.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({
+                    "type": "user",
+                    "message": {"content": "<command-name>/effort</command-name><command-args>max</command-args>"},
+                }) + "\n"
+            )
+        changed3, batches3, refreshes3 = run_sync([
+            make_24_line(
+                "%197",
+                ident_owner="2.1.341",
+                ident_chip="c/qwen4",
+                ident_record=synced_ident.to_record_json(),
+                ident_tone="q",
+            )
+        ])
+        self.assertTrue(changed3)
+        self.assertEqual(len(batches3), 1)
+        self.assertIn(f"set-option -pq -t %197 {PANE_IDENTITY_RECORD_OPTION}", batches3[0])
+        self.assertIn('"effort":"max"', batches3[0])
+        self.assertNotIn(f"set-option -pq -t %197 {PANE_IDENTITY_OWNER_OPTION}", batches3[0])
+        self.assertNotIn(f"set-option -pq -t %197 {PANE_IDENTITY_CHIP_OPTION}", batches3[0])
+        self.assertNotIn(f"set-option -pq -t %197 {PANE_IDENTITY_TONE_OPTION}", batches3[0])
+        self.assertEqual(refreshes3, [])
+
+        # 4. Exited back to shell (`zsh`) with stale tone -> CAS-guarded unset + separate refresh-client -S
+        changed4, batches4, refreshes4 = run_sync([
+            make_24_line(
+                "%197",
+                cmd="zsh",
+                ident_owner="",
+                ident_chip="",
+                ident_record="",
+                ident_tone="q",
+            )
+        ])
+        self.assertTrue(changed4)
+        self.assertEqual(len(batches4), 1)
+        self.assertIn("if-shell -F -t %197", batches4[0])
+        self.assertIn(f"-u -t %197 {PANE_IDENTITY_TONE_OPTION}", batches4[0])
+        self.assertEqual(len(refreshes4), 1)
+
+        # 5. Bug #3: Opaque model_id ("deployment-1234") originally classified from long display_name
+        #    ("Claude Sonnet 4.5 Extended") retains tone="c" with ZERO writes & ZERO oscillation!
+        opaque_ident = agent_identity.build_pane_identity(
+            harness="claude",
+            owner="2.1.341",
+            model_id="deployment-1234",
+            display_name="Claude Sonnet 4.5 Extended",
+            effort="high",
+            source="claude_statusline",
+            session_id=sid,
+            pane_id="%197",
+            pane_tty="/dev/ttys128",
+            socket_path=self.sock,
+            server_pid=self.srv,
+            process_pid=22636,
+            process_started_at="Thu Dec 10 05:06:32 2026",
+        )
+        assert opaque_ident is not None
+        self.assertEqual(opaque_ident.tone, "c")
+        self.assertEqual(opaque_ident.model_display, "deployment-1234")
+        changed5, batches5, refreshes5 = run_sync([
+            make_24_line(
+                "%197",
+                ident_owner="2.1.341",
+                ident_chip=opaque_ident.chip,
+                ident_record=opaque_ident.to_record_json(),
+                ident_tone="c",
+            )
+        ])
+        self.assertFalse(changed5)
+        self.assertEqual(batches5, [])
+        self.assertEqual(refreshes5, [])
+
+    def test_sync_live_pane_identities_real_tmux_cas_guards_write_and_cleanup_races(self) -> None:
+        if not shutil.which("tmux"):
+            self.skipTest("tmux is required")
+        from unittest import mock
+        import agent_identity
+        from agent_activity_contract import (
+            PANE_IDENTITY_CHIP_OPTION,
+            PANE_IDENTITY_OWNER_OPTION,
+            PANE_IDENTITY_RECORD_OPTION,
+            PANE_IDENTITY_TONE_OPTION,
+        )
+
+        sock = f"aipane-sync-cas-{os.getpid()}-{id(self)}"
+        base_env = {k: v for k, v in os.environ.items() if k not in {"TMUX", "TMUX_PANE"}}
+        env = {**base_env, "HOME": str(self.home), "CLAUDE_CONFIG_DIR": str(self.config_dir)}
+
+        def wt(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(["tmux", "-L", sock, *args], capture_output=True, text=True, env=base_env, check=True)
+
+        try:
+            wt("new-session", "-d", "-s", "t", "-n", "w", "sleep 120")
+            p1 = wt("display-message", "-p", "-t", "t:w.1", "#{pane_id}").stdout.strip()
+            p1_tty = wt("display-message", "-p", "-t", p1, "#{pane_tty}").stdout.strip()
+            p1_pid = wt("display-message", "-p", "-t", p1, "#{pane_pid}").stdout.strip()
+            p1_sock = wt("display-message", "-p", "-t", p1, "#{socket_path}").stdout.strip()
+            p1_srv = wt("display-message", "-p", "-t", p1, "#{pid}").stdout.strip()
+            p1_cmd = wt("display-message", "-p", "-t", p1, "#{pane_current_command}").stdout.strip()
+
+            # Build old v1 Qwen record (containing braces, commas, quotes, apostrophe, hash, semicolon)
+            old_qwen = agent_identity.build_pane_identity(
+                harness="claude",
+                owner=p1_cmd,
+                model_id="qwen4-max",
+                display_name="Qwen's {4}, #1; \"Max\"",
+                source="claude_statusline",
+                session_id="sess-qwen",
+                pane_id=p1,
+                pane_tty=p1_tty,
+                socket_path=p1_sock,
+                server_pid=p1_srv,
+            )
+            new_kimi = agent_identity.build_pane_identity(
+                harness="claude",
+                owner=p1_cmd,
+                model_id="kimi-k3",
+                display_name="Kimi K3",
+                source="claude_statusline",
+                session_id="sess-kimi",
+                pane_id=p1,
+                pane_tty=p1_tty,
+                socket_path=p1_sock,
+                server_pid=p1_srv,
+            )
+            assert old_qwen is not None and new_kimi is not None
+            old_qwen_v1 = old_qwen.to_record_dict()
+            old_qwen_v1.pop("tone")
+            old_qwen_json = json.dumps(old_qwen_v1, ensure_ascii=False, separators=(",", ":"))
+
+            # Seed pane with old v1 Qwen (missing @aipane-ident-tone)
+            wt("set-option", "-pq", "-t", p1, PANE_IDENTITY_OWNER_OPTION, p1_cmd)
+            wt("set-option", "-pq", "-t", p1, PANE_IDENTITY_CHIP_OPTION, old_qwen.chip)
+            wt("set-option", "-pq", "-t", p1, PANE_IDENTITY_RECORD_OPTION, old_qwen_json)
+
+            # Simulate concurrent hook writing Kimi AFTER list_raw_panes snapshot, BEFORE source-file -!
+            real_resolve = live_mod._resolve_raw_panes
+
+            def resolve_then_concurrent_kimi(raw_panes, **kwargs):
+                # Inject concurrent hook update into live tmux before sync writes!
+                wt("set-option", "-pq", "-t", p1, PANE_IDENTITY_CHIP_OPTION, new_kimi.chip)
+                wt("set-option", "-pq", "-t", p1, PANE_IDENTITY_TONE_OPTION, new_kimi.tone)
+                wt("set-option", "-pq", "-t", p1, PANE_IDENTITY_RECORD_OPTION, new_kimi.to_record_json())
+                return [
+                    live_mod.LivePaneSession(
+                        pane_id=p1,
+                        coord="t:0.1",
+                        session_name="t",
+                        window_id="@0",
+                        window_index="0",
+                        window_name="w",
+                        pane_index="1",
+                        pane_active=True,
+                        window_active=True,
+                        current_command=p1_cmd,
+                        cwd=str(self.home),
+                        pane_tty=p1_tty,
+                        pane_title="",
+                        agent="claude",
+                        agent_alias="claude",
+                        session_id="sess-qwen",
+                        title="",
+                        authority="claude_sessions",
+                        model_id="qwen4-max",
+                        model_display="Qwen 4 Max",
+                        model_short="qwen4",
+                        identity_chip="c/qwen4",
+                        identity_source="claude_statusline",
+                    )
+                ]
+
+            with mock.patch.object(live_mod, "_resolve_raw_panes", side_effect=resolve_then_concurrent_kimi):
+                live_mod.sync_live_pane_identities(environment=env, home=self.home, socket_name=sock, refresh=False)
+
+            # Live tmux MUST keep Kimi intact — stale Qwen backfill was skipped by CAS!
+            self.assertEqual(wt("display-message", "-p", "-t", p1, f"#{{{PANE_IDENTITY_CHIP_OPTION}}}").stdout.strip(), "c/k3")
+            self.assertEqual(wt("display-message", "-p", "-t", p1, f"#{{{PANE_IDENTITY_TONE_OPTION}}}").stdout.strip(), "k")
+            rec_after = agent_identity.PaneIdentity.from_record_json(
+                wt("display-message", "-p", "-t", p1, f"#{{{PANE_IDENTITY_RECORD_OPTION}}}").stdout.strip()
+            )
+            assert rec_after is not None
+            self.assertEqual(rec_after.model_id, "kimi-k3")
+            # Temporary CAS hidden env var must be cleaned up
+            self.assertNotIn("_AIPANE_IDENT_CAS_", wt("show-environment", "-gh").stdout)
+
+            # Subtest B: Cleanup race — snapshot sees Kimi as non-agent (`desired is None`),
+            # concurrent hook switches to Qwen before source-file -> cleanup CAS skips, Qwen survives!
+            def resolve_non_agent_then_concurrent_qwen(raw_panes, **kwargs):
+                wt("set-option", "-pq", "-t", p1, PANE_IDENTITY_CHIP_OPTION, old_qwen.chip)
+                wt("set-option", "-pq", "-t", p1, PANE_IDENTITY_TONE_OPTION, old_qwen.tone)
+                wt("set-option", "-pq", "-t", p1, PANE_IDENTITY_RECORD_OPTION, old_qwen.to_record_json())
+                return []
+
+            with mock.patch.object(live_mod, "_resolve_raw_panes", side_effect=resolve_non_agent_then_concurrent_qwen):
+                live_mod.sync_live_pane_identities(environment=env, home=self.home, socket_name=sock, refresh=False)
+
+            self.assertEqual(wt("display-message", "-p", "-t", p1, f"#{{{PANE_IDENTITY_CHIP_OPTION}}}").stdout.strip(), "c/qwen4")
+            self.assertEqual(wt("display-message", "-p", "-t", p1, f"#{{{PANE_IDENTITY_TONE_OPTION}}}").stdout.strip(), "q")
+
+            # Subtest C: No concurrent mutation -> CAS matches and cleanup genuinely clears options!
+            with mock.patch.object(live_mod, "_resolve_raw_panes", return_value=[]):
+                self.assertTrue(
+                    live_mod.sync_live_pane_identities(environment=env, home=self.home, socket_name=sock, refresh=False)
+                )
+            self.assertEqual(wt("display-message", "-p", "-t", p1, f"#{{{PANE_IDENTITY_CHIP_OPTION}}}").stdout.strip(), "")
+            self.assertEqual(wt("display-message", "-p", "-t", p1, f"#{{{PANE_IDENTITY_TONE_OPTION}}}").stdout.strip(), "")
+            self.assertEqual(wt("display-message", "-p", "-t", p1, f"#{{{PANE_IDENTITY_RECORD_OPTION}}}").stdout.strip(), "")
+
+            # Subtest D: No concurrent mutation -> CAS matches and normal write persists tricky JSON verbatim!
+            tricky_session = live_mod.LivePaneSession(
+                pane_id=p1,
+                coord="t:0.1",
+                session_name="t",
+                window_id="@0",
+                window_index="0",
+                window_name="w",
+                pane_index="1",
+                pane_active=True,
+                window_active=True,
+                current_command=p1_cmd,
+                cwd=str(self.home),
+                pane_tty=p1_tty,
+                pane_title="",
+                agent="claude",
+                agent_alias="claude",
+                session_id="sess's,{\"#1\"};$x",
+                title="",
+                authority="claude_sessions",
+                model_id="qwen4-max",
+                model_display="Qwen 4 Max",
+                model_short="qwen4",
+                identity_chip="c/qwen4",
+                identity_source="claude_statusline",
+            )
+            with mock.patch.object(live_mod, "_resolve_raw_panes", return_value=[tricky_session]):
+                self.assertTrue(
+                    live_mod.sync_live_pane_identities(environment=env, home=self.home, socket_name=sock, refresh=False)
+                )
+            self.assertEqual(wt("display-message", "-p", "-t", p1, f"#{{{PANE_IDENTITY_CHIP_OPTION}}}").stdout.strip(), "c/qwen4")
+            self.assertEqual(wt("display-message", "-p", "-t", p1, f"#{{{PANE_IDENTITY_TONE_OPTION}}}").stdout.strip(), "q")
+            rec_tricky = agent_identity.PaneIdentity.from_record_json(
+                wt("display-message", "-p", "-t", p1, f"#{{{PANE_IDENTITY_RECORD_OPTION}}}").stdout.strip()
+            )
+            assert rec_tricky is not None
+            self.assertEqual(rec_tricky.session_id, "sess's,{\"#1\"};$x")
+            self.assertNotIn("_AIPANE_IDENT_CAS_", wt("show-environment", "-gh").stdout)
+            _ = (real_resolve, p1_pid)
+        finally:
+            subprocess.run(["tmux", "-L", sock, "kill-server"], capture_output=True, env=base_env, check=False)
 
     def test_direct_claude_attach_without_foreground_session_json_resolves_bg_session_and_chip(self) -> None:
         bg_sid = "5058f58b-8abe-40ed-8cf7-f192f278d275"

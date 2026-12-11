@@ -20,12 +20,14 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
 
 import agent_identity  # noqa: E402
+import agent_tones  # noqa: E402
 import live_sessions  # noqa: E402
 import tui_picker  # noqa: E402
 from agent_activity_contract import (  # noqa: E402
     PANE_IDENTITY_CHIP_OPTION,
     PANE_IDENTITY_OWNER_OPTION,
     PANE_IDENTITY_RECORD_OPTION,
+    PANE_IDENTITY_TONE_OPTION,
 )
 
 
@@ -77,19 +79,62 @@ class AgentIdentityFormattingTests(unittest.TestCase):
 
     def test_window_chip_collision_disambiguation(self) -> None:
         p1 = agent_identity.build_pane_identity(
-            harness="claude", owner="2.1.340", model_id="custom-alpha-one", pane_id="%1",
+            harness="claude", owner="2.1.340", model_id="qwen4-max-alpha", pane_id="%1",
         )
         p2 = agent_identity.build_pane_identity(
-            harness="claude", owner="2.1.340", model_id="custom-alpha-two", pane_id="%2",
+            harness="claude", owner="2.1.340", model_id="qwen4-max-beta", pane_id="%2",
         )
         assert p1 is not None and p2 is not None
+        self.assertEqual((p1.tone, p2.tone), ("q", "q"))
         # Force same initial chip to test disambiguation
         colliding = {
-            "%1": agent_identity.PaneIdentity(**{**p1.__dict__, "chip": "c/alpha", "model_short": "alpha"}),
-            "%2": agent_identity.PaneIdentity(**{**p2.__dict__, "chip": "c/alpha", "model_short": "alpha"}),
+            "%1": agent_identity.PaneIdentity(**{**p1.__dict__, "chip": "c/qwen4", "model_short": "qwen4"}),
+            "%2": agent_identity.PaneIdentity(**{**p2.__dict__, "chip": "c/qwen4", "model_short": "qwen4"}),
         }
         resolved = agent_identity.disambiguate_chips(colliding, {"%1": "@1", "%2": "@1"})
         self.assertNotEqual(resolved["%1"].chip, resolved["%2"].chip)
+        # Disambiguation rewrites chip only; brand tone stays untouched
+        self.assertEqual(resolved["%1"].tone, "q")
+        self.assertEqual(resolved["%2"].tone, "q")
+
+    def test_build_pane_identity_and_record_roundtrip_with_legacy_v1_compat(self) -> None:
+        ident = agent_identity.build_pane_identity(
+            harness="claude",
+            owner="2.1.340",
+            model_id="qwen4-max",
+            display_name="Qwen 4 Max",
+            effort="max",
+            source="claude_statusline",
+            pane_id="%1",
+        )
+        assert ident is not None
+        self.assertEqual(ident.chip, "c/qwen4")
+        self.assertEqual(ident.tone, "q")
+
+        rec_dict = ident.to_record_dict()
+        self.assertEqual(rec_dict["version"], 1)
+        self.assertEqual(rec_dict["tone"], "q")
+
+        parsed = agent_identity.PaneIdentity.from_record_json(ident.to_record_json())
+        assert parsed is not None
+        self.assertEqual(parsed.tone, "q")
+        self.assertEqual(parsed.semantic_key(), ident.semantic_key())
+
+        # Legacy v1 JSON without `"tone"` derives tone from (harness, model_id, model_display)
+        legacy_dict = dict(rec_dict)
+        legacy_dict.pop("tone")
+        legacy_parsed = agent_identity.PaneIdentity.from_record_json(json.dumps(legacy_dict))
+        assert legacy_parsed is not None
+        self.assertEqual(legacy_parsed.tone, "q")
+
+        # Router CLI with non-brand model or empty model gets neutral tone "n"
+        glm_ident = agent_identity.build_pane_identity(harness="claude", owner="2.1.340", model_id="glm-5.4")
+        empty_claude = agent_identity.build_pane_identity(harness="claude", owner="2.1.340")
+        empty_codex = agent_identity.build_pane_identity(harness="codex", owner="codex")
+        assert glm_ident is not None and empty_claude is not None and empty_codex is not None
+        self.assertEqual(glm_ident.tone, "n")
+        self.assertEqual(empty_claude.tone, "n")
+        self.assertEqual(empty_codex.tone, "x")
 
 
 class AgentIdentityExtractorTests(unittest.TestCase):
@@ -319,7 +364,20 @@ class WorkstationBorderIdentityTmuxTests(unittest.TestCase):
     def test_publish_diff_before_write_and_clear(self) -> None:
         # Create a pane whose command matches `codex` isn't required if we mock compatibility;
         # use real publish_pane_identity with patched command_compatible_with_harness for `sleep`.
-        with mock.patch.object(agent_identity, "command_compatible_with_harness", return_value=True):
+        source_batches: list[str] = []
+        refresh_calls: list[list[str]] = []
+        real_run = subprocess.run
+
+        def spy_run(cmd, *args, **kwargs):
+            if isinstance(cmd, list):
+                if "source-file" in cmd:
+                    source_batches.append(kwargs.get("input") or "")
+                elif "run-shell" in cmd and "-C" in cmd:
+                    refresh_calls.append(cmd)
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(agent_identity, "command_compatible_with_harness", return_value=True), \
+             mock.patch.object(agent_identity.subprocess, "run", side_effect=spy_run):
             wrote1 = agent_identity.publish_pane_identity(
                 self.p1,
                 harness="codex",
@@ -330,6 +388,13 @@ class WorkstationBorderIdentityTmuxTests(unittest.TestCase):
                 socket_name=self.sock,
             )
             self.assertTrue(wrote1)
+            self.assertEqual(len(source_batches), 1)
+            self.assertIn(PANE_IDENTITY_TONE_OPTION, source_batches[0])
+            self.assertNotIn("refresh-client -S", source_batches[0])
+            self.assertEqual(len(refresh_calls), 1)
+            tone1 = self._tmux("display-message", "-p", "-t", self.p1, f"#{{{PANE_IDENTITY_TONE_OPTION}}}").stdout.strip()
+            self.assertEqual(tone1, "x")
+
             # Identical second publish must NOT write tmux options (Mode 2026 guard)
             wrote2 = agent_identity.publish_pane_identity(
                 self.p1,
@@ -341,8 +406,10 @@ class WorkstationBorderIdentityTmuxTests(unittest.TestCase):
                 socket_name=self.sock,
             )
             self.assertFalse(wrote2)
+            self.assertEqual(len(source_batches), 1)
+            self.assertEqual(len(refresh_calls), 1)
 
-            # Model switch updates immediately
+            # Model switch updates immediately and issues separate best-effort refresh-client -S
             wrote3 = agent_identity.publish_pane_identity(
                 self.p1,
                 harness="codex",
@@ -353,14 +420,21 @@ class WorkstationBorderIdentityTmuxTests(unittest.TestCase):
                 socket_name=self.sock,
             )
             self.assertTrue(wrote3)
+            self.assertEqual(len(source_batches), 2)
+            self.assertNotIn("refresh-client -S", source_batches[1])
+            self.assertEqual(len(refresh_calls), 2)
             chip = self._tmux("display-message", "-p", "-t", self.p1, f"#{{{PANE_IDENTITY_CHIP_OPTION}}}").stdout.strip()
             self.assertEqual(chip, "x/sol")
+            tone3 = self._tmux("display-message", "-p", "-t", self.p1, f"#{{{PANE_IDENTITY_TONE_OPTION}}}").stdout.strip()
+            self.assertEqual(tone3, "x")
             rec_raw = self._tmux("display-message", "-p", "-t", self.p1, f"#{{{PANE_IDENTITY_RECORD_OPTION}}}").stdout.strip()
             rec = agent_identity.PaneIdentity.from_record_json(rec_raw)
             assert rec is not None
             self.assertEqual(rec.effort, "xhigh")
+            self.assertEqual(rec.tone, "x")
 
             # Authoritative snapshot clearing effort back to default must NOT keep stale xhigh
+            # AND must NOT trigger refresh-client -S because owner/chip/tone did not change!
             wrote4 = agent_identity.publish_pane_identity(
                 self.p1,
                 harness="codex",
@@ -371,15 +445,276 @@ class WorkstationBorderIdentityTmuxTests(unittest.TestCase):
                 socket_name=self.sock,
             )
             self.assertTrue(wrote4)
+            self.assertEqual(len(source_batches), 3)
+            self.assertEqual(len(refresh_calls), 2)
+            self.assertNotIn(PANE_IDENTITY_OWNER_OPTION, source_batches[2])
+            self.assertNotIn(PANE_IDENTITY_CHIP_OPTION, source_batches[2])
+            self.assertNotIn(PANE_IDENTITY_TONE_OPTION, source_batches[2])
             rec2 = agent_identity.PaneIdentity.from_record_json(
                 self._tmux("display-message", "-p", "-t", self.p1, f"#{{{PANE_IDENTITY_RECORD_OPTION}}}").stdout.strip()
             )
             assert rec2 is not None
             self.assertEqual(rec2.effort, "")
 
-        # Clear removes all identity options; second clear is a no-op
+            # Cross-brand switch updates @aipane-ident-tone and triggers separate refresh-client -S
+            wrote5 = agent_identity.publish_pane_identity(
+                self.p1,
+                harness="claude",
+                model_id="qwen4-max",
+                effort="max",
+                source="claude_statusline",
+                environment=self.env,
+                socket_name=self.sock,
+            )
+            self.assertTrue(wrote5)
+            self.assertEqual(len(source_batches), 4)
+            self.assertIn(PANE_IDENTITY_TONE_OPTION, source_batches[3])
+            self.assertEqual(len(refresh_calls), 3)
+            tone5 = self._tmux("display-message", "-p", "-t", self.p1, f"#{{{PANE_IDENTITY_TONE_OPTION}}}").stdout.strip()
+            self.assertEqual(tone5, "q")
+
+            # Legacy pane missing @aipane-ident-tone scalar gets backfilled once, then zero-write
+            self._tmux("set-option", "-p", "-u", "-t", self.p1, PANE_IDENTITY_TONE_OPTION)
+            wrote6 = agent_identity.publish_pane_identity(
+                self.p1,
+                harness="claude",
+                model_id="qwen4-max",
+                effort="max",
+                source="claude_statusline",
+                environment=self.env,
+                socket_name=self.sock,
+            )
+            self.assertTrue(wrote6)
+            self.assertEqual(len(source_batches), 5)
+            self.assertIn(PANE_IDENTITY_TONE_OPTION, source_batches[4])
+            self.assertEqual(len(refresh_calls), 4)
+            wrote7 = agent_identity.publish_pane_identity(
+                self.p1,
+                harness="claude",
+                model_id="qwen4-max",
+                effort="max",
+                source="claude_statusline",
+                environment=self.env,
+                socket_name=self.sock,
+            )
+            self.assertFalse(wrote7)
+            self.assertEqual(len(source_batches), 5)
+            self.assertEqual(len(refresh_calls), 4)
+
+        # Clear removes all identity options including @aipane-ident-tone; second clear is a no-op
         self.assertTrue(agent_identity.clear_pane_identity(self.p1, environment=self.env, socket_name=self.sock))
+        self.assertEqual(
+            self._tmux("display-message", "-p", "-t", self.p1, f"#{{{PANE_IDENTITY_TONE_OPTION}}}").stdout.strip(),
+            "",
+        )
         self.assertFalse(agent_identity.clear_pane_identity(self.p1, environment=self.env, socket_name=self.sock))
+
+    def test_refresh_failure_and_refresh_false_do_not_poison_write_return_value(self) -> None:
+        refresh_calls: list[list[str]] = []
+        real_run = subprocess.run
+
+        def failing_refresh_run(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and "run-shell" in cmd and "-C" in cmd:
+                refresh_calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="client vanished")
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(agent_identity, "command_compatible_with_harness", return_value=True), \
+             mock.patch.object(agent_identity.subprocess, "run", side_effect=failing_refresh_run):
+            # 1. refresh=True with failing refresh still returns True when set-option succeeded
+            self.assertTrue(
+                agent_identity.publish_pane_identity(
+                    self.p1,
+                    harness="claude",
+                    model_id="qwen4-max",
+                    source="claude_statusline",
+                    environment=self.env,
+                    socket_name=self.sock,
+                    refresh=True,
+                )
+            )
+            self.assertEqual(len(refresh_calls), 1)
+            self.assertEqual(
+                self._tmux("display-message", "-p", "-t", self.p1, f"#{{{PANE_IDENTITY_TONE_OPTION}}}").stdout.strip(),
+                "q",
+            )
+
+            # 2. refresh=False skips refresh-client -S completely while still writing options
+            self.assertTrue(
+                agent_identity.publish_pane_identity(
+                    self.p1,
+                    harness="claude",
+                    model_id="kimi-k3",
+                    source="claude_statusline",
+                    environment=self.env,
+                    socket_name=self.sock,
+                    refresh=False,
+                )
+            )
+            self.assertEqual(len(refresh_calls), 1)
+            self.assertEqual(
+                self._tmux("display-message", "-p", "-t", self.p1, f"#{{{PANE_IDENTITY_TONE_OPTION}}}").stdout.strip(),
+                "k",
+            )
+
+            # 3. clear_pane_identity with failing refresh still returns True
+            self.assertTrue(
+                agent_identity.clear_pane_identity(
+                    self.p1,
+                    environment=self.env,
+                    socket_name=self.sock,
+                    refresh=True,
+                )
+            )
+            self.assertEqual(len(refresh_calls), 2)
+            self.assertEqual(
+                self._tmux("display-message", "-p", "-t", self.p1, f"#{{{PANE_IDENTITY_TONE_OPTION}}}").stdout.strip(),
+                "",
+            )
+
+    def test_publish_lock_timeout_returns_false_without_blocking(self) -> None:
+        import fcntl
+        import hashlib
+        import time
+
+        with tempfile.TemporaryDirectory(prefix="aipane-lock-test-") as td:
+            env = {**self.env, "XDG_STATE_HOME": td}
+            pre = agent_identity._read_tmux_pane_identity_state(self.p1, environment=env, socket_name=self.sock)
+            assert pre is not None
+            lock_key = f"{pre['socket_path']}:{pre['server_pid']}"
+            lock_dir = Path(td) / "aipane" / "identity-locks"
+            lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            digest = hashlib.sha256(f"{lock_key}:{self.p1}".encode("utf-8")).hexdigest()[:16]
+            lock_path = lock_dir / f"{digest}.lock"
+            holder_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(holder_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                t0 = time.monotonic()
+                with mock.patch.object(agent_identity, "command_compatible_with_harness", return_value=True):
+                    wrote = agent_identity.publish_pane_identity(
+                        self.p1,
+                        harness="codex",
+                        model_id="gpt-6.2-astra",
+                        environment=env,
+                        socket_name=self.sock,
+                        lock_timeout=0.05,
+                    )
+                elapsed = time.monotonic() - t0
+                self.assertFalse(wrote)
+                self.assertLess(elapsed, 0.5)
+            finally:
+                fcntl.flock(holder_fd, fcntl.LOCK_UN)
+                os.close(holder_fd)
+
+            # Once lock is released, publish with lock_timeout succeeds cleanly
+            with mock.patch.object(agent_identity, "command_compatible_with_harness", return_value=True):
+                wrote_after = agent_identity.publish_pane_identity(
+                    self.p1,
+                    harness="codex",
+                    model_id="gpt-6.2-astra",
+                    environment=env,
+                    socket_name=self.sock,
+                    lock_timeout=0.5,
+                )
+            self.assertTrue(wrote_after)
+
+    def test_publish_preserves_tone_for_opaque_model_with_long_display_name(self) -> None:
+        with mock.patch.object(agent_identity, "command_compatible_with_harness", return_value=True):
+            # Initial publish resolves tone="c" from display_name even though compact display falls back to model_id
+            self.assertTrue(
+                agent_identity.publish_pane_identity(
+                    self.p1,
+                    harness="claude",
+                    model_id="deployment-1234",
+                    display_name="Claude Sonnet 4.5 Extended",
+                    source="claude_statusline",
+                    environment=self.env,
+                    socket_name=self.sock,
+                )
+            )
+            self.assertEqual(
+                self._tmux("display-message", "-p", "-t", self.p1, f"#{{{PANE_IDENTITY_TONE_OPTION}}}").stdout.strip(),
+                "c",
+            )
+            # Subsequent partial publish without display_name must keep tone="c" (no c -> n oscillation)
+            self.assertFalse(
+                agent_identity.publish_pane_identity(
+                    self.p1,
+                    harness="claude",
+                    model_id="deployment-1234",
+                    display_name="",
+                    source="claude_statusline",
+                    environment=self.env,
+                    socket_name=self.sock,
+                )
+            )
+            self.assertEqual(
+                self._tmux("display-message", "-p", "-t", self.p1, f"#{{{PANE_IDENTITY_TONE_OPTION}}}").stdout.strip(),
+                "c",
+            )
+            # Switching to a different opaque model_id DOES reclassify to "n"
+            self.assertTrue(
+                agent_identity.publish_pane_identity(
+                    self.p1,
+                    harness="claude",
+                    model_id="deployment-9999",
+                    display_name="",
+                    source="claude_statusline",
+                    environment=self.env,
+                    socket_name=self.sock,
+                )
+            )
+            self.assertEqual(
+                self._tmux("display-message", "-p", "-t", self.p1, f"#{{{PANE_IDENTITY_TONE_OPTION}}}").stdout.strip(),
+                "n",
+            )
+
+    def test_aipane_identity_cli_inspect_json_exposes_tone_and_tone_name(self) -> None:
+        proc_invalid = subprocess.run(
+            [sys.executable, str(ROOT / "bin/aipane-identity"), "inspect", "--pane", self.p1, "--socket-name", self.sock, "--json"],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            check=True,
+        )
+        data_invalid = json.loads(proc_invalid.stdout)
+        self.assertFalse(data_invalid["valid"])
+        self.assertEqual(data_invalid["chip"], "")
+        self.assertEqual(data_invalid["tone"], "")
+        self.assertEqual(data_invalid["tone_name"], "")
+        self.assertIsNone(data_invalid["identity"])
+
+        loader = importlib.machinery.SourceFileLoader("aipane_identity_cli_test", str(ROOT / "bin/aipane-identity"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        cli_mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(cli_mod)
+        with mock.patch.object(agent_identity, "command_compatible_with_harness", return_value=True):
+            self.assertTrue(
+                agent_identity.publish_pane_identity(
+                    self.p1,
+                    harness="claude",
+                    model_id="kimi-k3",
+                    display_name="Kimi K3",
+                    effort="max",
+                    source="claude_statusline",
+                    environment=self.env,
+                    socket_name=self.sock,
+                )
+            )
+            import io
+            buf = io.StringIO()
+            with mock.patch.object(sys, "argv", ["aipane-identity", "inspect", "--pane", self.p1, "--socket-name", self.sock, "--json"]), \
+                 mock.patch.object(sys, "stdout", buf):
+                rc = cli_mod.main()
+            self.assertEqual(rc, 0)
+            out = json.loads(buf.getvalue())
+            self.assertTrue(out["valid"])
+            self.assertEqual(out["chip"], "c/k3")
+            self.assertEqual(out["tone"], "k")
+            self.assertEqual(out["tone_name"], "kimi")
+            self.assertEqual(out["identity"]["tone"], "k")
+            self.assertEqual(out["identity"]["chip"], "c/k3")
 
 
 if __name__ == "__main__":

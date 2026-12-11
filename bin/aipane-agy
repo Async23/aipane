@@ -13,7 +13,6 @@ sys.path.insert(0, str(ROOT / "lib"))
 
 from agy_sessions import AgyIntegration, notification_current
 from agent_activity import ActivityError, AgentActivity, TmuxActivityAdapter
-import agent_identity
 from agent_notifications import AgentNotifications, MacOSNotificationAdapter
 
 
@@ -64,22 +63,8 @@ def main():
             record["state"],
             owner="agy",
             hook_event_name="StatusLine" if mode == "status" else mode,
-            payload={"session_id": record["session_id"]},
+            payload={"session_id": record["session_id"], "agy_runtime": record},
         )
-        try:
-            mid, disp, eff, src = agent_identity.extract_agy_identity(record)
-            agent_identity.publish_pane_identity(
-                record["pane"],
-                harness="antigravity",
-                model_id=mid,
-                display_name=disp,
-                effort=eff,
-                source=src,
-                session_id=str(record.get("session_id") or ""),
-                environment=environment,
-            )
-        except Exception:
-            pass
     if environment.get("AGY_NOTIFY_DRY_RUN") != "1":
         for event in events:
             worker = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "--deliver"],

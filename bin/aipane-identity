@@ -14,6 +14,7 @@ if str(LIB_DIR) not in sys.path:
     sys.path.insert(0, str(LIB_DIR))
 
 import agent_identity  # noqa: E402
+import agent_tones  # noqa: E402
 
 
 def _read_stdin_json() -> dict:
@@ -80,11 +81,16 @@ def main() -> int:
             )
         )
         if args.json:
+            tone = ""
+            if valid and rec is not None:
+                tone = agent_tones.canonical_tone_code(state["ident_tone"]) or rec.tone
             out = {
                 "pane_id": pane,
                 "current_command": state["current_command"],
                 "valid": valid,
                 "chip": state["ident_chip"] if valid else "",
+                "tone": tone,
+                "tone_name": agent_tones.TONE_NAMES.get(tone, "") if tone else "",
                 "identity": rec.to_record_dict() if (valid and rec is not None) else None,
             }
             json.dump(out, sys.stdout, ensure_ascii=False, separators=(",", ":"))

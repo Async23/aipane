@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+import errno
 import fcntl
 import hashlib
 import json
@@ -22,7 +23,9 @@ from agent_activity_contract import (
     PANE_IDENTITY_CHIP_OPTION,
     PANE_IDENTITY_OWNER_OPTION,
     PANE_IDENTITY_RECORD_OPTION,
+    PANE_IDENTITY_TONE_OPTION,
 )
+from agent_tones import NEUTRAL_TONE, TONE_CODES, canonical_tone_code, resolve_agent_tone
 
 # Canonical harness registry: canonical_name -> (ai_key, short_alias, display_label)
 HARNESS_META: dict[str, tuple[str, str, str]] = {
@@ -424,6 +427,7 @@ class PaneIdentity:
     process_pid: int = 0
     process_started_at: str = ""
     updated_at: int = 0
+    tone: str = NEUTRAL_TONE
 
     def semantic_key(self) -> tuple[str, ...]:
         """Fields that warrant a tmux write when changed (ignores updated_at)."""
@@ -431,6 +435,7 @@ class PaneIdentity:
             self.harness,
             self.owner,
             self.chip,
+            self.tone,
             self.model_id,
             self.model_display,
             self.model_short,
@@ -449,6 +454,7 @@ class PaneIdentity:
             "harness_label": self.harness_label,
             "owner": self.owner,
             "chip": self.chip,
+            "tone": self.tone,
             "model_id": self.model_id,
             "model_display": self.model_display,
             "model_short": self.model_short,
@@ -501,6 +507,10 @@ class PaneIdentity:
         model_display = str(data.get("model_display") or "")
         model_short = str(data.get("model_short") or "")
         chip = str(data.get("chip") or "") or format_chip(harness, model_short)
+        raw_tone = data.get("tone")
+        tone = canonical_tone_code(str(raw_tone)) if raw_tone is not None else ""
+        if not tone:
+            tone = resolve_agent_tone(harness, model_id, model_display)
         return cls(
             harness=harness,
             harness_key=str(data.get("harness_key") or "") or harness_key(harness),
@@ -520,6 +530,7 @@ class PaneIdentity:
             process_pid=proc_pid,
             process_started_at=str(proc.get("started_at") or ""),
             updated_at=updated_at,
+            tone=tone,
         )
 
     def matches_pane(
@@ -579,6 +590,7 @@ def build_pane_identity(
     short_name, friendly_disp = format_model_names(canon, model_id, display_name)
     norm_effort = normalize_effort(effort)
     chip = format_chip(canon, short_name)
+    tone = resolve_agent_tone(canon, model_id, display_name)
     ts = int(time.time() * 1000) if now_ms is None else now_ms
     return PaneIdentity(
         harness=canon,
@@ -599,6 +611,7 @@ def build_pane_identity(
         process_pid=process_pid,
         process_started_at=(process_started_at or "").strip(),
         updated_at=ts,
+        tone=tone,
     )
 
 
@@ -1273,6 +1286,7 @@ def disambiguate_chips(
                     process_pid=ident.process_pid,
                     process_started_at=ident.process_started_at,
                     updated_at=ident.updated_at,
+                    tone=ident.tone,
                 )
     return result
 
@@ -1301,7 +1315,9 @@ def _pane_identity_lock(
     lock_identity: str,
     pane_id: str,
     environment: Mapping[str, str] | None = None,
-) -> Iterator[None]:
+    *,
+    timeout: float | None = None,
+) -> Iterator[bool]:
     env = environment if environment is not None else os.environ
     base = Path(env.get("XDG_STATE_HOME") or (Path(env.get("HOME", str(Path.home()))) / ".local/state"))
     lock_dir = base / "aipane" / "identity-locks"
@@ -1311,16 +1327,55 @@ def _pane_identity_lock(
         lock_path = lock_dir / f"{digest}.lock"
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     except OSError:
-        yield
+        yield True
         return
+    acquired = False
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
+        if timeout is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            acquired = True
+        else:
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(0.02, remaining))
+        yield acquired
     finally:
         try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            if acquired:
+                fcntl.flock(fd, fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+
+_REFRESH_CLIENTS_FORMAT = "#{L:refresh-client -S -t #{q:client_name};}"
+_REFRESH_CLIENTS_CMD = shlex.join(("run-shell", "-C", _REFRESH_CLIENTS_FORMAT))
+
+
+def _refresh_tmux_clients(
+    environment: Mapping[str, str] | None = None,
+    socket_name: str | None = None,
+) -> None:
+    """Best-effort status/border refresh; never raises or alters option write results."""
+    try:
+        subprocess.run(
+            [*_tmux_command(environment, socket_name), "run-shell", "-C", _REFRESH_CLIENTS_FORMAT],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def _read_tmux_pane_identity_state(
@@ -1340,6 +1395,7 @@ def _read_tmux_pane_identity_state(
             "#{pane_dead}",
             f"#{{{PANE_IDENTITY_OWNER_OPTION}}}",
             f"#{{{PANE_IDENTITY_CHIP_OPTION}}}",
+            f"#{{{PANE_IDENTITY_TONE_OPTION}}}",
             f"#{{{PANE_IDENTITY_RECORD_OPTION}}}",
         )
     )
@@ -1352,7 +1408,17 @@ def _read_tmux_pane_identity_state(
         return None
     line = proc.stdout.rstrip("\n")
     fields = line.split(ACTIVITY_FIELD_SEPARATOR)
-    if len(fields) != 10 or fields[0] != pane_id:
+    if len(fields) == 11 and fields[0] == pane_id:
+        ident_owner = fields[7]
+        ident_chip = fields[8]
+        ident_tone = fields[9]
+        ident_record = fields[10]
+    elif len(fields) == 10 and fields[0] == pane_id:
+        ident_owner = fields[7]
+        ident_chip = fields[8]
+        ident_tone = ""
+        ident_record = fields[9]
+    else:
         return None
     return {
         "pane_id": fields[0],
@@ -1362,9 +1428,10 @@ def _read_tmux_pane_identity_state(
         "server_pid": fields[4],
         "pane_pid": fields[5],
         "pane_dead": fields[6],
-        "ident_owner": fields[7],
-        "ident_chip": fields[8],
-        "ident_record": fields[9],
+        "ident_owner": ident_owner,
+        "ident_chip": ident_chip,
+        "ident_tone": ident_tone,
+        "ident_record": ident_record,
     }
 
 
@@ -1419,6 +1486,8 @@ def publish_pane_identity(
     session_id: str = "",
     environment: Mapping[str, str] | None = None,
     socket_name: str | None = None,
+    refresh: bool = True,
+    lock_timeout: float | None = None,
 ) -> bool:
     """Validate ownership and publish pane identity only when semantic state changed.
 
@@ -1434,8 +1503,12 @@ def publish_pane_identity(
     if not command_compatible_with_harness(canon, pre["current_command"]):
         return False
 
+    wrote = False
+    visible_changed = False
     lock_key = f"{pre['socket_path']}:{pre['server_pid']}"
-    with _pane_identity_lock(lock_key, pane_id, env):
+    with _pane_identity_lock(lock_key, pane_id, env, timeout=lock_timeout) as acquired:
+        if not acquired:
+            return False
         state = _read_tmux_pane_identity_state(pane_id, environment=env, socket_name=socket_name)
         if state is None or state["pane_dead"] == "1":
             return False
@@ -1451,7 +1524,7 @@ def publish_pane_identity(
         eff_effort = effort
         eff_source = source
         eff_sid = session_id
-        if (
+        same_live_existing = (
             existing is not None
             and existing.harness == canon
             and (not eff_sid or not existing.session_id or existing.session_id == eff_sid)
@@ -1464,7 +1537,8 @@ def publish_pane_identity(
                 process_pid=proc_pid or None,
                 process_started_at=proc_started or None,
             )
-        ):
+        )
+        if same_live_existing and existing is not None:
             if not eff_model_id and existing.model_id:
                 eff_model_id = existing.model_id
                 eff_disp = eff_disp or existing.model_display
@@ -1497,11 +1571,23 @@ def publish_pane_identity(
         if desired is None:
             return False
 
+        # Preserve previously resolved brand tone when reusing the same opaque model_id
+        if (
+            same_live_existing
+            and existing is not None
+            and existing.model_id
+            and existing.model_id == desired.model_id
+            and desired.tone == NEUTRAL_TONE
+            and existing.tone in TONE_CODES
+        ):
+            desired = PaneIdentity(**{**desired.__dict__, "tone": existing.tone})
+
         # Strict Mode 2026 diff-before-write guard: never write unchanged options!
         if (
             existing is not None
             and state["ident_owner"] == desired.owner
             and state["ident_chip"] == desired.chip
+            and state["ident_tone"] == desired.tone
             and existing.semantic_key() == desired.semantic_key()
         ):
             return False
@@ -1509,8 +1595,13 @@ def publish_pane_identity(
         cmds: list[str] = []
         if state["ident_owner"] != desired.owner:
             cmds.append(shlex.join(("set-option", "-pq", "-t", pane_id, PANE_IDENTITY_OWNER_OPTION, desired.owner)))
+            visible_changed = True
         if state["ident_chip"] != desired.chip:
             cmds.append(shlex.join(("set-option", "-pq", "-t", pane_id, PANE_IDENTITY_CHIP_OPTION, desired.chip)))
+            visible_changed = True
+        if state["ident_tone"] != desired.tone:
+            cmds.append(shlex.join(("set-option", "-pq", "-t", pane_id, PANE_IDENTITY_TONE_OPTION, desired.tone)))
+            visible_changed = True
         cmds.append(
             shlex.join(("set-option", "-pq", "-t", pane_id, PANE_IDENTITY_RECORD_OPTION, desired.to_record_json()))
         )
@@ -1523,9 +1614,13 @@ def publish_pane_identity(
                 timeout=2.0,
                 check=False,
             )
-            return proc.returncode == 0
+            wrote = proc.returncode == 0
         except (OSError, subprocess.SubprocessError):
             return False
+
+    if wrote and visible_changed and refresh:
+        _refresh_tmux_clients(env, socket_name)
+    return wrote
 
 
 def clear_pane_identity(
@@ -1533,6 +1628,7 @@ def clear_pane_identity(
     *,
     environment: Mapping[str, str] | None = None,
     socket_name: str | None = None,
+    refresh: bool = True,
 ) -> bool:
     """Clear identity options on `pane_id` only if any are currently set."""
     if not pane_id:
@@ -1541,8 +1637,9 @@ def clear_pane_identity(
     state = _read_tmux_pane_identity_state(pane_id, environment=env, socket_name=socket_name)
     if state is None:
         return False
-    if not (state["ident_owner"] or state["ident_chip"] or state["ident_record"]):
+    if not (state["ident_owner"] or state["ident_chip"] or state["ident_tone"] or state["ident_record"]):
         return False
+    visible_changed = bool(state["ident_owner"] or state["ident_chip"] or state["ident_tone"])
     cmds = [
         shlex.join(("set-option", "-pq", "-u", "-t", pane_id, opt))
         for opt in IDENTITY_OPTIONS
@@ -1556,6 +1653,9 @@ def clear_pane_identity(
             timeout=2.0,
             check=False,
         )
-        return proc.returncode == 0
+        wrote = proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
         return False
+    if wrote and visible_changed and refresh:
+        _refresh_tmux_clients(env, socket_name)
+    return wrote
