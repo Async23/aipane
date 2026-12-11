@@ -84,7 +84,7 @@ ai cxp --layout main-left         # 一键切分三窗格：Claude Code + Codex 
 | `killmcp [options]` | 清理过期、已分离或孤立的 MCP 辅助进程 |
 | `killrod [options]` | 强制清理匹配的 Rod/Leakless 浏览器进程和 Playwright `chrome-headless-shell` 进程 |
 | 可选 Ghostty + tmux 工作台 | Cmd↔tmux 键位桥、pane 级广播、窗口标签多行、`Cmd+Opt+P` 会话拾取器（**不会**被 `init.zsh` 加载） |
-| `skills/`（`aipane-*`） | 13 个中文 Agent Skills：含 3 个工作台配套技能（`aipane-sessions`、`aipane-agent-upgrade`、`aipane-agy-theme`）与 10 个可独立复用的通用工作流技能（代码残留审计、零前情冷审、第一性原理、README 治理、公开长文改写、Obsidian CLI、Skill 编写评审、精简 ER 图、原图无损标注、Excalidraw 增量绘图） |
+| `skills/`（`aipane-*`） | 13 个中文 Agent Skills：含 3 个工作台配套技能（`aipane-sessions`、`aipane-agent-upgrade`、`aipane-agent-theme`）与 10 个可独立复用的通用工作流技能（代码残留审计、零前情冷审、第一性原理、README 治理、公开长文改写、Obsidian CLI、Skill 编写评审、精简 ER 图、原图无损标注、Excalidraw 增量绘图） |
 
 > [!WARNING]
 > 默认配置下，部分 `ai` 启动器（`c`、`x`、`g`、`k`）会附加免确认参数（`--dangerously-skip-permissions`、`--yolo`、`--always-approve`、`--auto`），清理命令会终止匹配进程。若希望保留各工具默认的交互式权限确认，请在 `source ~/.aipane/init.zsh` 前粘贴下方 [可选配置](#可选配置) 中的安全模式覆盖项；不确定清理范围时先执行 `killmcp --dry-run` / `killrod --dry-run`。
@@ -283,7 +283,7 @@ killrod --dry-run
 
 ## Agent Skills
 
-`skills/` 提供 13 个统一以 `aipane-*` 命名的中文 Agent Skills。除 3 个工作台配套技能（`aipane-sessions`、`aipane-agent-upgrade`、`aipane-agy-theme`）外，其余 10 个通用工作流技能均不依赖终端工作台，可按需独立安装：
+`skills/` 提供 13 个统一以 `aipane-*` 命名的中文 Agent Skills。除 3 个工作台配套技能（`aipane-sessions`、`aipane-agent-upgrade`、`aipane-agent-theme`）外，其余 10 个通用工作流技能均不依赖终端工作台，可按需独立安装：
 
 ```bash
 # 通过 skills CLI 安装全部技能

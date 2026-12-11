@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bridge skills/aipane-agy-theme tests and skill contract checks into top-level unittest discovery."""
+"""Bridge skills/aipane-agent-theme tests and skill contract checks into top-level unittest discovery."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -9,16 +9,16 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = REPO_ROOT / "skills"
-SKILL_NAME = "aipane-agy-theme"
+SKILL_NAME = "aipane-agent-theme"
 SKILL_DIR = SKILLS_DIR / SKILL_NAME
-AGY_THEME_TESTS_DIR = SKILL_DIR / "tests"
-EXPECTED_SCRIPTS = ("agy_theme.py",)
+AGENT_THEME_TESTS_DIR = SKILL_DIR / "tests"
+EXPECTED_SCRIPTS = ("agent_theme.py",)
 FRONTMATTER_NAME_RE = re.compile(r"^name:\s*['\"]?([a-z0-9-]+)['\"]?\s*$", re.MULTILINE)
 FRONTMATTER_DESC_RE = re.compile(r"^description:\s*\S+", re.MULTILINE)
 DISABLE_MODEL_INVOCATION_RE = re.compile(r"^disable-model-invocation:\s*true\s*$", re.MULTILINE)
 
 
-class AgyThemeSkillContractTests(unittest.TestCase):
+class AgentThemeSkillContractTests(unittest.TestCase):
     def test_skill_files_frontmatter_and_readme_entry(self) -> None:
         skill_md = SKILL_DIR / "SKILL.md"
         self.assertTrue(skill_md.is_file(), f"missing {skill_md}")
@@ -56,12 +56,12 @@ def load_tests(
     suite = unittest.TestSuite()
     suite.addTests(standard_tests)
     skill_suite = loader.discover(
-        start_dir=str(AGY_THEME_TESTS_DIR),
+        start_dir=str(AGENT_THEME_TESTS_DIR),
         pattern="test_*.py",
-        top_level_dir=str(AGY_THEME_TESTS_DIR),
+        top_level_dir=str(AGENT_THEME_TESTS_DIR),
     )
     if skill_suite.countTestCases() == 0:
-        raise AssertionError(f"no tests discovered under {AGY_THEME_TESTS_DIR}")
+        raise AssertionError(f"no tests discovered under {AGENT_THEME_TESTS_DIR}")
     suite.addTests(skill_suite)
     return suite
 

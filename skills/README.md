@@ -1,6 +1,6 @@
 # aipane Agent Skills
 
-`aipane` 内置的中文 Agent Skills 合集，统一采用 `aipane-*` 命名空间，共 **13 个技能**：包含 **3 个终端工作台配套技能**（`aipane-sessions`、`aipane-agent-upgrade`、`aipane-agy-theme`）与 **10 个可脱离 `aipane` 运行时独立复用的通用工作流技能**（代码与文档治理、零前情对抗评审、第一性原理推演、公开长文改写、Obsidian CLI 操作、Skill 编写规范、精简 ER 图交付、原图无损标注、Excalidraw 增量绘图与校验）。
+`aipane` 内置的中文 Agent Skills 合集，统一采用 `aipane-*` 命名空间，共 **13 个技能**：包含 **3 个终端工作台配套技能**（`aipane-sessions`、`aipane-agent-upgrade`、`aipane-agent-theme`）与 **10 个可脱离 `aipane` 运行时独立复用的通用工作流技能**（代码与文档治理、零前情对抗评审、第一性原理推演、公开长文改写、Obsidian CLI 操作、Skill 编写规范、精简 ER 图交付、原图无损标注、Excalidraw 增量绘图与校验）。
 
 ## 技能目录
 
@@ -10,7 +10,7 @@
 |---:|---|---|---|---|---|
 | 1 | 工作台配套 | `aipane-sessions` | 零索引查询、定位并读取跨 8 个编程 Agent 的本地会话历史与同窗口 tmux pane 交接 | 本机已安装 `aipane-sessions` CLI | [SKILL.md](aipane-sessions/SKILL.md) |
 | 2 | 工作台配套 | `aipane-agent-upgrade` | 动态盘点并原地升级本机 `aipane` 管理的编程 Agent CLI，支持 `--check` 只读核对、`--pre`/`--channel` 轨道控制与真实入口/`aipane-doctor` 集成验收 | Python 3.9+；本机已加载 `ai` 的 `aipane` 工作台与各 Agent 原安装来源 | [SKILL.md](aipane-agent-upgrade/SKILL.md) |
-| 3 | 工作台配套 | `aipane-agy-theme` | 在线批量检查或切换 tmux 中运行态 `agy`（Antigravity CLI）的配色主题，无需重启会话或打断上下文，支持按 session/window/pane/全会话筛选、任意内置主题或明暗映射与切换后实时配色核验 | Python 3.9+；`tmux` 与运行中的 `agy` CLI（不强依赖 `aipane` 启动器） | [SKILL.md](aipane-agy-theme/SKILL.md) |
+| 3 | 工作台配套 | `aipane-agent-theme` | 在线批量检查或切换 tmux 中运行态 `agy`（Antigravity CLI）与 `codex`（OpenAI Codex CLI）的配色主题，无需重启会话或打断上下文，支持按 Agent/session/window/pane/全会话筛选、指定精确主题或跟随明暗映射与切换后核验 | Python 3.9+；`tmux` 与运行中的 `agy` / `codex` CLI（不强依赖 `aipane` 启动器） | [SKILL.md](aipane-agent-theme/SKILL.md) |
 | 4 | 代码与文档治理 | `aipane-semantic-residue-review` | 概念、状态模型或接口契约变更后，全仓审计旧逻辑、旧假设与过期分支残留 | 无（纯文档，可独立复用） | [SKILL.md](aipane-semantic-residue-review/SKILL.md) |
 | 5 | 代码与文档治理 | `aipane-readme-governance` | 约束 README 只承载稳定入口与权威文档索引，避免多处重复维护 | 无（纯文档，可独立复用） | [SKILL.md](aipane-readme-governance/SKILL.md) |
 | 6 | 独立评审与思考 | `aipane-cold-critique` | 切断长上下文，按体裁用零前情、隔离配置的多通道异构模型做对抗挑刺（可选开放问题先行异构只读探路 `--mode scout`），支持 Codex `fast` 档、逐路落盘续跑并直接交付精简校准结论 | Python 3.9+；本地 CLI（与 `aipane` 对齐的 8 个 Agent：`claude`/`codex`/`dsh`/`grok`/`pi`/`kimi`/`agy`/`mcode`）或 OpenAI 兼容 API（可独立复用） | [SKILL.md](aipane-cold-critique/SKILL.md) |
@@ -48,9 +48,9 @@ ln -sfn ~/.aipane/skills/aipane-cold-critique ~/.agents/skills/aipane-cold-criti
 
 ## 边界说明
 
-- **运行时解耦**：除 3 个工作台配套技能——`aipane-sessions`（依赖本机 `aipane-sessions` CLI）、`aipane-agent-upgrade`（依赖本机已加载 `ai` 的 `aipane` 工作台）与 `aipane-agy-theme`（依赖 `tmux` 与运行中的 `agy` CLI）外，其余 10 个技能均不依赖 `aipane` 终端工作台、macOS、zsh 或 tmux，可在任意平台独立安装使用。
+- **运行时解耦**：除 3 个工作台配套技能——`aipane-sessions`（依赖本机 `aipane-sessions` CLI）、`aipane-agent-upgrade`（依赖本机已加载 `ai` 的 `aipane` 工作台）与 `aipane-agent-theme`（依赖 `tmux` 与运行中的 `agy` / `codex` CLI）外，其余 10 个技能均不依赖 `aipane` 终端工作台、macOS、zsh 或 tmux，可在任意平台独立安装使用。
 - **命名空间**：本目录全部技能统一使用 `aipane-*` 前缀，避免与宿主内置技能或社区同名技能冲突。
-- **触发方式**：除 `aipane-cold-critique` 内置零第三方依赖的 Python 脚本且设为点名触发（`disable-model-invocation: true`，防误调外部模型）外，其余 12 个技能均支持自然语言自触发（其中 `aipane-agent-upgrade` 与 `aipane-agy-theme` 均内置零依赖只读检查脚本与意图边界，兼顾斜杠点名与自然语言触发）。
+- **触发方式**：除 `aipane-cold-critique` 内置零第三方依赖的 Python 脚本且设为点名触发（`disable-model-invocation: true`，防误调外部模型）外，其余 12 个技能均支持自然语言自触发（其中 `aipane-agent-upgrade` 与 `aipane-agent-theme` 均内置零依赖只读检查脚本与意图边界，兼顾斜杠点名与自然语言触发）。
 - **按需配置**：`aipane-obsidian-cli` 需要在个人 `AGENTS.md` 或调用指令中指定实际 Vault 名称；`aipane-cold-critique` 至少需要配置一个可用后端（默认在执行前展示单轮确认菜单供选择数量/模型/effort，也支持通过 `COLD_CRITIQUE_CHANNELS` 设定预设默认通道），详见各自 `SKILL.md`。
 
 ## 自测
@@ -59,7 +59,7 @@ ln -sfn ~/.aipane/skills/aipane-cold-critique ~/.agents/skills/aipane-cold-criti
 # 独立运行技能目录内单元测试
 python3 -m unittest discover -s skills/aipane-cold-critique/tests -p 'test_*.py'
 python3 -m unittest discover -s skills/aipane-agent-upgrade/tests -p 'test_*.py'
-python3 -m unittest discover -s skills/aipane-agy-theme/tests -p 'test_*.py'
+python3 -m unittest discover -s skills/aipane-agent-theme/tests -p 'test_*.py'
 python3 -m unittest discover -s skills/aipane-image-annotate/tests -p 'test_*.py'
 python3 -m unittest discover -s skills/aipane-excalidraw/tests -p 'test_*.py'
 
@@ -69,7 +69,7 @@ AIPANE_IMAGE_ANNOTATE_REQUIRE_PIL=1 python3 -m unittest discover -s skills/aipan
 # 通过仓库顶层桥接测试同时校验技能契约与配套脚本
 python3 tests/test_skills_cold_critique.py
 python3 tests/test_skills_agent_upgrade.py
-python3 tests/test_skills_agy_theme.py
+python3 tests/test_skills_agent_theme.py
 python3 tests/test_skills_image_annotate.py
 python3 tests/test_skills_excalidraw.py
 ```

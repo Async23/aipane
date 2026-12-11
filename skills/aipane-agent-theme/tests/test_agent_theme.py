@@ -1,0 +1,1328 @@
+#!/usr/bin/env python3
+"""Unit and isolated live-tmux tests for skills/aipane-agent-theme/scripts/agent_theme.py."""
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+
+
+SCRIPT_DIR = Path(__file__).resolve().parents[1] / "scripts"
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import agent_theme as mod  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Fake AGY helpers
+# ---------------------------------------------------------------------------
+
+AGY_PALETTES_TC: dict[str, tuple[str, str]] = {
+    "terminal": ("90", "94"),
+    "light": ("38;2;218;220;224", "38;2;66;133;244"),
+    "solarized light": ("38;2;238;232;213", "38;2;38;139;210"),
+    "colorblind-friendly light": ("38;2;218;220;224", "38;2;66;133;244"),
+    "dark": ("38;2;60;64;67", "38;2;138;180;248"),
+    "solarized dark": ("38;2;7;54;66", "38;2;38;139;210"),
+    "colorblind-friendly dark": ("38;2;60;64;67", "38;2;138;180;248"),
+    "tokyo night": ("38;2;65;72;104", "38;2;122;162;247"),
+    "adaptive": ("90", "94"),
+}
+
+
+def render_fake_agy_screen(
+    scheme: str,
+    *,
+    width: int = 80,
+    height: int = 24,
+    above: list[str] | None = None,
+    prompt: str = ">",
+    settings_open: bool = False,
+    search_text: str = "",
+    override_note: str = "",
+    use_256: bool = False,
+) -> str:
+    palettes_256 = {
+        "terminal": ("90", "94"),
+        "light": ("38;5;253", "38;5;69"),
+        "solarized light": ("38;5;254", "38;5;32"),
+        "colorblind-friendly light": ("38;5;253", "38;5;69"),
+        "dark": ("38;5;238", "38;5;111"),
+        "solarized dark": ("38;5;23", "38;5;32"),
+        "colorblind-friendly dark": ("38;5;238", "38;5;111"),
+        "tokyo night": ("38;5;239", "38;5;111"),
+        "adaptive": ("90", "94"),
+    }
+    div_sgr, prompt_sgr = (palettes_256 if use_256 else AGY_PALETTES_TC)[scheme]
+    div = f"\x1b[{div_sgr}m" + ("─" * width) + "\x1b[39m"
+    p_line = f"\x1b[{prompt_sgr}m{prompt}\x1b[39m"
+
+    lines: list[str] = list(above or ["  assistant response complete."])
+    lines.append(div)
+    lines.append(p_line)
+    lines.append(div)
+
+    if settings_open:
+        overlay = ["Settings", ""]
+        if search_text:
+            overlay.append(f"  Search: {search_text}")
+            overlay.append("          " + "─" * 20)
+            overlay.append("")
+            if "color".startswith(search_text.lower()) or search_text.lower() in "color scheme":
+                val_text = f"{scheme} {override_note}".strip()
+                row = f"> Color Scheme {val_text}"
+                if len(row) > width:
+                    row = row[: width - 3] + "..."
+                overlay.append(row)
+        else:
+            overlay.append("  Search:")
+            overlay.append("          " + "─" * 20)
+            overlay.append("")
+            overlay.append("> Agent Mode                   auto")
+            overlay.append("  Animation Speed              medium")
+        if height <= 8:
+            lines.extend(overlay[:2])
+        else:
+            lines.extend(overlay)
+    else:
+        lines.append("  ~  Neon xhigh  ctx 10%")
+
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Fake Codex helpers
+# ---------------------------------------------------------------------------
+
+CODEX_STATUS_PALETTES: dict[tuple[str, str], tuple[str, str, str, str]] = {
+    ("kanagawa", "light"): ("90;118;112", "99;119;75", "171;87;97", "113;112;105"),
+    ("kanagawa", "unprobed"): ("127;166;158", "154;184;117", "215;110;122", "114;113;106"),
+    ("rose-pine-dawn", "light"): ("76;119;128", "147;104;45", "47;102;125", "112;110;133"),
+    ("rose-pine-dawn", "unprobed"): ("93;145;155", "224;159;69", "47;102;125", "121;118;143"),
+    ("github", "light"): ("30;90;150", "40;110;60", "150;50;70", "90;90;90"),
+    ("inspired-github", "light"): ("35;95;155", "45;115;65", "155;55;75", "95;95;95"),
+    ("catppuccin-latte", "light"): ("64;160;43", "30;102;245", "210;15;57", "108;111;133"),
+    ("catppuccin-mocha", "light"): ("166;227;161", "137;180;250", "243;139;168", "166;173;200"),
+}
+
+
+def render_fake_codex_screen(
+    theme: str,
+    *,
+    width: int = 100,
+    height: int = 24,
+    bg_mode: str = "light",
+    above: list[str] | None = None,
+    prompt_text: str | None = None,
+    placeholder: str = "Ask Codex to do anything",
+    extra_composer_lines: list[str] | None = None,
+    status_cwd: str = "~",
+    run_state: str = "Ready",
+    picker_open: bool = False,
+    picker_themes: list[tuple[str, bool]] | None = None,
+    picker_query: str = "",
+    picker_selected_idx: int = 0,
+    clip_picker_rows: bool = False,
+) -> str:
+    lines: list[str] = list(above or ["  assistant response complete.", ""])
+    c1, c2, c3, c4 = CODEX_STATUS_PALETTES.get(
+        (theme, bg_mode), ("100;110;120", "130;140;150", "160;170;180", "190;200;210")
+    )
+
+    if picker_open:
+        entries = picker_themes or [
+            ("catppuccin-latte", False),
+            ("catppuccin-mocha", False),
+            ("github", False),
+            ("inspired-github", False),
+            ("kanagawa", True),
+            ("rose-pine-dawn", True),
+        ]
+        q_low = picker_query.lower()
+        filtered = [e for e in entries if (not q_low or q_low in e[0].lower())]
+        lines.append("  Select Syntax Theme")
+        lines.append("  Custom .tmTheme files can be added to the ~/.codex/themes directory.")
+        lines.append("")
+        lines.append(f"  {picker_query or 'Type to filter themes...'}")
+        if not clip_picker_rows:
+            if not filtered:
+                lines.append("  no matches")
+            else:
+                sel = min(picker_selected_idx, len(filtered) - 1)
+                for idx, (name, is_custom) in enumerate(filtered):
+                    prefix = "› " if idx == sel else "  "
+                    label = name
+                    if is_custom:
+                        label += " (custom)"
+                    if name == theme:
+                        label += " (current)"
+                    if width >= 90:
+                        row = f"{prefix}{label:<42}  32 + fn summarize(users: &[User])"
+                    elif width <= 24:
+                        row = f"{prefix}{label}"[: width - 1] + "…"
+                    else:
+                        row = f"{prefix}{label}"
+                    lines.append(row)
+        lines.append("  enter select · esc back")
+        return "\n".join(lines)
+
+    if bg_mode == "light":
+        bg = "\x1b[48;2;240;234;227m"
+        lines.append(bg)
+        if prompt_text is None:
+            lines.append(f"\x1b[1m\x1b[38;2;163;95;16m›\x1b[0m{bg} \x1b[2m{placeholder}\x1b[0m{bg}")
+        else:
+            lines.append(f"\x1b[1m\x1b[38;2;163;95;16m›\x1b[0m{bg} {prompt_text}")
+        if extra_composer_lines:
+            lines.extend(extra_composer_lines)
+        lines.append("")
+        status_prefix = "\x1b[49m  "
+    elif bg_mode == "dark":
+        bg = "\x1b[48;2;36;36;44m"
+        lines.append(bg)
+        if prompt_text is None:
+            lines.append(f"\x1b[1m›\x1b[0m{bg} \x1b[2m{placeholder}\x1b[0m{bg}")
+        else:
+            lines.append(f"\x1b[1m›\x1b[0m{bg} {prompt_text}")
+        lines.append("")
+        status_prefix = "\x1b[49m  "
+    else:
+        div = "\x1b[38;2;128;128;128m" + ("─" * min(width, 75))
+        lines.append(div)
+        if prompt_text is None:
+            lines.append(f"\x1b[1m\x1b[39m›\x1b[0m \x1b[2m{placeholder}\x1b[0m")
+        else:
+            lines.append(f"\x1b[1m\x1b[39m›\x1b[0m {prompt_text}")
+        if extra_composer_lines:
+            lines.extend(extra_composer_lines)
+        lines.append(div)
+        status_prefix = "\x1b[39m  "
+
+    lines.append(
+        f"{status_prefix}\x1b[38;2;{c1}mGPT-6.2-Astra max\x1b[39m · "
+        f"\x1b[38;2;{c2}m{status_cwd}\x1b[39m · "
+        f"\x1b[38;2;{c3}m{run_state}\x1b[39m · "
+        f"\x1b[38;2;{c4}m0.175.0\x1b[39m"
+    )
+    lines.append("  ← for agents · ? for shortcuts                     ⚠ 2 warnings · f2 to view")
+    return "\n".join(lines)
+
+
+class FakeTmux:
+    """In-memory tmux + multi-agent TUI state machine for deterministic unit tests."""
+
+    def __init__(self, panes: dict[str, dict[str, object]]) -> None:
+        self.panes = panes
+        self.sent_events: list[tuple[str, str, str]] = []
+        self.agy_ring = list(mod.AGY_CANONICAL_SCHEMES)
+        self.codex_themes: list[tuple[str, bool]] = [
+            ("base16", False),
+            ("base16-256", False),
+            ("catppuccin-latte", False),
+            ("catppuccin-mocha", False),
+            ("github", False),
+            ("inspired-github", False),
+            ("kanagawa", True),
+            ("rose-pine-dawn", True),
+        ]
+
+    def current_session(self, self_pane_id: str | None = None) -> str:
+        return "0"
+
+    def list_panes(self, *, scope_args: list[str]) -> list[str]:
+        rows: list[str] = []
+        for st in self.panes.values():
+            p: mod.PaneInfo = st["info"]  # type: ignore[assignment]
+            rows.append(
+                "\t".join(
+                    [
+                        p.location,
+                        p.session,
+                        p.window_index,
+                        p.pane_index,
+                        p.pane_id,
+                        f"/dev/{p.pane_tty}",
+                        p.current_command,
+                        "1" if p.in_mode else "0",
+                        str(p.width),
+                        str(p.height),
+                        p.title,
+                    ]
+                )
+            )
+        return rows
+
+    def _filtered_codex_entries(self, st: dict[str, object]) -> list[tuple[str, bool]]:
+        entries: list[tuple[str, bool]] = st.get("codex_themes") or self.codex_themes  # type: ignore[assignment]
+        q = str(st.get("picker_query", "")).lower()
+        return [e for e in entries if (not q or q in e[0].lower())]
+
+    def capture_pane(self, pane_id: str, *, ansi: bool = False) -> str:
+        st = self.panes[pane_id]
+        p: mod.PaneInfo = st["info"]  # type: ignore[assignment]
+        if p.agent == "agy":
+            rendered = render_fake_agy_screen(
+                str(st["scheme"]),
+                width=p.width,
+                height=p.height,
+                above=st.get("above"),  # type: ignore[arg-type]
+                prompt=str(st.get("prompt", ">")),
+                settings_open=bool(st.get("settings_open", False)),
+                search_text=str(st.get("search_text", "")),
+                override_note=str(st.get("override_note", "")),
+                use_256=bool(st.get("use_256", False)),
+            )
+        else:
+            rendered = render_fake_codex_screen(
+                str(st["theme"]),
+                width=p.width,
+                height=p.height,
+                bg_mode=str(st.get("bg_mode", "light")),
+                above=st.get("above"),  # type: ignore[arg-type]
+                prompt_text=st.get("prompt_text"),  # type: ignore[arg-type]
+                placeholder=str(st.get("placeholder", "Ask Codex to do anything")),
+                extra_composer_lines=st.get("extra_composer_lines"),  # type: ignore[arg-type]
+                status_cwd=str(st.get("status_cwd", "~")),
+                run_state=str(st.get("run_state", "Ready")),
+                picker_open=bool(st.get("picker_open", False)),
+                picker_themes=st.get("codex_themes") or self.codex_themes,  # type: ignore[arg-type]
+                picker_query=str(st.get("picker_query", "")),
+                picker_selected_idx=int(st.get("picker_selected_idx", 0)),
+                clip_picker_rows=bool(st.get("clip_picker_rows", False)),
+            )
+        return rendered if ansi else mod.strip_ansi(rendered)
+
+    def send_literal(self, pane_id: str, text: str) -> None:
+        self.sent_events.append((pane_id, "literal", text))
+        st = self.panes[pane_id]
+        p: mod.PaneInfo = st["info"]  # type: ignore[assignment]
+        if p.agent == "agy":
+            if st.get("settings_open"):
+                st["search_text"] = str(st.get("search_text", "")) + text
+            else:
+                cur = str(st.get("prompt", ">"))
+                st["prompt"] = ("> " + text) if cur == ">" else (cur + text)
+            return
+
+        # Codex literal input
+        if st.get("picker_open"):
+            # Simulate Codex's apply_filter preserving previously_selected if still matching!
+            prev_filtered = self._filtered_codex_entries(st)
+            prev_idx = int(st.get("picker_selected_idx", 0))
+            prev_name = prev_filtered[prev_idx][0] if prev_filtered and prev_idx < len(prev_filtered) else None
+            st["picker_query"] = str(st.get("picker_query", "")) + text
+            new_filtered = self._filtered_codex_entries(st)
+            if prev_name and any(e[0] == prev_name for e in new_filtered):
+                st["picker_selected_idx"] = next(
+                    i for i, e in enumerate(new_filtered) if e[0] == prev_name
+                )
+            else:
+                st["picker_selected_idx"] = 0
+        else:
+            cur = st.get("prompt_text")
+            st["prompt_text"] = text if cur is None else (str(cur) + text)
+
+    def send_key(self, pane_id: str, key: str) -> None:
+        self.sent_events.append((pane_id, "key", key))
+        st = self.panes[pane_id]
+        p: mod.PaneInfo = st["info"]  # type: ignore[assignment]
+        if p.agent == "agy":
+            if key == "Enter":
+                if str(st.get("prompt", "")).strip() == "> /config" and not st.get("block_config"):
+                    st["prompt"] = ">"
+                    st["settings_open"] = True
+                    st["search_text"] = ""
+            elif key == "Right" and st.get("settings_open"):
+                if "color" in str(st.get("search_text", "")).lower():
+                    ring = st.get("custom_ring") or self.agy_ring
+                    idx = ring.index(st["scheme"])
+                    st["scheme"] = ring[(idx + 1) % len(ring)]
+                    settings_file: Path | None = st.get("settings_file")  # type: ignore[assignment]
+                    if settings_file is not None:
+                        settings_file.write_text(
+                            json.dumps({"colorScheme": st["scheme"]}, indent=2) + "\n",
+                            encoding="utf-8",
+                        )
+            elif key == "Escape":
+                if st.get("settings_open"):
+                    if st.get("search_text"):
+                        st["search_text"] = ""
+                    else:
+                        st["settings_open"] = False
+            elif key == "C-u":
+                st["prompt"] = ">"
+            return
+
+        # Codex key handling
+        if key == "Enter":
+            if not st.get("picker_open"):
+                if str(st.get("prompt_text") or "").strip() == "/theme" and not st.get("block_theme"):
+                    st["prompt_text"] = None
+                    st["picker_open"] = True
+                    st["picker_query"] = ""
+                    entries = self._filtered_codex_entries(st)
+                    cur_theme = str(st["theme"])
+                    st["picker_selected_idx"] = next(
+                        (i for i, e in enumerate(entries) if e[0] == cur_theme), 0
+                    )
+            else:
+                filtered = self._filtered_codex_entries(st)
+                if filtered:
+                    sel = min(int(st.get("picker_selected_idx", 0)), len(filtered) - 1)
+                    st["theme"] = filtered[sel][0]
+                    cfg_file: Path | None = st.get("config_file")  # type: ignore[assignment]
+                    if cfg_file is not None:
+                        cfg_file.write_text(
+                            f'[tui]\ntheme = "{st["theme"]}"\n',
+                            encoding="utf-8",
+                        )
+                st["picker_open"] = False
+                st["picker_query"] = ""
+        elif key == "Down" and st.get("picker_open"):
+            filtered = self._filtered_codex_entries(st)
+            if filtered:
+                st["picker_selected_idx"] = (int(st.get("picker_selected_idx", 0)) + 1) % len(filtered)
+        elif key == "Escape":
+            if st.get("picker_open"):
+                st["picker_open"] = False
+                st["picker_query"] = ""
+        elif key == "C-u":
+            st["prompt_text"] = None
+
+
+def _make_pane(
+    pane_id: str,
+    *,
+    agent: str = "agy",
+    location: str = "0:1.1",
+    width: int = 80,
+    height: int = 24,
+    in_mode: bool = False,
+    title: str | None = None,
+    launch_theme: str | None = None,
+) -> mod.PaneInfo:
+    return mod.PaneInfo(
+        agent=agent,
+        location=location,
+        session=location.split(":")[0],
+        window_index=location.split(":")[1].split(".")[0],
+        pane_index=location.split(".")[1],
+        pane_id=pane_id,
+        pane_tty=f"ttys{pane_id.lstrip('%')}",
+        current_command=agent,
+        in_mode=in_mode,
+        width=width,
+        height=height,
+        title=title if title is not None else agent,
+        launch_theme=launch_theme,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Unit tests: Normalization, Resolution & Discovery
+# ---------------------------------------------------------------------------
+
+
+class NormalizationAndResolutionTests(unittest.TestCase):
+    def test_agy_normalize_scheme_exact_and_synonyms(self) -> None:
+        for scheme in mod.AGY_CANONICAL_SCHEMES:
+            self.assertEqual(mod.normalize_agy_scheme(scheme), scheme)
+        self.assertEqual(mod.normalize_agy_scheme("Solarized-Dark"), "solarized dark")
+        self.assertEqual(mod.normalize_agy_scheme("SOLARIZED_LIGHT"), "solarized light")
+        self.assertEqual(mod.normalize_agy_scheme("tokyo-night"), "tokyo night")
+        self.assertEqual(
+            mod.normalize_agy_scheme("colorblind_friendly_dark"),
+            "colorblind-friendly dark",
+        )
+        self.assertEqual(mod.normalize_agy_scheme("dark"), "dark")
+        self.assertEqual(mod.normalize_agy_scheme("light"), "light")
+        with self.assertRaises(ValueError):
+            mod.normalize_agy_scheme("monokai")
+
+    def test_codex_normalize_builtin_and_custom_themes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_home = Path(tmp)
+            themes_dir = codex_home / "themes"
+            themes_dir.mkdir()
+            (themes_dir / "rose-pine-dawn.tmTheme").write_text("<plist/>", encoding="utf-8")
+            (themes_dir / "Kanagawa.tmTheme").write_text("<plist/>", encoding="utf-8")
+
+            self.assertEqual(
+                mod.normalize_codex_theme("catppuccin-latte", codex_home=codex_home),
+                "catppuccin-latte",
+            )
+            self.assertEqual(
+                mod.normalize_codex_theme("ROSE-PINE-DAWN", codex_home=codex_home),
+                "rose-pine-dawn",
+            )
+            self.assertEqual(
+                mod.normalize_codex_theme("kanagawa", codex_home=codex_home),
+                "Kanagawa",
+            )
+            with self.assertRaises(ValueError):
+                mod.normalize_codex_theme("nonexistent-theme", codex_home=codex_home)
+            self.assertEqual(
+                mod.normalize_codex_theme(
+                    "future-theme", codex_home=codex_home, allow_unlisted=True
+                ),
+                "future-theme",
+            )
+            with self.assertRaises(ValueError):
+                mod.normalize_codex_theme("bad\nname", codex_home=codex_home, allow_unlisted=True)
+
+    def test_process_matching_agy_and_codex(self) -> None:
+        self.assertTrue(mod._is_agy_command_args("agy --model gemini-4-neon-xhigh"))
+        self.assertTrue(mod._is_agy_command_args("/Users/u/.local/bin/agy --settings {}"))
+        self.assertTrue(mod._is_agy_command_args("/opt/homebrew/bin/python3 /tmp/agy 2"))
+        self.assertFalse(mod._is_agy_command_args("python3 scripts/agent_theme.py --check"))
+        self.assertFalse(mod._is_agy_command_args("vim agy"))
+
+        self.assertTrue(mod._is_codex_command_args("codex"))
+        self.assertTrue(mod._is_codex_command_args("/opt/homebrew/bin/codex --yolo resume 01a2"))
+        self.assertTrue(mod._is_codex_command_args("codex -c tui.theme=rose-pine-dawn resume abc"))
+        self.assertTrue(mod._is_codex_command_args("node /usr/local/bin/codex --yolo"))
+        self.assertFalse(mod._is_codex_command_args("codex exec 'say hi'"))
+        self.assertFalse(mod._is_codex_command_args("codex mcp-server"))
+        self.assertFalse(mod._is_codex_command_args("/opt/homebrew/bin/codex-code-mode-host"))
+        self.assertFalse(mod._is_codex_command_args("python3 scripts/agent_theme.py --agent codex"))
+
+    def test_appearance_and_multi_agent_target_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            codex_home = Path(tmp)
+            (codex_home / "themes").mkdir()
+            (codex_home / "themes" / "rose-pine-dawn.tmTheme").write_text("<plist/>", encoding="utf-8")
+            (codex_home / "themes" / "kanagawa.tmTheme").write_text("<plist/>", encoding="utf-8")
+
+            # Defaults for both agents
+            agents, targets = mod.resolve_agents_and_targets(
+                requested_agents=(),
+                theme_arg=None,
+                appearance_arg="light",
+                check_mode=False,
+                codex_home=codex_home,
+                env={},
+            )
+            self.assertEqual(agents, ("agy", "codex"))
+            self.assertEqual(targets, {"agy": "solarized light", "codex": "catppuccin-latte"})
+
+            # Custom env overrides + auto appearance on macOS
+            agents2, targets2 = mod.resolve_agents_and_targets(
+                requested_agents=("all",),
+                theme_arg=None,
+                appearance_arg="auto",
+                check_mode=False,
+                codex_home=codex_home,
+                env={
+                    "AGY_DARK_SCHEME": "tokyo-night",
+                    "CODEX_DARK_THEME": "kanagawa",
+                    "CODEX_LIGHT_THEME": "rose-pine-dawn",
+                },
+                platform="darwin",
+                defaults_reader=lambda: "Dark",
+            )
+            self.assertEqual(agents2, ("agy", "codex"))
+            self.assertEqual(targets2, {"agy": "tokyo night", "codex": "kanagawa"})
+
+            # Auto-infer agent from unambiguous exact --theme
+            ag_c, tg_c = mod.resolve_agents_and_targets(
+                requested_agents=(),
+                theme_arg="rose-pine-dawn",
+                appearance_arg=None,
+                check_mode=False,
+                codex_home=codex_home,
+            )
+            self.assertEqual(ag_c, ("codex",))
+            self.assertEqual(tg_c, {"codex": "rose-pine-dawn"})
+
+            ag_a, tg_a = mod.resolve_agents_and_targets(
+                requested_agents=(),
+                theme_arg="solarized dark",
+                appearance_arg=None,
+                check_mode=False,
+                codex_home=codex_home,
+            )
+            self.assertEqual(ag_a, ("agy",))
+            self.assertEqual(tg_a, {"agy": "solarized dark"})
+
+            ag_c2, tg_c2 = mod.resolve_agents_and_targets(
+                requested_agents=(),
+                theme_arg="solarized-dark",
+                appearance_arg=None,
+                check_mode=False,
+                codex_home=codex_home,
+            )
+            self.assertEqual(ag_c2, ("codex",))
+            self.assertEqual(tg_c2, {"codex": "solarized-dark"})
+
+            # Explicit --agent all with codex-only theme must fail cleanly
+            with self.assertRaises(ValueError):
+                mod.resolve_agents_and_targets(
+                    requested_agents=("all",),
+                    theme_arg="rose-pine-dawn",
+                    appearance_arg=None,
+                    check_mode=False,
+                    codex_home=codex_home,
+                )
+
+
+# ---------------------------------------------------------------------------
+# Unit tests: AGY detection, readiness & state machine
+# ---------------------------------------------------------------------------
+
+
+class AgyTests(unittest.TestCase):
+    def test_detect_agy_ansi_theme_truecolor_and_256(self) -> None:
+        for use_256 in (False, True):
+            for scheme in ("solarized dark", "solarized light", "tokyo night"):
+                det = mod.detect_agy_ansi_theme(render_fake_agy_screen(scheme, use_256=use_256))
+                self.assertEqual(det.exact, scheme)
+            det_dark = mod.detect_agy_ansi_theme(render_fake_agy_screen("dark", use_256=use_256))
+            self.assertIsNone(det_dark.exact)
+            self.assertEqual(det_dark.candidates, ("dark", "colorblind-friendly dark"))
+
+    def test_agy_readiness_guards(self) -> None:
+        pane = _make_pane("%10", agent="agy")
+        hist = mod.strip_ansi(
+            render_fake_agy_screen(
+                "solarized light",
+                above=["Settings", "  Search: color", "All done."],
+                prompt="> Auto mode: edits & safe commands auto-approved",
+            )
+        )
+        self.assertEqual(mod.classify_agy_readiness(pane, hist).state, "idle")
+        self.assertEqual(
+            mod.classify_agy_readiness(
+                pane, mod.strip_ansi(render_fake_agy_screen("solarized light", settings_open=True))
+            ).state,
+            "overlay_open",
+        )
+        self.assertEqual(
+            mod.classify_agy_readiness(
+                pane,
+                mod.strip_ansi(
+                    render_fake_agy_screen("solarized light", above=["⣯  Running command..."])
+                ),
+            ).state,
+            "busy",
+        )
+        self.assertEqual(
+            mod.classify_agy_readiness(
+                pane, mod.strip_ansi(render_fake_agy_screen("solarized light", prompt="> draft"))
+            ).state,
+            "has_draft",
+        )
+        self.assertEqual(
+            mod.classify_agy_readiness(_make_pane("%11", agent="agy", in_mode=True), hist).state,
+            "copy_mode",
+        )
+        self.assertEqual(
+            mod.classify_agy_readiness(pane, hist, self_pane_id="%10").state,
+            "self_pane",
+        )
+
+    def test_agy_switch_normal_shared_and_short_clipped(self) -> None:
+        p1 = _make_pane("%20", agent="agy")
+        tmux = FakeTmux({"%20": {"info": p1, "scheme": "solarized light"}})
+        res = mod.switch_agy_pane(tmux, p1, "solarized dark", sleep_fn=lambda _: None)
+        self.assertEqual(res["status"], "switched")
+        self.assertEqual(tmux.panes["%20"]["scheme"], "solarized dark")
+        self.assertFalse(tmux.panes["%20"]["settings_open"])
+
+        # Fast-path already_target sends zero keys
+        tmux.sent_events.clear()
+        res_idem = mod.switch_agy_pane(tmux, p1, "solarized dark", sleep_fn=lambda _: None)
+        self.assertEqual(res_idem["status"], "already_target")
+        self.assertEqual(tmux.sent_events, [])
+
+        # Shared ANSI group exact distinction
+        p2 = _make_pane("%21", agent="agy")
+        tmux2 = FakeTmux({"%21": {"info": p2, "scheme": "dark"}})
+        res2 = mod.switch_agy_pane(tmux2, p2, "colorblind-friendly dark", sleep_fn=lambda _: None)
+        self.assertEqual(res2["status"], "switched")
+        self.assertEqual(tmux2.panes["%21"]["scheme"], "colorblind-friendly dark")
+
+        # Short clipped pane: unique succeeds, ambiguous safely skips
+        p_short = _make_pane("%36", agent="agy", width=39, height=7)
+        tmux3 = FakeTmux({"%36": {"info": p_short, "scheme": "solarized light"}})
+        self.assertEqual(
+            mod.switch_agy_pane(tmux3, p_short, "solarized dark", sleep_fn=lambda _: None)["status"],
+            "switched",
+        )
+        res_amb = mod.switch_agy_pane(
+            tmux3, p_short, "colorblind-friendly dark", sleep_fn=lambda _: None
+        )
+        self.assertEqual(res_amb["status"], "skipped")
+        self.assertIn("pane_too_short_ambiguous", str(res_amb["reason"]))
+        self.assertFalse(tmux3.panes["%36"]["settings_open"])
+
+
+# ---------------------------------------------------------------------------
+# Unit tests: Codex detection, readiness & state machine
+# ---------------------------------------------------------------------------
+
+
+class CodexTests(unittest.TestCase):
+    def test_detect_terminal_bg_and_status_palette(self) -> None:
+        light_cap = render_fake_codex_screen("rose-pine-dawn", bg_mode="light")
+        self.assertEqual(mod.detect_codex_terminal_bg(light_cap), "light")
+        self.assertEqual(len(mod.extract_codex_status_palette(light_cap)), 4)
+
+        dark_cap = render_fake_codex_screen("kanagawa", bg_mode="dark")
+        self.assertEqual(mod.detect_codex_terminal_bg(dark_cap), "dark")
+
+        unprobed_cap = render_fake_codex_screen("kanagawa", bg_mode="unprobed")
+        self.assertEqual(mod.detect_codex_terminal_bg(unprobed_cap), "unprobed")
+        self.assertEqual(len(mod.extract_codex_status_palette(unprobed_cap)), 4)
+
+    def test_codex_readiness_guards_and_no_false_positives(self) -> None:
+        pane = _make_pane("%50", agent="codex", title="日常开发")
+
+        # Idle light-term and unprobed, including directory named ~/Working (must NOT false-trigger busy!)
+        idle_light = render_fake_codex_screen(
+            "kanagawa",
+            bg_mode="light",
+            above=["Select Syntax Theme", "done."],
+            status_cwd="~/Working",
+            run_state="Ready",
+        )
+        self.assertEqual(mod.classify_codex_readiness(pane, idle_light).state, "idle")
+
+        # Custom dim placeholder must still count as idle
+        custom_ph = render_fake_codex_screen(
+            "kanagawa", bg_mode="unprobed", placeholder="Summarize my open PRs"
+        )
+        self.assertEqual(mod.classify_codex_readiness(pane, custom_ph).state, "idle")
+
+        # Busy signals: status run-state, title spinner, Action Required, esc to interrupt
+        busy_status = render_fake_codex_screen("kanagawa", run_state="Thinking")
+        self.assertEqual(mod.classify_codex_readiness(pane, busy_status).state, "busy")
+
+        spinner_pane = _make_pane("%51", agent="codex", title="⠹ 正在排查问题")
+        self.assertEqual(mod.classify_codex_readiness(spinner_pane, idle_light).state, "busy")
+
+        approval_pane = _make_pane("%52", agent="codex", title="[ ! ] Action Required | 任务")
+        self.assertEqual(mod.classify_codex_readiness(approval_pane, idle_light).state, "busy")
+
+        esc_busy = render_fake_codex_screen(
+            "kanagawa", above=["• Working (12s • esc to interrupt)"]
+        )
+        self.assertEqual(mod.classify_codex_readiness(pane, esc_busy).state, "busy")
+
+        # Drafts: single-line non-dim and multi-line draft
+        draft_single = render_fake_codex_screen("kanagawa", prompt_text="fix the parser")
+        self.assertEqual(mod.classify_codex_readiness(pane, draft_single).state, "has_draft")
+
+        draft_multi = render_fake_codex_screen(
+            "kanagawa", bg_mode="unprobed", extra_composer_lines=["  second line of draft"]
+        )
+        self.assertEqual(mod.classify_codex_readiness(pane, draft_multi).state, "has_draft")
+
+        # Open overlay & copy-mode & self-pane
+        picker_open = render_fake_codex_screen("kanagawa", picker_open=True)
+        self.assertEqual(mod.classify_codex_readiness(pane, picker_open).state, "overlay_open")
+        self.assertEqual(
+            mod.classify_codex_readiness(
+                _make_pane("%53", agent="codex", in_mode=True), idle_light
+            ).state,
+            "copy_mode",
+        )
+        self.assertEqual(
+            mod.classify_codex_readiness(pane, idle_light, self_pane_id="%50").state,
+            "self_pane",
+        )
+
+    def test_parse_codex_picker_selected_wide_narrow_and_collisions(self) -> None:
+        wide_cap = mod.strip_ansi(
+            render_fake_codex_screen(
+                "kanagawa",
+                width=120,
+                picker_open=True,
+                picker_query="rose-pine-dawn",
+                picker_selected_idx=0,
+            )
+        )
+        name, is_cur, trunc = mod.parse_codex_picker_selected(wide_cap)
+        self.assertEqual(name, "rose-pine-dawn")
+        self.assertFalse(is_cur)
+        self.assertFalse(trunc)
+
+        cur_cap = mod.strip_ansi(
+            render_fake_codex_screen(
+                "kanagawa",
+                width=120,
+                picker_open=True,
+                picker_selected_idx=4,
+            )
+        )
+        name2, is_cur2, _ = mod.parse_codex_picker_selected(cur_cap)
+        self.assertEqual(name2, "kanagawa")
+        self.assertTrue(is_cur2)
+
+        narrow_cap = mod.strip_ansi(
+            render_fake_codex_screen(
+                "kanagawa",
+                width=20,
+                picker_open=True,
+                picker_query="rose-pine-dawn",
+                picker_selected_idx=0,
+            )
+        )
+        name3, _, trunc3 = mod.parse_codex_picker_selected(narrow_cap)
+        self.assertTrue(trunc3)
+        self.assertEqual(name3, "rose-pine-dawn")
+        self.assertTrue(
+            mod.codex_picker_row_matches(
+                name3,
+                "rose-pine-dawn",
+                truncated=trunc3,
+                available_themes=["kanagawa", "rose-pine-dawn", "github"],
+                pane_width=20,
+            )
+        )
+
+        # Ultra-narrow truncation mid-name ("› rose-pine-d…")
+        ultra_narrow = mod.strip_ansi(
+            render_fake_codex_screen(
+                "kanagawa",
+                width=14,
+                picker_open=True,
+                picker_query="rose-pine-dawn",
+                picker_selected_idx=0,
+            )
+        )
+        name4, _, trunc4 = mod.parse_codex_picker_selected(ultra_narrow)
+        self.assertTrue(trunc4)
+        self.assertTrue(
+            mod.codex_picker_row_matches(
+                name4,
+                "rose-pine-dawn",
+                truncated=trunc4,
+                available_themes=["kanagawa", "rose-pine-dawn", "github"],
+                pane_width=14,
+            )
+        )
+
+    def test_codex_switch_substring_collision_and_palette_cache(self) -> None:
+        avail = [
+            "base16",
+            "base16-256",
+            "catppuccin-latte",
+            "catppuccin-mocha",
+            "github",
+            "inspired-github",
+            "kanagawa",
+            "rose-pine-dawn",
+        ]
+        # Pane 1 starts on inspired-github; searching "github" keeps inspired-github selected first!
+        p1 = _make_pane("%60", agent="codex", width=100, height=24)
+        tmux = FakeTmux({"%60": {"info": p1, "theme": "inspired-github", "bg_mode": "light"}})
+        cache: dict[tuple[str, tuple[str, ...]], str] = {}
+
+        res = mod.switch_codex_pane(
+            tmux, p1, "github", available_themes=avail, palette_cache=cache, sleep_fn=lambda _: None
+        )
+        self.assertEqual(res["status"], "switched")
+        self.assertEqual(res["before_theme"], "inspired-github")
+        self.assertEqual(res["after_theme"], "github")
+        self.assertEqual(tmux.panes["%60"]["theme"], "github")
+        self.assertFalse(tmux.panes["%60"]["picker_open"])
+
+        # Pane 2 is busy but shares the exact confirmed >=3-color github palette -> already_target with 0 keys!
+        p2 = _make_pane("%61", agent="codex", width=100, height=24, title="⠹ busy task")
+        tmux.panes["%61"] = {
+            "info": p2,
+            "theme": "github",
+            "bg_mode": "light",
+            "run_state": "Working",
+        }
+        tmux.sent_events.clear()
+        res2 = mod.switch_codex_pane(
+            tmux, p2, "github", available_themes=avail, palette_cache=cache, sleep_fn=lambda _: None
+        )
+        self.assertEqual(res2["status"], "already_target")
+        self.assertEqual(tmux.sent_events, [])
+
+        # Pane 3 already on target with empty cache -> opens /theme, sees (current), presses Escape (no config write)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.toml"
+            orig_toml = '[tui]\ntheme = "kanagawa"\n'
+            cfg.write_text(orig_toml, encoding="utf-8")
+            p3 = _make_pane("%62", agent="codex", width=100, height=24)
+            tmux3 = FakeTmux(
+                {"%62": {"info": p3, "theme": "rose-pine-dawn", "bg_mode": "light", "config_file": cfg}}
+            )
+            res3 = mod.switch_codex_pane(
+                tmux3, p3, "rose-pine-dawn", available_themes=avail, palette_cache={}, sleep_fn=lambda _: None
+            )
+            self.assertEqual(res3["status"], "already_target")
+            self.assertEqual(cfg.read_text(encoding="utf-8"), orig_toml)
+
+    def test_codex_no_matches_and_clipped_pane_cancel_cleanly(self) -> None:
+        avail = ["kanagawa", "rose-pine-dawn"]
+        p1 = _make_pane("%70", agent="codex")
+        tmux = FakeTmux({"%70": {"info": p1, "theme": "kanagawa"}})
+        res = mod.switch_codex_pane(
+            tmux, p1, "nonexistent", available_themes=avail, palette_cache={}, sleep_fn=lambda _: None
+        )
+        self.assertEqual(res["status"], "failed")
+        self.assertIn("theme_not_found", str(res["reason"]))
+        self.assertFalse(tmux.panes["%70"]["picker_open"])
+        self.assertEqual(tmux.panes["%70"]["theme"], "kanagawa")
+
+        p2 = _make_pane("%71", agent="codex", height=4)
+        tmux2 = FakeTmux({"%71": {"info": p2, "theme": "kanagawa", "clip_picker_rows": True}})
+        res2 = mod.switch_codex_pane(
+            tmux2, p2, "rose-pine-dawn", available_themes=avail, palette_cache={}, sleep_fn=lambda _: None
+        )
+        self.assertEqual(res2["status"], "skipped")
+        self.assertIn("pane_too_short_unverifiable", str(res2["reason"]))
+        self.assertFalse(tmux2.panes["%71"]["picker_open"])
+
+    def test_preserve_settings_restores_both_agy_and_codex_configs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            agy_settings = tmp / "settings.json"
+            orig_agy = '{\n  "colorScheme": "solarized light"\n}\n'
+            agy_settings.write_text(orig_agy, encoding="utf-8")
+
+            codex_home = tmp / "codex"
+            (codex_home / "themes").mkdir(parents=True)
+            (codex_home / "themes" / "rose-pine-dawn.tmTheme").write_text("<plist/>", encoding="utf-8")
+            (codex_home / "themes" / "kanagawa.tmTheme").write_text("<plist/>", encoding="utf-8")
+            codex_cfg = codex_home / "config.toml"
+            orig_codex = '[tui]\ntheme = "kanagawa"\n'
+            codex_cfg.write_text(orig_codex, encoding="utf-8")
+
+            p_agy = _make_pane("%80", agent="agy", location="0:1.1")
+            p_codex = _make_pane("%81", agent="codex", location="0:1.2", width=100)
+            fake_tmux = FakeTmux(
+                {
+                    "%80": {"info": p_agy, "scheme": "solarized light", "settings_file": agy_settings},
+                    "%81": {"info": p_codex, "theme": "kanagawa", "config_file": codex_cfg},
+                }
+            )
+            orig_tmux_cls = mod.TmuxClient
+            orig_sleep = mod.time.sleep
+            orig_env = {k: os.environ.get(k) for k in ("AGY_DARK_SCHEME", "CODEX_DARK_THEME", "CODEX_LIGHT_THEME")}
+            try:
+                mod.TmuxClient = lambda **kwargs: fake_tmux  # type: ignore[assignment]
+                mod.time.sleep = lambda _: None
+                os.environ["AGY_DARK_SCHEME"] = "solarized dark"
+                os.environ["CODEX_LIGHT_THEME"] = "rose-pine-dawn"
+                os.environ["CODEX_DARK_THEME"] = "rose-pine-dawn"
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = mod.main(
+                        [
+                            "--appearance",
+                            "dark",
+                            "--session",
+                            "0",
+                            "--preserve-settings",
+                            "--agy-settings-path",
+                            str(agy_settings),
+                            "--codex-home",
+                            str(codex_home),
+                            "--json",
+                        ]
+                    )
+            finally:
+                mod.TmuxClient = orig_tmux_cls
+                mod.time.sleep = orig_sleep
+                for k, v in orig_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["counts"]["switched"], 2)
+            self.assertTrue(payload["config_files"]["agy"]["restored"])
+            self.assertTrue(payload["config_files"]["codex"]["restored"])
+            self.assertEqual(agy_settings.read_text(encoding="utf-8"), orig_agy)
+            self.assertEqual(codex_cfg.read_text(encoding="utf-8"), orig_codex)
+
+
+# ---------------------------------------------------------------------------
+# Isolated live-tmux end-to-end tests (both fake agy and fake codex)
+# ---------------------------------------------------------------------------
+
+
+class LiveTmuxEndToEndTests(unittest.TestCase):
+    """End-to-end test against an isolated tmux server with minimal fake agy & codex TUIs."""
+
+    def test_live_tmux_multi_agent_check_switch_and_idempotency(self) -> None:
+        if shutil.which("tmux") is None:
+            self.skipTest("tmux not installed")
+
+        fake_agy_src = textwrap.dedent(
+            """\
+            #!/usr/bin/env python3
+            import os, select, sys, termios, tty
+
+            SCHEMES = [
+                ("terminal", "90", "94"),
+                ("light", "38;5;253", "38;5;69"),
+                ("solarized light", "38;5;254", "38;5;32"),
+                ("colorblind-friendly light", "38;5;253", "38;5;69"),
+                ("dark", "38;5;238", "38;5;111"),
+                ("solarized dark", "38;5;23", "38;5;32"),
+                ("colorblind-friendly dark", "38;5;238", "38;5;111"),
+                ("tokyo night", "38;5;239", "38;5;111"),
+                ("adaptive", "90", "94"),
+            ]
+            idx = int(sys.argv[1]) if len(sys.argv) > 1 else 2
+            short_mode = (len(sys.argv) > 2 and sys.argv[2] == "short")
+            prompt_buf = ""
+            settings_open = False
+            search_buf = ""
+
+            def render():
+                name, div_c, p_c = SCHEMES[idx]
+                w = 38 if short_mode else 76
+                div = f"\\x1b[{div_c}m" + ("─" * w) + "\\x1b[39m"
+                p_line = f"\\x1b[{p_c}m>{(' ' + prompt_buf) if prompt_buf else ''}\\x1b[39m"
+                lines = ["  ready.", div, p_line, div]
+                if settings_open:
+                    if short_mode:
+                        lines.append("Settings")
+                    else:
+                        lines.append("Settings")
+                        lines.append("")
+                        lines.append(f"  Search: {search_buf}")
+                        lines.append("          ────────────────────")
+                        lines.append("")
+                        if "color".startswith(search_buf.lower()) and search_buf:
+                            lines.append(f"> Color Scheme {name}")
+                        else:
+                            lines.append("> Agent Mode                   auto")
+                else:
+                    lines.append("  ~  Neon xhigh")
+                sys.stdout.write("\\x1b[2J\\x1b[H" + "\\r\\n".join(lines))
+                sys.stdout.flush()
+
+            fd = sys.stdin.fileno()
+            old = termios.tcgetattr(fd)
+            try:
+                tty.setraw(fd)
+                render()
+                while True:
+                    r, _, _ = select.select([fd], [], [], 0.2)
+                    if not r:
+                        continue
+                    ch = os.read(fd, 16)
+                    if not ch or ch == b"\\x03":
+                        break
+                    i = 0
+                    while i < len(ch):
+                        if ch[i:i+3] == b"\\x1b[C":
+                            if settings_open and "color" in search_buf.lower():
+                                idx = (idx + 1) % len(SCHEMES)
+                            i += 3
+                        elif ch[i:i+1] == b"\\x1b":
+                            if settings_open:
+                                if search_buf:
+                                    search_buf = ""
+                                else:
+                                    settings_open = False
+                            i += 1
+                        elif ch[i:i+1] in (b"\\r", b"\\n"):
+                            if not settings_open and prompt_buf.strip() == "/config":
+                                prompt_buf = ""
+                                settings_open = True
+                                search_buf = ""
+                            i += 1
+                        else:
+                            c = ch[i:i+1].decode("utf-8", errors="ignore")
+                            if settings_open:
+                                search_buf += c
+                            else:
+                                prompt_buf += c
+                            i += 1
+                    render()
+            finally:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+            """
+        )
+
+        fake_codex_src = textwrap.dedent(
+            """\
+            #!/usr/bin/env python3
+            import os, select, sys, termios, tty
+
+            THEMES = [
+                ("catppuccin-latte", False, ("64;160;43", "30;102;245", "210;15;57", "108;111;133")),
+                ("catppuccin-mocha", False, ("166;227;161", "137;180;250", "243;139;168", "166;173;200")),
+                ("github", False, ("30;90;150", "40;110;60", "150;50;70", "90;90;90")),
+                ("inspired-github", False, ("35;95;155", "45;115;65", "155;55;75", "95;95;95")),
+                ("kanagawa", True, ("90;118;112", "99;119;75", "171;87;97", "113;112;105")),
+                ("rose-pine-dawn", True, ("76;119;128", "147;104;45", "47;102;125", "112;110;133")),
+            ]
+            current = sys.argv[1] if len(sys.argv) > 1 else "kanagawa"
+            cfg_path = sys.argv[2] if len(sys.argv) > 2 else ""
+            prompt_buf = ""
+            picker_open = False
+            query = ""
+            sel_idx = 0
+
+            def filtered():
+                q = query.lower()
+                return [t for t in THEMES if (not q or q in t[0].lower())]
+
+            def palette_of(name):
+                for t in THEMES:
+                    if t[0] == name:
+                        return t[2]
+                return ("100;100;100", "110;110;110", "120;120;120", "130;130;130")
+
+            def render():
+                if picker_open:
+                    items = filtered()
+                    lines = [
+                        "  Select Syntax Theme",
+                        "  Custom .tmTheme files can be added to the ~/.codex/themes directory.",
+                        "",
+                        f"  {query or 'Type to filter themes...'}",
+                    ]
+                    if not items:
+                        lines.append("  no matches")
+                    else:
+                        idx = min(sel_idx, len(items) - 1)
+                        for i, (name, is_custom, _) in enumerate(items):
+                            pref = "› " if i == idx else "  "
+                            lbl = name + (" (custom)" if is_custom else "") + (" (current)" if name == current else "")
+                            lines.append(f"{pref}{lbl:<36}  32 + fn summarize(users)")
+                    lines.append("  enter select · esc back")
+                else:
+                    c1, c2, c3, c4 = palette_of(current)
+                    bg = "\\x1b[48;2;240;234;227m"
+                    p_str = (
+                        f"\\x1b[1m›\\x1b[0m{bg} \\x1b[2mAsk Codex to do anything\\x1b[0m{bg}"
+                        if not prompt_buf
+                        else f"\\x1b[1m›\\x1b[0m{bg} {prompt_buf}"
+                    )
+                    lines = [
+                        "  done.",
+                        "",
+                        bg,
+                        p_str,
+                        "",
+                        f"\\x1b[49m  \\x1b[38;2;{c1}mGPT-6.2-Astra max\\x1b[39m · \\x1b[38;2;{c2}m~\\x1b[39m · \\x1b[38;2;{c3}mReady\\x1b[39m · \\x1b[38;2;{c4}m0.175.0\\x1b[39m",
+                        "  ← for agents · ? for shortcuts",
+                    ]
+                sys.stdout.write("\\x1b[2J\\x1b[H" + "\\r\\n".join(lines))
+                sys.stdout.flush()
+
+            fd = sys.stdin.fileno()
+            old = termios.tcgetattr(fd)
+            try:
+                tty.setraw(fd)
+                render()
+                while True:
+                    r, _, _ = select.select([fd], [], [], 0.2)
+                    if not r:
+                        continue
+                    ch = os.read(fd, 32)
+                    if not ch or ch == b"\\x03":
+                        break
+                    i = 0
+                    while i < len(ch):
+                        if ch[i:i+3] == b"\\x1b[B":
+                            items = filtered()
+                            if picker_open and items:
+                                sel_idx = (sel_idx + 1) % len(items)
+                            i += 3
+                        elif ch[i:i+1] == b"\\x1b":
+                            if picker_open:
+                                picker_open = False
+                                query = ""
+                            i += 1
+                        elif ch[i:i+1] in (b"\\r", b"\\n"):
+                            if not picker_open:
+                                if prompt_buf.strip() == "/theme":
+                                    prompt_buf = ""
+                                    picker_open = True
+                                    query = ""
+                                    items = filtered()
+                                    sel_idx = next((k for k, t in enumerate(items) if t[0] == current), 0)
+                            else:
+                                items = filtered()
+                                if items:
+                                    current = items[min(sel_idx, len(items) - 1)][0]
+                                    if cfg_path:
+                                        with open(cfg_path, "w", encoding="utf-8") as fh:
+                                            fh.write(f'[tui]\\ntheme = "{current}"\\n')
+                                picker_open = False
+                                query = ""
+                            i += 1
+                        else:
+                            c = ch[i:i+1].decode("utf-8", errors="ignore")
+                            if picker_open:
+                                prev_items = filtered()
+                                prev_name = prev_items[sel_idx][0] if prev_items and sel_idx < len(prev_items) else None
+                                query += c
+                                new_items = filtered()
+                                if prev_name and any(t[0] == prev_name for t in new_items):
+                                    sel_idx = next(k for k, t in enumerate(new_items) if t[0] == prev_name)
+                                else:
+                                    sel_idx = 0
+                            else:
+                                prompt_buf += c
+                            i += 1
+                    render()
+            finally:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+            """
+        )
+
+        sock = f"aipane-agent-theme-test-{os.getpid()}"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_agy = tmp / "agy"
+            fake_agy.write_text(fake_agy_src, encoding="utf-8")
+            fake_agy.chmod(0o755)
+
+            fake_codex = tmp / "codex"
+            fake_codex.write_text(fake_codex_src, encoding="utf-8")
+            fake_codex.chmod(0o755)
+
+            fake_agy_settings = tmp / "settings.json"
+            fake_agy_settings.write_text('{"colorScheme": "solarized light"}\n', encoding="utf-8")
+
+            fake_codex_home = tmp / "codex_home"
+            (fake_codex_home / "themes").mkdir(parents=True)
+            (fake_codex_home / "themes" / "kanagawa.tmTheme").write_text("<plist/>", encoding="utf-8")
+            (fake_codex_home / "themes" / "rose-pine-dawn.tmTheme").write_text("<plist/>", encoding="utf-8")
+            fake_codex_cfg = fake_codex_home / "config.toml"
+            fake_codex_cfg.write_text('[tui]\ntheme = "kanagawa"\n', encoding="utf-8")
+
+            try:
+                subprocess.run(["tmux", "-L", sock, "kill-server"], stderr=subprocess.DEVNULL)
+                # Window 0: two agy panes (normal + 7-row short)
+                subprocess.check_call(
+                    [
+                        "tmux", "-f", "/dev/null", "-L", sock,
+                        "new-session", "-d", "-s", "demo", "-x", "100", "-y", "26",
+                        str(fake_agy), "2",
+                    ]
+                )
+                subprocess.check_call(
+                    [
+                        "tmux", "-L", sock, "split-window", "-t", "demo:0", "-v", "-l", "7",
+                        str(fake_agy), "2", "short",
+                    ]
+                )
+                # Window 1: two codex panes (kanagawa + inspired-github)
+                subprocess.check_call(
+                    [
+                        "tmux", "-L", sock, "new-window", "-t", "demo",
+                        str(fake_codex), "kanagawa", str(fake_codex_cfg),
+                    ]
+                )
+                subprocess.check_call(
+                    [
+                        "tmux", "-L", sock, "split-window", "-t", "demo:1", "-v",
+                        str(fake_codex), "inspired-github", str(fake_codex_cfg),
+                    ]
+                )
+
+                # Wait until all 4 panes render initial prompts.
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    c_agy = [
+                        subprocess.check_output(
+                            ["tmux", "-L", sock, "capture-pane", "-p", "-t", f"demo:0.{i}"], text=True
+                        )
+                        for i in (0, 1)
+                    ]
+                    c_codex = [
+                        subprocess.check_output(
+                            ["tmux", "-L", sock, "capture-pane", "-p", "-t", f"demo:1.{i}"], text=True
+                        )
+                        for i in (0, 1)
+                    ]
+                    if (
+                        all("──────────" in c and ">" in c for c in c_agy)
+                        and all("Ask Codex to do anything" in c for c in c_codex)
+                    ):
+                        break
+                    time.sleep(0.1)
+
+                env = os.environ.copy()
+                env.pop("TMUX_PANE", None)
+                env["AGY_DARK_SCHEME"] = "solarized dark"
+                env["CODEX_LIGHT_THEME"] = "rose-pine-dawn"
+                env["CODEX_DARK_THEME"] = "kanagawa"
+
+                base_cmd = [
+                    sys.executable,
+                    str(SCRIPT_DIR / "agent_theme.py"),
+                    "--socket", sock,
+                    "--session", "demo",
+                    "--agy-settings-path", str(fake_agy_settings),
+                    "--codex-home", str(fake_codex_home),
+                    "--step-delay", "0.10",
+                    "--json",
+                ]
+
+                # 1. Read-only --check sees 2 agy + 2 codex
+                chk = subprocess.run(
+                    [*base_cmd, "--check"], capture_output=True, text=True, env=env, check=True
+                )
+                chk_data = json.loads(chk.stdout)
+                self.assertEqual(chk_data["counts"]["total"], 4)
+                self.assertEqual(chk_data["counts"]["by_agent"]["agy"]["total"], 2)
+                self.assertEqual(chk_data["counts"]["by_agent"]["codex"]["total"], 2)
+
+                # 2. Codex exact substring-collision test: inspired-github -> github
+                sw_gh = subprocess.run(
+                    [*base_cmd, "--agent", "codex", "--theme", "github"],
+                    capture_output=True, text=True, env=env, check=True,
+                )
+                gh_data = json.loads(sw_gh.stdout)
+                self.assertEqual(gh_data["counts"]["switched"], 2, sw_gh.stdout)
+                self.assertEqual(gh_data["counts"]["failed"], 0, sw_gh.stdout)
+
+                # 3. Unified multi-agent --appearance dark: agy -> solarized dark, codex -> kanagawa
+                sw_dark = subprocess.run(
+                    [*base_cmd, "--appearance", "dark"],
+                    capture_output=True, text=True, env=env, check=True,
+                )
+                dark_data = json.loads(sw_dark.stdout)
+                self.assertEqual(dark_data["counts"]["switched"], 4, sw_dark.stdout)
+                self.assertEqual(dark_data["counts"]["failed"], 0, sw_dark.stdout)
+
+                # 4. Re-running --appearance dark is idempotent across both agents (0 switched, 4 already_target)
+                sw_idem = subprocess.run(
+                    [*base_cmd, "--appearance", "dark"],
+                    capture_output=True, text=True, env=env, check=True,
+                )
+                idem_data = json.loads(sw_idem.stdout)
+                self.assertEqual(idem_data["counts"]["already_target"], 4, sw_idem.stdout)
+                self.assertEqual(idem_data["counts"]["switched"], 0, sw_idem.stdout)
+
+                # 5. Switch codex to custom rose-pine-dawn via --appearance light
+                sw_light = subprocess.run(
+                    [*base_cmd, "--agent", "codex", "--appearance", "light"],
+                    capture_output=True, text=True, env=env, check=True,
+                )
+                light_data = json.loads(sw_light.stdout)
+                self.assertEqual(light_data["counts"]["switched"], 2, sw_light.stdout)
+                self.assertEqual(light_data["config_files"]["codex"]["after_theme"], "rose-pine-dawn")
+            finally:
+                subprocess.run(["tmux", "-L", sock, "kill-server"], stderr=subprocess.DEVNULL)
+
+
+if __name__ == "__main__":
+    unittest.main()
