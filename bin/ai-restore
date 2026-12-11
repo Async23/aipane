@@ -126,6 +126,38 @@ typeset MCODE_BASE="${AIPANE_MCODE_LAUNCH_CMD:-mcode}"
   CODEX_BASE="codex --yolo --disable plugins"
 typeset CODEX_RESTORE_BASE="$CODEX_BASE -c check_for_update_on_startup=false"
 
+# Parse `bin/aipane-resume` (or its `air` symlink and `zsh -fi` re-exec) into
+# REPLY_RESUME_TOOL (single-letter tool key) and optional REPLY_RESUME_ID.
+_aipane_resume_parse() {
+  local full="$1"
+  REPLY_RESUME_TOOL=""; REPLY_RESUME_ID=""
+  local -a argv=("${(@Q)${(z)full}}")
+  (( ${#argv} >= 2 )) || return 1
+  local -i idx=1
+  if [[ "${argv[1]:t}" == (-|)zsh ]]; then
+    idx=2
+    while (( idx <= ${#argv} )) && [[ "${argv[$idx]}" == -* ]]; do
+      if [[ "${argv[$idx]}" == -- ]]; then
+        (( idx++ ))
+        break
+      fi
+      # Reject `-c` / `-ic` / `-fc` command strings; `aipane-resume` only re-execs
+      # with `zsh -fi <script> <tool> [sid]`, never via `-c`.
+      [[ "${argv[$idx]}" == -*c* ]] && return 1
+      (( idx++ ))
+    done
+  fi
+  (( ${#argv} == idx + 1 || ${#argv} == idx + 2 )) || return 1
+  [[ "${argv[$idx]:t}" == (aipane-resume|air) ]] || return 1
+  local key="${argv[$((idx + 1))]:-}"
+  [[ "$key" == [xcdgpkam] ]] || return 1
+  REPLY_RESUME_TOOL="$key"
+  if (( ${#argv} == idx + 2 )) && [[ "${argv[$((idx + 2))]}" != -* ]]; then
+    REPLY_RESUME_ID="${argv[$((idx + 2))]}"
+  fi
+  return 0
+}
+
 # detect_tool <full_cmd> <cur_cmd> -> REPLY is the supported tool name or ""
 detect_tool() {
   local full="$1" cur="$2" prog program_path
@@ -136,6 +168,25 @@ detect_tool() {
     sh|bash|zsh|fish|dash|ksh|csh|tcsh) return ;;
   esac
   program_path="${full%% *}"; prog="${program_path:t}"
+  if [[ "${prog#-}" == (zsh|aipane-resume|air) ]]; then
+    local REPLY_RESUME_TOOL="" REPLY_RESUME_ID=""
+    if _aipane_resume_parse "$full"; then
+      case "$REPLY_RESUME_TOOL" in
+        a) [[ "$cur" == agy ]] && { REPLY=agy; return; } ;;
+        p) [[ "$cur" == (pi|pi-*|node) ]] && { REPLY=pi; return; } ;;
+        g) [[ "$cur" == (grok|grok-*) ]] && { REPLY=grok; return; } ;;
+        c)
+          if [[ "$cur" == (claude|claude-guard) ||
+                "$cur" =~ '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$' ]]; then
+            REPLY=claude; return
+          fi ;;
+        x) [[ "$cur" == (codex|codexx|codex-*) ]] && { REPLY=codex; return; } ;;
+        k) [[ "$cur" == (kimi|kimi-*) ]] && { REPLY=kimi; return; } ;;
+        d) [[ "$cur" == (dsh|dsh-tui|dst|node) ]] && { REPLY=dsh; return; } ;;
+        m) [[ "$cur" == (mcode|minimax-code|node) ]] && { REPLY=mcode; return; } ;;
+      esac
+    fi
+  fi
   if [[ "$coord_binding" == native && "$coord_tool" == (c|claude) &&
         ( "$program_path" == "$cur" || "$program_path" == */claude/versions/"$cur" ) &&
         "$cur" =~ '^[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$' ]]; then
@@ -702,11 +753,16 @@ PY
 # Sets REPLY_KIND = resume|fresh|invalid for logging.
 build_resume() {
   local tool="$1" full="$2" title="$3" coord_sid="$4" cwd="$5" id
+  local REPLY_RESUME_TOOL="" REPLY_RESUME_ID=""
   REPLY=""; REPLY_KIND=""; REPLY_SID=""
-  extract_uuid "$full"; id="$REPLY"
+  if _aipane_resume_parse "$full" && coord_tool_matches "$tool" "$REPLY_RESUME_TOOL" && [[ -n "$REPLY_RESUME_ID" ]]; then
+    id="$REPLY_RESUME_ID"
+  else
+    extract_uuid "$full"; id="$REPLY"
+  fi
   if [[ "$tool" == codex && -n "$coord_sid" ]] && { codex_session_exists "$coord_sid" || codex_session_known "$coord_sid" "$id"; }; then
     id="$coord_sid"
-  elif [[ ( "$tool" == pi || "$tool" == grok || "$tool" == dsh || "$tool" == mcode ) && -n "$coord_sid" ]]; then
+  elif [[ ( "$tool" == pi || "$tool" == grok || "$tool" == dsh || "$tool" == mcode || "$tool" == kimi ) && -n "$coord_sid" ]]; then
     # The current coordinate binding is authoritative even when that new session
     # is still empty. Check durability below without falling back to stale argv.
     id="$coord_sid"
@@ -752,6 +808,12 @@ build_resume() {
             id="${argv[$((argi+1))]}"; break
           fi
         done
+      fi
+      if [[ -z "$id" ]]; then
+        local REPLY_RESUME_TOOL="" REPLY_RESUME_ID=""
+        if _aipane_resume_parse "$full" && [[ "$REPLY_RESUME_TOOL" == d && -n "$REPLY_RESUME_ID" ]]; then
+          id="$REPLY_RESUME_ID"
+        fi
       fi
       if [[ -n "$id" ]]; then
         REPLY="$DSH_BASE --resume ${(q)id}"
@@ -826,6 +888,12 @@ build_resume() {
             id="${argv[$((argi+1))]}"; break
           fi
         done
+      fi
+      if [[ -z "$id" ]]; then
+        local REPLY_RESUME_TOOL="" REPLY_RESUME_ID=""
+        if _aipane_resume_parse "$full" && [[ "$REPLY_RESUME_TOOL" == m && -n "$REPLY_RESUME_ID" ]]; then
+          id="$REPLY_RESUME_ID"
+        fi
       fi
       if [[ -n "$id" ]]; then
         REPLY="$MCODE_BASE --session ${(q)id}"

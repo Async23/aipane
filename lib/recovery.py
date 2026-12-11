@@ -41,7 +41,7 @@ from live_sessions import selected_claude_session
 from agy_sessions import AGY_RECOVERY_FIELDS
 from recovery_plan import (GUARD_FIELDS, TOOL_TAGS, RecoveryPlanError, load_sealed_plan,
                            normalize_plan, ensure_unique_sessions, session_identity)
-from recovery_state import PendingStore, recovery_id
+from recovery_state import PendingStore, pane_key, pending_agy_intent, recovery_id
 from codex_sessions import session_loaded as codex_session_loaded, session_writers
 from dsh_sessions import current_session as dsh_current_session, matches_session as dsh_matches_session, is_dsh_command_line
 
@@ -672,13 +672,16 @@ class RestoreExecutor:
 
     def scope_pending(self) -> None:
         self.store.server = self.tmux.server_identity()
-        foreign_count = len(self.store.foreign_items())
+        foreign = self.store.foreign_records()
+        foreign_count = len(foreign)
         if self.store.server is None and foreign_count:
             raise RestoreExecutionError("cannot identify the current tmux server; pending recovery retained")
         if foreign_count:
+            ids = ", ".join(item["recovery_id"] for item in foreign)
             print(
                 f"aipane-restore-executor: retained {foreign_count} recovery record(s) "
                 "outside the current tmux server; not retried "
+                f"(ID: {ids}; use ai-restart --discard-pending ID to archive) "
                 f"({self.store.path})",
                 file=sys.stderr,
             )
@@ -694,15 +697,19 @@ class RestoreExecutor:
             result.append(item)
         return result
 
+    def _refresh_local_target(self, item: dict[str, Any]) -> dict[str, Any]:
+        identity = tuple(item.get(key, "") for key in ("pane_id", "socket_path", "server_pid"))
+        if all(identity) and self.tmux.pane_identity(identity[0]) == identity:
+            coordinate = self.tmux.run("display-message", "-p", "-t", identity[0],
+                                       "#{session_name}:#{window_index}.#{pane_index}")
+            if coordinate.returncode == 0 and coordinate.stdout.strip():
+                item["target"] = coordinate.stdout.strip()
+        return item
+
     def pending_items(self) -> list[dict[str, Any]]:
         pending = self.store.load(time.time())
         for item in pending:
-            identity = tuple(item.get(key, "") for key in ("pane_id", "socket_path", "server_pid"))
-            if all(identity) and self.tmux.pane_identity(identity[0]) == identity:
-                coordinate = self.tmux.run("display-message", "-p", "-t", identity[0],
-                                           "#{session_name}:#{window_index}.#{pane_index}")
-                if coordinate.returncode == 0 and coordinate.stdout.strip():
-                    item["target"] = coordinate.stdout.strip()
+            self._refresh_local_target(item)
         return pending
 
     def log(self, message: str) -> None:
@@ -886,11 +893,9 @@ class RestoreExecutor:
         return current
 
     @staticmethod
-    def agy_config_matches(item: dict[str, Any], current: dict) -> bool:
-        from agy_sessions import recovery_metadata
-        metadata = recovery_metadata(current)
+    def _agy_expected_agent(item: dict[str, Any]) -> str | None:
         agent = item.get("agy_agent")
-        if not agent and "--agent" in item["command"]:
+        if not agent and "--agent" in item.get("command", ""):
             # Some legacy records retained the command but not its agent metadata.
             try:
                 args = shlex.split(item["command"])
@@ -903,14 +908,52 @@ class RestoreExecutor:
                     agent = args[index + 1]
                 elif arg.startswith("--agent="):
                     agent = arg.removeprefix("--agent=")
+        return agent
+
+    @staticmethod
+    def agy_config_matches(item: dict[str, Any], current: dict) -> bool:
+        from agy_sessions import recovery_metadata
+        metadata = recovery_metadata(current)
+        agent = RestoreExecutor._agy_expected_agent(item)
         if agent is not None and current.get("agent_name") != agent:
             return False
         return all(not item.get(key) or metadata.get(key) == item[key]
                    for key in AGY_RECOVERY_FIELDS if key not in {"agy_home", "agy_agent"})
 
+    @staticmethod
+    def _item_pane_key(item: dict[str, Any]) -> tuple[str, str, str]:
+        guard = item.get("guard")
+        if isinstance(guard, dict) and all(guard.get(key) for key in ("socket_path", "server_pid", "pane_id")):
+            return str(guard["socket_path"]), str(guard["server_pid"]), str(guard["pane_id"])
+        return pane_key(item)
+
+    @staticmethod
+    def _agy_matches_pending_intent(item: dict[str, Any], prior: dict[str, Any]) -> bool:
+        return (
+            ("agy_agent" in item) == ("agy_agent" in prior)
+            and RestoreExecutor._agy_expected_agent(item) == RestoreExecutor._agy_expected_agent(prior)
+            and all(item.get(key, "") == prior.get(key, "")
+                    for key in AGY_RECOVERY_FIELDS if key != "agy_home")
+        )
+
     def agy_ready(self, item: dict[str, Any]) -> bool:
         current = self.agy_session(item)
         return bool(current and self.agy_config_matches(item, current))
+
+    def agy_guard_matches(
+        self,
+        item: dict[str, Any],
+        prior_pending: dict[tuple[str, str, str], dict[str, Any]] | None = None,
+    ) -> bool:
+        current = self.agy_session(item)
+        if not current:
+            return False
+        if self.agy_config_matches(item, current):
+            return True
+        if not prior_pending:
+            return False
+        prior = pending_agy_intent(prior_pending, self._item_pane_key(item), item)
+        return prior is not None and self._agy_matches_pending_intent(item, prior)
 
     @staticmethod
     def agy_idle_for_retry(current: dict) -> bool:
@@ -1439,7 +1482,11 @@ class RestoreExecutor:
         ])
         return self.execute([], "pending recovery", retry_pending=True)
 
-    def assert_exact_guards(self, items: list[dict[str, Any]]) -> None:
+    def assert_exact_guards(
+        self,
+        items: list[dict[str, Any]],
+        prior_pending: dict[tuple[str, str, str], dict[str, Any]] | None = None,
+    ) -> None:
         self.validate_session_ownership(items)
         for item in items:
             if not self.tmux.guard_matches(item["target"], item["guard"]):
@@ -1452,7 +1499,7 @@ class RestoreExecutor:
                 )
             if item["tool"] == "claude" and self.native_claude_matches(item) is False:
                 raise RestoreExecutionError(f"Claude selected session changed in {item['target']}; refresh the restart plan")
-            if item["tool"] == "agy" and not self.agy_ready(item):
+            if item["tool"] == "agy" and not self.agy_guard_matches(item, prior_pending):
                 raise RestoreExecutionError(f"Antigravity selected session changed in {item['target']}; refresh the restart plan")
 
     def validate_session_ownership(self, items: list[dict[str, Any]]) -> None:
@@ -1497,7 +1544,12 @@ class RestoreExecutor:
     ) -> ExecutionReport:
         # The executor lock is already held by main. Validate the complete set
         # before persisting intent or touching any tmux process.
-        self.assert_exact_guards(exact_items)
+        prior_pending = {
+            pane_key(item): item
+            for item in self.store.load(time.time())
+            if item["tool"] == "agy"
+        }
+        self.assert_exact_guards(exact_items, prior_pending=prior_pending)
         exact_items = self.identify_items(exact_items)
         now = time.time()
         pending = self.store.merge(
@@ -1519,7 +1571,7 @@ class RestoreExecutor:
         # Durable intent must exist before the first destructive tmux operation.
         self.store.save(list(pending_by_id.values()))
         disabled_windows = self.tmux.disable_synchronized_windows(exact_items)
-        self.assert_exact_guards(exact_items)
+        self.assert_exact_guards(exact_items, prior_pending=prior_pending)
 
         shell = self.tmux.default_shell()
         ready: list[dict[str, Any]] = []
@@ -1534,7 +1586,7 @@ class RestoreExecutor:
                 error = "Claude selected session changed immediately before respawn; refresh the restart plan"
             elif planned["tool"] == "dsh" and not self.dsh_ready(planned):
                 error = "dsh selected session changed immediately before respawn; refresh the restart plan"
-            elif planned["tool"] == "agy" and not self.agy_ready(planned):
+            elif planned["tool"] == "agy" and not self.agy_guard_matches(planned, prior_pending):
                 error = "Antigravity selected session changed immediately before respawn; refresh the restart plan"
             else:
                 error = self.tmux.respawn(pane, item["cwd"], shell)
@@ -1641,6 +1693,19 @@ def main() -> int:
 
     if arguments.plan_json:
         executor.scope_pending()
+        if arguments.discard_pending:
+            found = executor.store.find(arguments.discard_pending, include_foreign=True)
+            if found is None:
+                raise RestoreExecutionError(f"no pending recovery with ID {arguments.discard_pending}")
+            item, is_foreign = found
+            if not is_foreign:
+                item = executor._refresh_local_target(dict(item))
+            print(json.dumps(
+                {**item, "pending": True, **({"foreign": True} if is_foreign else {})},
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ))
+            return 0
         # Machine planning has an explicit source. Pending intent must never
         # replace or extend a freshly captured restart plan by coordinate.
         display_items = ([{**item, "pending": True} for item in executor.pending_items()]

@@ -436,18 +436,36 @@ def print_pending(pending: list[dict[str, object]]) -> None:
     print("Outstanding recovery records:")
     for item in pending:
         print(f"  {item['target']:<20} {item['tool']:<9} {item.get('sid', '')}  ID={item['recovery_id']}")
+        if item.get("foreign"):
+            socket_path = item.get("socket_path", "")
+            server_pid = item.get("server_pid", "")
+            print(f"    outside current tmux server (socket={socket_path or '?'} pid={server_pid or '?'})")
         if item.get("last_error"):
             print(f"    {item['last_error']}")
     print("Use ai-restart --retry to retry saved intent, or --discard-pending ID to archive an unwanted record.")
 
 
+def discard_target(identifier: str, environment: dict[str, str], script_dir: Path) -> list[dict[str, object]]:
+    command = recovery_executor_command(script_dir)
+    preview = subprocess.run(
+        [*command, "--discard-pending", identifier, "--plan-json"],
+        check=False, capture_output=True, text=True, env=environment,
+    )
+    if preview.returncode != 0:
+        raise RestartError(preview.stderr.strip() or f"no pending recovery with ID {identifier}")
+    try:
+        selected = [json.loads(line) for line in preview.stdout.splitlines() if line.strip()]
+    except json.JSONDecodeError as error:
+        raise RestartError(f"invalid pending recovery plan: {error}") from error
+    if len(selected) != 1 or not isinstance(selected[0], dict):
+        raise RestartError(f"no pending recovery with ID {identifier}")
+    return selected
+
+
 def retry_pending(arguments: argparse.Namespace, environment: dict[str, str], script_dir: Path) -> bool:
-    pending = pending_recovery(environment, script_dir)
     command = recovery_executor_command(script_dir)
     if arguments.discard_pending:
-        selected = [item for item in pending if item.get("recovery_id") == arguments.discard_pending]
-        if len(selected) != 1:
-            raise RestartError(f"no pending recovery with ID {arguments.discard_pending} on this tmux server")
+        selected = discard_target(arguments.discard_pending, environment, script_dir)
         print_pending(selected)
         if arguments.dry_run:
             print("Dry run: would archive this recovery record; no pane changes.")
@@ -462,6 +480,7 @@ def retry_pending(arguments: argparse.Namespace, environment: dict[str, str], sc
         if completed.returncode:
             raise RestartError("could not archive recovery record")
         return True
+    pending = pending_recovery(environment, script_dir)
     if not pending:
         print("ai-restart: no pending recovery")
         return True

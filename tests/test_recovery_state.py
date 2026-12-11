@@ -94,6 +94,28 @@ class RecoveryStateTests(unittest.TestCase):
         self.assertEqual(payload["history"][0]["resolution"], "discarded")
         self.assertEqual(payload["history"][0]["sid"], "conversation")
 
+    def test_discard_can_archive_foreign_record_without_modifying_local_or_other_foreign(self):
+        local = {**self.item, "created_at": time.time()}
+        foreign_a = {**local, "server_pid": "456", "sid": "foreign-a", "command": "codex resume foreign-a"}
+        foreign_b = {**local, "server_pid": "789", "sid": "foreign-b", "command": "codex resume foreign-b"}
+        self.file.write_text(json.dumps({"version": 1, "items": [local, foreign_a, foreign_b]}))
+        foreign_records = self.store.foreign_records()
+        target_id = next(r["recovery_id"] for r in foreign_records if r["sid"] == "foreign-a")
+
+        self.assertIsNone(self.store.find(target_id, include_foreign=False))
+        found = self.store.find(target_id, include_foreign=True)
+        self.assertIsNotNone(found)
+        self.assertEqual((found[0]["sid"], found[1]), ("foreign-a", True))
+
+        discarded = self.store.discard(target_id)
+        self.assertEqual(discarded["sid"], "foreign-a")
+        payload = json.loads(self.file.read_text())
+        self.assertEqual([item["sid"] for item in payload["items"]], ["conversation", "foreign-b"])
+        self.assertEqual([(h["sid"], h["resolution"]) for h in payload["history"]], [("foreign-a", "discarded")])
+
+        with self.assertRaisesRegex(RecoveryStateError, "no pending recovery with ID"):
+            self.store.discard("deadbeef00000000")
+
 
 if __name__ == "__main__":
     unittest.main()

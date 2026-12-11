@@ -1920,6 +1920,155 @@ class SessionRestoreTests(unittest.TestCase):
                     self.assertEqual((plan["tool"], plan["kind"], plan["restorable"], plan["sid"]),
                                      ("mcode", "fresh", False, ""))
 
+    def test_aipane_resume_wrapped_panes_are_detected_and_planned(self):
+        # 1. Codex launched via `zsh -fi .../aipane-resume x <sid>` or `air x <sid>`
+        for full_cmd in (
+            f"zsh -fi /Users/test/code/aipane/bin/aipane-resume x {VALID_CODEX_SID}",
+            f"/Users/test/.local/bin/air x {VALID_CODEX_SID}",
+        ):
+            with self.subTest(tool="codex", full_cmd=full_cmd), tempfile.TemporaryDirectory() as raw_tmp:
+                res = self.run_restore(
+                    Path(raw_tmp),
+                    coord={"sid": VALID_CODEX_SID, "tool": "x"},
+                    title="wrapped-codex",
+                    saved_codex_ids={VALID_CODEX_SID},
+                    current_command="codex",
+                    full_command=full_cmd,
+                    plan_json=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                plan = json.loads(res.stdout)
+                self.assertEqual((plan["tool"], plan["kind"], plan["restorable"], plan["sid"]),
+                                 ("codex", "resume", True, VALID_CODEX_SID))
+
+        # 2. Claude Code native versioned binary AND named binary under aipane-resume
+        for cur_cmd, bind_snapshot in (("2.1.345", True), ("2.1.345", False), ("claude", True)):
+            with self.subTest(tool="claude", cur_cmd=cur_cmd, bind_snapshot=bind_snapshot), tempfile.TemporaryDirectory() as raw_tmp:
+                tmp = Path(raw_tmp)
+                claude_dir = tmp / "claude"
+                proj = claude_dir / "projects" / "work"
+                proj.mkdir(parents=True)
+                (proj / f"{VALID_PI_SID}.jsonl").write_text('{"type":"user"}\n', encoding="utf-8")
+                res = self.run_restore(
+                    tmp,
+                    coord={"sid": VALID_PI_SID, "tool": "c", "binding": "native"} if bind_snapshot else {},
+                    title="wrapped-claude",
+                    saved_codex_ids=set(),
+                    current_command=cur_cmd,
+                    full_command=f"zsh -fi /Users/test/code/aipane/bin/aipane-resume c {VALID_PI_SID}",
+                    bind_snapshot=bind_snapshot,
+                    plan_json=True,
+                    extra_env={"CLAUDE_CONFIG_DIR": str(claude_dir)},
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                plan = json.loads(res.stdout)
+                self.assertEqual((plan["tool"], plan["kind"], plan["restorable"], plan["sid"]),
+                                 ("claude", "resume", True, VALID_PI_SID))
+
+        # 3. Unbound mcode, dsh, kimi, and path-UUID claude preserve exact positional IDs from `aipane-resume`
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            mcode_dir = tmp / "minimax"
+            self.write_mcode_sqlite(mcode_dir, [(VALID_MCODE_SID, 0)])
+            res = self.run_restore(
+                tmp,
+                coord={},
+                title="wrapped-mcode",
+                saved_codex_ids=set(),
+                current_command="node",
+                full_command=f"zsh -fi /Users/test/code/aipane/bin/aipane-resume m {VALID_MCODE_SID}",
+                bind_snapshot=False,
+                plan_json=True,
+                extra_env={"MINIMAX_DATA_DIR": str(mcode_dir)},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            plan = json.loads(res.stdout)
+            self.assertEqual((plan["tool"], plan["kind"], plan["restorable"], plan["sid"]),
+                             ("mcode", "resume", True, VALID_MCODE_SID))
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            kimi_sid = f"session_{VALID_PI_SID}"
+            res = self.run_restore(
+                tmp,
+                coord={},
+                title="wrapped-kimi",
+                saved_codex_ids=set(),
+                current_command="kimi",
+                full_command=f"zsh -fi /Users/test/code/aipane/bin/aipane-resume k {kimi_sid}",
+                bind_snapshot=False,
+                plan_json=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            plan = json.loads(res.stdout)
+            self.assertEqual((plan["tool"], plan["kind"], plan["restorable"], plan["sid"]),
+                             ("kimi", "resume", True, kimi_sid))
+            self.assertIn(f"--session {kimi_sid}", plan["command"])
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            res = self.run_restore(
+                tmp,
+                coord={},
+                title="wrapped-dsh",
+                saved_codex_ids=set(),
+                current_command="node",
+                full_command="zsh -fi /Users/test/code/aipane/bin/aipane-resume d opaque-dsh-42",
+                bind_snapshot=False,
+                plan_json=True,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            plan = json.loads(res.stdout)
+            self.assertEqual((plan["tool"], plan["sid"]), ("dsh", "opaque-dsh-42"))
+            self.assertIn("--resume opaque-dsh-42", plan["command"])
+            self.assertIn(plan["kind"], ("resume", "invalid"))
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            claude_dir = tmp / "claude"
+            proj = claude_dir / "projects" / "work"
+            proj.mkdir(parents=True)
+            (proj / f"{VALID_PI_SID}.jsonl").write_text('{"type":"user"}\n', encoding="utf-8")
+            res = self.run_restore(
+                tmp,
+                coord={},
+                title="wrapped-claude-path-uuid",
+                saved_codex_ids=set(),
+                current_command="2.1.345",
+                full_command=f"zsh -fi /tmp/{FOREIGN_SID}/aipane-resume c {VALID_PI_SID}",
+                bind_snapshot=False,
+                plan_json=True,
+                extra_env={"CLAUDE_CONFIG_DIR": str(claude_dir)},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            plan = json.loads(res.stdout)
+            self.assertEqual((plan["tool"], plan["kind"], plan["restorable"], plan["sid"]),
+                             ("claude", "resume", True, VALID_PI_SID))
+
+        # 4. Picker helper (Python), shell (zsh), `zsh -ic` compound commands, and unrelated scripts must NOT be matched
+        for cur_cmd, full_cmd in (
+            ("Python", f"zsh -fi /Users/test/code/aipane/bin/aipane-resume c {VALID_PI_SID}"),
+            ("zsh", f"zsh -fi /Users/test/code/aipane/bin/aipane-resume x {VALID_CODEX_SID}"),
+            ("node", f"zsh -ic 'air m {VALID_MCODE_SID}; node server.js'"),
+            ("node", f"zsh -ic air m {VALID_MCODE_SID} && node server.js"),
+            ("node", f"zsh -fi /Users/test/code/aipane/bin/aipane-resume m {VALID_MCODE_SID} extra"),
+            ("2.1.345", f"zsh -fi /tmp/unrelated.zsh c {VALID_PI_SID}"),
+            ("codex", f"zsh -fi /tmp/unrelated.zsh x {VALID_CODEX_SID}"),
+        ):
+            with self.subTest(negative=(cur_cmd, full_cmd)), tempfile.TemporaryDirectory() as raw_tmp:
+                res = self.run_restore(
+                    Path(raw_tmp),
+                    coord={},
+                    title="non-agent",
+                    saved_codex_ids={VALID_CODEX_SID},
+                    current_command=cur_cmd,
+                    full_command=full_cmd,
+                    bind_snapshot=False,
+                    plan_json=True,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertEqual(res.stdout.strip(), "")
+
 
 if __name__ == "__main__":
     unittest.main()

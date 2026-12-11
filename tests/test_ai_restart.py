@@ -350,6 +350,48 @@ class AiRestartTests(unittest.TestCase):
         self.assertEqual(pending.read_bytes(), before)
         self.assertEqual(self.current_command(), "sleep")
 
+    def test_foreign_server_pending_prints_id_and_can_be_discarded(self):
+        _, other_identity = self.other_server()
+        pending = self.write_pending()
+        payload = json.loads(pending.read_text())
+        local_item = dict(payload["items"][0])
+        foreign_item = {**local_item, **other_identity, "sid": "foreign-stale-session",
+                        "command": "codex resume foreign-stale-session"}
+        payload["items"] = [local_item, foreign_item]
+        pending.write_text(json.dumps(payload))
+        before = pending.read_bytes()
+        panes_before = self.tmux("list-panes", "-a", "-F", "#{pane_id}:#{pane_pid}").stdout
+
+        preview = self.run_restart("--dry-run")
+        self.assertEqual(preview.returncode, 0, preview.stderr)
+        self.assertIn("outside the current tmux server", preview.stderr)
+        self.assertIn("ID:", preview.stderr)
+        foreign_id = preview.stderr.split("ID: ", 1)[1].split(";", 1)[0].strip()
+
+        dry_discard = self.run_restart("--discard-pending", foreign_id, "--dry-run")
+        self.assertEqual(dry_discard.returncode, 0, dry_discard.stdout + dry_discard.stderr)
+        self.assertIn("outside current tmux server", dry_discard.stdout)
+        self.assertIn("Dry run: would archive", dry_discard.stdout)
+        self.assertEqual(pending.read_bytes(), before)
+
+        discard = self.run_restart("--discard-pending", foreign_id, "--yes")
+        self.assertEqual(discard.returncode, 0, discard.stdout + discard.stderr)
+        after = json.loads(pending.read_text())
+        self.assertEqual([item["sid"] for item in after["items"]], ["pending-session"])
+        self.assertEqual(after["history"][-1]["resolution"], "discarded")
+        self.assertEqual(after["history"][-1]["sid"], "foreign-stale-session")
+        self.assertEqual(self.tmux("list-panes", "-a", "-F", "#{pane_id}:#{pane_pid}").stdout, panes_before)
+
+        # Local discard preview refreshes moved pane coordinates rather than showing stale disk targets.
+        local_id = preview.stdout.split("ID=", 1)[1].split()[0]
+        stale = json.loads(pending.read_text())
+        stale["items"][0]["target"] = "restart:99.9"
+        pending.write_text(json.dumps(stale))
+        moved_preview = self.run_restart("--discard-pending", local_id, "--dry-run")
+        self.assertEqual(moved_preview.returncode, 0, moved_preview.stdout + moved_preview.stderr)
+        self.assertIn(self.target, moved_preview.stdout)
+        self.assertNotIn("restart:99.9", moved_preview.stdout)
+
     def test_retry_does_not_adopt_previous_server_or_unscoped_pending(self):
         for obsolete_fields in ({"server_pid": "0"}, {"socket_path": "", "server_pid": ""}):
             with self.subTest(obsolete_fields=obsolete_fields):

@@ -129,6 +129,20 @@ class PendingStore:
     def foreign_items(self) -> list[dict]:
         return [item for item in self.read_all() if not self.owns(item)]
 
+    def foreign_records(self) -> list[dict[str, Any]]:
+        return [self._record(item) for item in self.foreign_items()]
+
+    def find(self, identifier: str, *, include_foreign: bool = False) -> tuple[dict[str, Any], bool] | None:
+        local_matches = [item for item in self.load(time.time()) if item["recovery_id"] == identifier]
+        if len(local_matches) == 1:
+            return local_matches[0], False
+        if not include_foreign:
+            return None
+        foreign_matches = [item for item in self.foreign_records() if item["recovery_id"] == identifier]
+        if len(foreign_matches) == 1:
+            return foreign_matches[0], True
+        return None
+
     def merge(self, current: list[dict], *, dump: str, now: float,
               preserve_identity: bool = True) -> list[dict]:
         if self.server is None:
@@ -222,8 +236,33 @@ class PendingStore:
     def discard(self, identifier: str) -> dict:
         items = self.load(time.time())
         matches = [item for item in items if item["recovery_id"] == identifier]
-        if len(matches) != 1:
-            raise RecoveryStateError(f"no pending recovery with ID {identifier} on this tmux server")
-        self.save([item for item in items if item is not matches[0]],
-                  resolutions={identifier: ("discarded", "explicitly discarded by the user; no pane was changed")})
-        return matches[0]
+        if len(matches) == 1:
+            self.save([item for item in items if item is not matches[0]],
+                      resolutions={identifier: ("discarded", "explicitly discarded by the user; no pane was changed")})
+            return matches[0]
+        payload = self._read()
+        raw_items = payload["items"]
+        foreign_indices = [
+            index for index, raw in enumerate(raw_items)
+            if not self.owns(raw) and raw["tool"] in TOOL_TAGS
+            and self._record(raw)["recovery_id"] == identifier
+        ]
+        if len(foreign_indices) != 1:
+            raise RecoveryStateError(f"no pending recovery with ID {identifier}")
+        index = foreign_indices[0]
+        matched = self._record(raw_items[index])
+        history = list(payload.get("history", []))
+        history.append({
+            **matched,
+            "resolution": "discarded",
+            "resolution_reason": "explicitly discarded by the user; no pane was changed",
+            "resolved_at": time.time(),
+        })
+        atomic_json(self.path, {
+            "version": 1,
+            "identity_version": 2,
+            "updated_at": time.time(),
+            "history": history,
+            "items": [raw for i, raw in enumerate(raw_items) if i != index],
+        })
+        return matched

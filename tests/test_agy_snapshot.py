@@ -2,6 +2,7 @@
 
 from datetime import datetime
 import fcntl
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -11,12 +12,15 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
+import agy_sessions
 from agy_sessions import AgyIntegration, cli_home
+from recovery import RestoreExecutionError, RestoreExecutor
 from recovery_snapshot import snapshot_bindings
-from recovery_state import PendingStore
+from recovery_state import PendingStore, pane_key
 
 
 SID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
@@ -49,6 +53,7 @@ case "$1" in
   display-message)
     case "$*" in
       *pane_current_command*pane_tty*) printf '%%1\037agy\037s:@2.%%1\037/dev/ttys999\037/tmp/agy-snapshot\037111\037999\037\037\037\037\n' ;;
+      *pane_tty*) printf '/dev/ttys999\n' ;;
       *pane_current_command*) printf 'zsh\n' ;;
       *pane_id*socket_path*) printf '%%1\t/tmp/agy-snapshot\t111\n' ;;
       *) printf '/tmp/agy-snapshot\t111\n' ;;
@@ -202,6 +207,85 @@ esac
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.dump.read_bytes(), self.layout)
         self.assertFalse((self.state / "coords-last.json").exists())
+
+    def test_restart_guards_allow_pending_agy_fallback_but_reject_unrelated_drift(self):
+        self.store.save([self.intent])
+        self.assertEqual(self.saved_settings(), CONFIRMED)
+        plan_out = subprocess.check_output(
+            ["zsh", str(ROOT / "bin/ai-restore"), "--plan-json", "--dump", str(self.dump)],
+            env=self.env, text=True,
+        )
+        planned = {
+            **json.loads(plan_out),
+            "guard": {
+                "pane_id": "%1", "socket_path": SERVER[0], "server_pid": SERVER[1],
+                "pane_pid": "999", "current_command": "agy",
+                "activity_marker": "", "activity_reporter": "",
+                "activity_updated_at": "", "activity_record": "",
+            },
+        }
+        executor = RestoreExecutor(self.env)
+        executor.store.server = SERVER
+        prior_pending = {pane_key(item): item for item in executor.store.load(time.time()) if item["tool"] == "agy"}
+
+        process = {"pid": 999, "started_at": datetime(2020, 1, 2, 3, 4, 5).timestamp(),
+                   "foreground": True, "tty": "ttys999", "executable": "agy"}
+        reader = partial(agy_sessions.current_session, reader=lambda _pid: process)
+        with patch.object(agy_sessions, "current_session", wraps=reader), \
+             patch.object(executor.tmux, "guard_matches", return_value=True), \
+             patch.object(executor.tmux, "foreground_processes", return_value=[(999, "agy")]), \
+             patch.object(agy_sessions, "session_writers", return_value={999}):
+            # Live process runs OBSERVED fallback while plan carries CONFIRMED pending intent.
+            executor.assert_exact_guards([planned], prior_pending=prior_pending)
+
+            # Without a matching prior pending intent, the same config drift must fail closed.
+            with self.assertRaisesRegex(RestoreExecutionError, "Antigravity selected session changed"):
+                executor.assert_exact_guards([planned], prior_pending={})
+
+            # Switching to a different conversation must still fail even with prior pending intent.
+            other_plan = {**planned, "sid": "11111111-2222-4333-8444-555555555555"}
+            with self.assertRaisesRegex(RestoreExecutionError, "Antigravity selected session changed"):
+                executor.assert_exact_guards([other_plan], prior_pending=prior_pending)
+
+            # A legacy pending command with `--agent=reviewer` (no `agy_agent` key) must not be
+            # silently dropped when the plan omits `--agent=reviewer`.
+            legacy_prior = {
+                k: {**{fk: fv for fk, fv in v.items() if fk != "agy_agent"},
+                    "command": v["command"] + " --agent=reviewer"}
+                for k, v in prior_pending.items()
+            }
+            legacy_plan = {k: v for k, v in planned.items() if k != "agy_agent"}
+            with self.assertRaisesRegex(RestoreExecutionError, "Antigravity selected session changed"):
+                executor.assert_exact_guards([legacy_plan], prior_pending=legacy_prior)
+
+            # Full execute_restart proceeds to respawn with the confirmed pending command.
+            respawned = []
+            with patch.object(executor.tmux, "disable_synchronized_windows", return_value=[]), \
+                 patch.object(executor.tmux, "respawn", side_effect=lambda pane, cwd, shell: respawned.append((pane, cwd)) or ""), \
+                 patch.object(executor, "wait_for_shell", return_value=True), \
+                 patch.object(executor.tmux, "clear_activity", return_value=""), \
+                 patch.object(executor, "execute_candidates", return_value=(1, 0, 0, [])):
+                report = executor.execute_restart([planned], str(self.dump))
+            self.assertEqual((report.verified, report.errors), (1, []))
+            self.assertEqual(respawned, [("s:2.1", str(self.cwd))])
+
+            # A non-pending pane whose model drifts after store.save() must still be blocked before respawn.
+            self.store.save([])
+            drifted_after_save = {"changed": False}
+
+            def config_matches_then_drift(item, current):
+                if drifted_after_save["changed"]:
+                    return False
+                return True
+
+            def mark_drift(items):
+                drifted_after_save["changed"] = True
+                return []
+
+            with patch.object(executor, "agy_config_matches", side_effect=config_matches_then_drift), \
+                 patch.object(executor.tmux, "disable_synchronized_windows", side_effect=mark_drift):
+                with self.assertRaisesRegex(RestoreExecutionError, "Antigravity selected session changed"):
+                    executor.execute_restart([planned], str(self.dump))
 
 
 if __name__ == "__main__":
