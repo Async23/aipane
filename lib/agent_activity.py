@@ -2504,6 +2504,9 @@ class AgentActivity:
             process_snapshot = capture_process_snapshot(self.environment)
 
         now = time.monotonic()
+        attached_pane_ids = {
+            listed.pane.pane_id for listed in listed_panes if listed.attached
+        }
         busy = False
         changed = False
         errors: list[str] = []
@@ -2515,14 +2518,18 @@ class AgentActivity:
                 self._idle_resolve_cache.pop(pane.pane_id, None)
                 if pane.waiting_marker or (marked_busy and self._can_wait(pane)):
                     try:
-                        self._sync_waiting(
-                            pane,
-                            self._resolve(
+                        if (
+                            self._sync_waiting(
                                 pane,
-                                process_snapshot=process_snapshot,
-                                claude_bg_snapshot=claude_bg_snapshot,
-                            ),
-                        )
+                                self._resolve(
+                                    pane,
+                                    process_snapshot=process_snapshot,
+                                    claude_bg_snapshot=claude_bg_snapshot,
+                                ),
+                            )
+                            and pane.pane_id in attached_pane_ids
+                        ):
+                            changed = True
                     except ActivityError as error:
                         errors.append(f"{pane.pane_id}: {error}")
                 continue
@@ -2667,7 +2674,8 @@ class AgentActivity:
                     busy = True
                 continue
             try:
-                self._sync_waiting(pane, view)
+                if self._sync_waiting(pane, view):
+                    changed = True
             except ActivityError as error:
                 errors.append(f"{pane.pane_id}: {error}")
             stable_repair = (
@@ -2767,6 +2775,7 @@ class AgentActivity:
         adapter = self.adapter
         initial = adapter.read(target)
         cleared = False
+        had_display_marker = False
         with pane_activity_lock(
             initial.socket_path or adapter.lock_identity,
             initial.pane_id,
@@ -2775,6 +2784,7 @@ class AgentActivity:
             pane = adapter.read(initial.pane_id)
             if not self._same_live_identity(initial, pane):
                 return False
+            had_display_marker = bool(pane.marker) and pane.marker == pane.current_command
             cleared = self._apply_changes(
                 pane,
                 [(option, None) for option in ACTIVITY_OPTIONS],
@@ -2790,6 +2800,8 @@ class AgentActivity:
                 )
             except Exception:
                 pass
+        if cleared and had_display_marker:
+            self._wake_best_effort()
         return cleared
 
     @staticmethod
@@ -2800,7 +2812,7 @@ class AgentActivity:
                 or is_mcode_command(pane.current_command)
                 or _is_mcode_record(pane.record))
 
-    def _sync_waiting(self, pane: PaneActivity, view: ActivityView) -> None:
+    def _sync_waiting(self, pane: PaneActivity, view: ActivityView) -> bool:
         """Publish only transitions, rechecking live evidence under the pane lock."""
         def marker(current: PaneActivity, evidence: ActivityView) -> str:
             if evidence.waiting and evidence.state == "busy" and current.marker == current.current_command:
@@ -2808,15 +2820,19 @@ class AgentActivity:
             return ""
 
         if marker(pane, view) == pane.waiting_marker:
-            return
+            return False
         with pane_activity_lock(
             pane.socket_path or self.adapter.lock_identity,
             pane.pane_id,
             self.environment,
         ):
             fresh = self.adapter.read(pane.pane_id)
-            if self._same_live_identity(fresh, pane):
-                self._apply_changes(fresh, [(ACTIVITY_WAITING_OPTION, marker(fresh, self._resolve(fresh)))])
+            if not self._same_live_identity(fresh, pane):
+                return False
+            return self._apply_changes(
+                fresh,
+                [(ACTIVITY_WAITING_OPTION, marker(fresh, self._resolve(fresh)))],
+            )
 
     def _inspection(self, pane: PaneActivity) -> ActivityInspection:
         view = self._resolve(pane)

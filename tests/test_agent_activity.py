@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 import urllib.parse
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -257,6 +258,457 @@ class AgentActivityTests(unittest.TestCase):
             activity.reconcile()
             self.assertFalse(adapter.read(pane.pane_id).waiting_marker)
             self.assertEqual(adapter.read(pane.pane_id).marker, pane.current_command)
+
+    def test_attached_waiting_reconcile_wakes_on_enter_leave_and_skips_steady_state(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            env = {"CLAUDE_CONFIG_DIR": raw_tmp}
+            pane = PaneActivity(
+                "%7",
+                "2.1.336",
+                target="work:@1.%7",
+                pane_tty="/dev/ttys007",
+                marker="2.1.336",
+                reporter="2.1.336",
+                marker_updated_at="100",
+            )
+            activity, adapter = self.activity_for(pane, environment=env)
+            native = {
+                "pid": 41,
+                "status": "waiting",
+                "version": "2.1.336",
+                "tty": "ttys007",
+                "updated_at": 101,
+            }
+            with mock.patch(
+                "agent_activity.load_claude_session_states",
+                return_value={pane.target: native},
+            ):
+                # 1. Entering waiting on an attached pane marks changed and wakes once.
+                entered = activity.reconcile()
+                self.assertTrue(entered.changed)
+                self.assertTrue(entered.busy)
+                self.assertEqual(adapter.wake_count, 1)
+                self.assertEqual(adapter.read("%7").waiting_marker, "2.1.336")
+                self.assertEqual(
+                    adapter.writes,
+                    [("%7", ACTIVITY_WAITING_OPTION, "2.1.336")],
+                )
+
+                # 2. Steady-state subsequent reconcile while still waiting does not write or wake.
+                adapter.writes.clear()
+                steady_waiting = activity.reconcile()
+                self.assertFalse(steady_waiting.changed)
+                self.assertTrue(steady_waiting.busy)
+                self.assertEqual(adapter.wake_count, 1)
+                self.assertEqual(adapter.writes, [])
+
+                # 3. Leaving waiting (while still busy) marks changed and wakes once.
+                native["status"] = "busy"
+                left = activity.reconcile()
+                self.assertTrue(left.changed)
+                self.assertTrue(left.busy)
+                self.assertEqual(adapter.wake_count, 2)
+                self.assertEqual(adapter.read("%7").waiting_marker, "")
+                self.assertEqual(adapter.read("%7").marker, "2.1.336")
+                self.assertEqual(
+                    adapter.writes,
+                    [("%7", ACTIVITY_WAITING_OPTION, None)],
+                )
+
+                # 4. Steady-state busy reconcile after leaving waiting does not write or wake.
+                adapter.writes.clear()
+                steady_busy = activity.reconcile()
+                self.assertFalse(steady_busy.changed)
+                self.assertTrue(steady_busy.busy)
+                self.assertEqual(adapter.wake_count, 2)
+                self.assertEqual(adapter.writes, [])
+
+    def test_two_attached_panes_waiting_transitions_coalesce_to_single_wake(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            env = {"CLAUDE_CONFIG_DIR": raw_tmp}
+            pane_a = PaneActivity(
+                "%7",
+                "2.1.336",
+                target="work:@1.%7",
+                pane_tty="/dev/ttys007",
+                marker="2.1.336",
+                reporter="2.1.336",
+                marker_updated_at="100",
+            )
+            pane_b = PaneActivity(
+                "%8",
+                "2.1.336",
+                target="work:@2.%8",
+                pane_tty="/dev/ttys008",
+                marker="2.1.336",
+                reporter="2.1.336",
+                marker_updated_at="100",
+                waiting_marker="2.1.336",
+            )
+            adapter = InMemoryActivityAdapter([pane_a, pane_b], environment=env)
+            activity = AgentActivity(
+                adapter=adapter,
+                environment=env,
+                process_matches=lambda *_args: False,
+                process_started_at=lambda *_args: "",
+            )
+            states = {
+                pane_a.target: {
+                    "pid": 41,
+                    "status": "waiting",
+                    "version": "2.1.336",
+                    "tty": "ttys007",
+                    "updated_at": 101,
+                },
+                pane_b.target: {
+                    "pid": 42,
+                    "status": "busy",
+                    "version": "2.1.336",
+                    "tty": "ttys008",
+                    "updated_at": 101,
+                },
+            }
+            with mock.patch(
+                "agent_activity.load_claude_session_states",
+                side_effect=lambda targets, *_a, **_kw: {
+                    t: states[t] for t in targets if t in states
+                },
+            ):
+                first = activity.reconcile()
+                self.assertTrue(first.changed)
+                self.assertTrue(first.busy)
+                self.assertEqual(adapter.read("%7").waiting_marker, "2.1.336")
+                self.assertEqual(adapter.read("%8").waiting_marker, "")
+                self.assertEqual(
+                    adapter.writes,
+                    [
+                        ("%7", ACTIVITY_WAITING_OPTION, "2.1.336"),
+                        ("%8", ACTIVITY_WAITING_OPTION, None),
+                    ],
+                )
+                self.assertEqual(adapter.wake_count, 1)
+
+                adapter.writes.clear()
+                states[pane_a.target]["status"] = "busy"
+                states[pane_b.target]["status"] = "waiting"
+                second = activity.reconcile()
+                self.assertTrue(second.changed)
+                self.assertTrue(second.busy)
+                self.assertEqual(adapter.read("%7").waiting_marker, "")
+                self.assertEqual(adapter.read("%8").waiting_marker, "2.1.336")
+                self.assertEqual(
+                    adapter.writes,
+                    [
+                        ("%7", ACTIVITY_WAITING_OPTION, None),
+                        ("%8", ACTIVITY_WAITING_OPTION, "2.1.336"),
+                    ],
+                )
+                self.assertEqual(adapter.wake_count, 2)
+
+    def test_detached_waiting_transition_writes_option_without_busy_changed_or_wake(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            env = {"CLAUDE_CONFIG_DIR": raw_tmp}
+            pane = PaneActivity(
+                "%7",
+                "2.1.336",
+                target="work:@1.%7",
+                pane_tty="/dev/ttys007",
+                marker="2.1.336",
+                reporter="2.1.336",
+                marker_updated_at="100",
+            )
+            activity, adapter = self.activity_for(pane, environment=env)
+            adapter.attached[pane.pane_id] = False
+            native = {
+                "pid": 41,
+                "status": "waiting",
+                "version": "2.1.336",
+                "tty": "ttys007",
+                "updated_at": 101,
+            }
+            with mock.patch(
+                "agent_activity.load_claude_session_states",
+                return_value={pane.target: native},
+            ):
+                entered = activity.reconcile()
+                self.assertEqual(adapter.read("%7").waiting_marker, "2.1.336")
+                self.assertEqual(
+                    adapter.writes,
+                    [("%7", ACTIVITY_WAITING_OPTION, "2.1.336")],
+                )
+                self.assertFalse(entered.busy)
+                self.assertFalse(entered.changed)
+                self.assertEqual(adapter.wake_count, 0)
+
+                adapter.writes.clear()
+                native["status"] = "busy"
+                left = activity.reconcile()
+                self.assertEqual(adapter.read("%7").waiting_marker, "")
+                self.assertEqual(adapter.writes, [("%7", ACTIVITY_WAITING_OPTION, None)])
+                self.assertFalse(left.busy)
+                self.assertFalse(left.changed)
+                self.assertEqual(adapter.wake_count, 0)
+
+    def test_shared_window_waiting_transition_wakes_regardless_of_enumeration_order(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            env = {"CLAUDE_CONFIG_DIR": raw_tmp}
+            for order in ((False, True), (True, False)):
+                with self.subTest(order=order):
+                    pane = PaneActivity(
+                        "%7",
+                        "2.1.336",
+                        target="attached:@1.%7",
+                        pane_tty="/dev/ttys007",
+                        marker="2.1.336",
+                        reporter="2.1.336",
+                        marker_updated_at="100",
+                    )
+
+                    class SharedWindowAdapter(InMemoryActivityAdapter):
+                        def __init__(self, panes, attach_order):
+                            super().__init__(panes, environment=env)
+                            self.attach_order = attach_order
+
+                        def list_panes(self):
+                            current = self.panes["%7"]
+                            rows = []
+                            for is_attached in self.attach_order:
+                                session_name = "attached" if is_attached else "detached"
+                                rows.append(
+                                    ListedPaneActivity(
+                                        is_attached,
+                                        replace(current, target=f"{session_name}:@1.%7"),
+                                    )
+                                )
+                            return self.owner, rows
+
+                    adapter = SharedWindowAdapter([pane], order)
+                    activity = AgentActivity(
+                        adapter=adapter,
+                        environment=env,
+                        process_matches=lambda *_args: False,
+                        process_started_at=lambda *_args: "",
+                    )
+                    native = {
+                        "pid": 41,
+                        "status": "waiting",
+                        "version": "2.1.336",
+                        "tty": "ttys007",
+                        "updated_at": 101,
+                    }
+                    states = {
+                        "detached:@1.%7": native,
+                        "attached:@1.%7": native,
+                    }
+                    with mock.patch(
+                        "agent_activity.load_claude_session_states",
+                        side_effect=lambda targets, *_a, **_kw: {
+                            t: states[t] for t in targets if t in states
+                        },
+                    ):
+                        # Enter waiting: writes once, reports changed=True, wakes once.
+                        entered = activity.reconcile()
+                        self.assertTrue(entered.changed)
+                        self.assertTrue(entered.busy)
+                        self.assertEqual(adapter.read("%7").waiting_marker, "2.1.336")
+                        self.assertEqual(
+                            adapter.writes,
+                            [("%7", ACTIVITY_WAITING_OPTION, "2.1.336")],
+                        )
+                        self.assertEqual(adapter.wake_count, 1)
+
+                        # Steady-state waiting: no writes, changed=False, no extra wake.
+                        adapter.writes.clear()
+                        steady = activity.reconcile()
+                        self.assertFalse(steady.changed)
+                        self.assertTrue(steady.busy)
+                        self.assertEqual(adapter.writes, [])
+                        self.assertEqual(adapter.wake_count, 1)
+
+                        # Leave waiting: writes once, reports changed=True, wakes once.
+                        native["status"] = "busy"
+                        left = activity.reconcile()
+                        self.assertTrue(left.changed)
+                        self.assertTrue(left.busy)
+                        self.assertEqual(adapter.read("%7").waiting_marker, "")
+                        self.assertEqual(
+                            adapter.writes,
+                            [("%7", ACTIVITY_WAITING_OPTION, None)],
+                        )
+                        self.assertEqual(adapter.wake_count, 2)
+
+    def test_sync_waiting_identity_mismatch_and_lock_noop_return_false_without_wake(self):
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            env = {"CLAUDE_CONFIG_DIR": raw_tmp}
+            base_pane = PaneActivity(
+                "%7",
+                "2.1.336",
+                target="work:@1.%7",
+                pane_tty="/dev/ttys007",
+                pane_pid="1001",
+                marker="2.1.336",
+                reporter="2.1.336",
+                marker_updated_at="100",
+            )
+            native = {
+                "pid": 41,
+                "status": "waiting",
+                "version": "2.1.336",
+                "tty": "ttys007",
+                "updated_at": 101,
+            }
+
+            # 1. Live identity mismatch under lock returns False without writes or wake.
+            class IdentityShiftAdapter(InMemoryActivityAdapter):
+                def read(self, target: str) -> PaneActivity:
+                    return replace(super().read(target), pane_pid="2002")
+
+            adapter = IdentityShiftAdapter([base_pane], environment=env)
+            activity = AgentActivity(adapter=adapter, environment=env)
+            with mock.patch(
+                "agent_activity.load_claude_session_states",
+                return_value={base_pane.target: native},
+            ):
+                view = activity._resolve(base_pane)
+                self.assertFalse(activity._sync_waiting(base_pane, view))
+                result = activity.reconcile()
+                self.assertFalse(result.changed)
+                self.assertEqual(adapter.wake_count, 0)
+                self.assertEqual(adapter.writes, [])
+                self.assertEqual(adapter.panes["%7"].waiting_marker, "")
+
+            # 2. Concurrent writer already synced waiting marker before locked read -> no-op.
+            class ConcurrentWriterAdapter(InMemoryActivityAdapter):
+                def read(self, target: str) -> PaneActivity:
+                    return replace(super().read(target), waiting_marker="2.1.336")
+
+            concurrent_adapter = ConcurrentWriterAdapter([base_pane], environment=env)
+            concurrent_activity = AgentActivity(adapter=concurrent_adapter, environment=env)
+            with mock.patch(
+                "agent_activity.load_claude_session_states",
+                return_value={base_pane.target: native},
+            ):
+                view = concurrent_activity._resolve(base_pane)
+                self.assertFalse(concurrent_activity._sync_waiting(base_pane, view))
+                result = concurrent_activity.reconcile()
+                self.assertFalse(result.changed)
+                self.assertEqual(concurrent_adapter.wake_count, 0)
+                self.assertEqual(concurrent_adapter.writes, [])
+
+            # 3. Live evidence stops waiting before locked re-resolve -> no-op inside lock.
+            transient_activity, transient_adapter = self.activity_for(
+                base_pane,
+                environment=env,
+            )
+            call_count = 0
+
+            def flip_before_lock(*_args, **_kwargs):
+                nonlocal call_count
+                call_count += 1
+                status = "waiting" if call_count == 1 else "busy"
+                return {base_pane.target: {**native, "status": status}}
+
+            with mock.patch(
+                "agent_activity.load_claude_session_states",
+                side_effect=flip_before_lock,
+            ):
+                result = transient_activity.reconcile()
+                self.assertEqual(call_count, 2)
+                self.assertFalse(result.changed)
+                self.assertEqual(transient_adapter.wake_count, 0)
+                self.assertEqual(transient_adapter.writes, [])
+                self.assertEqual(transient_adapter.read("%7").waiting_marker, "")
+
+    def test_clear_wakes_only_when_clearing_effective_display_markers(self):
+        # 1. Clearing effective busy + waiting markers clears options and wakes once.
+        busy_waiting = PaneActivity(
+            "%7",
+            "claude",
+            pane_pid="1001",
+            marker="claude",
+            waiting_marker="claude",
+            reporter="claude",
+            marker_updated_at="100",
+            record='{"version":1}',
+        )
+        activity, adapter = self.activity_for(busy_waiting)
+        self.assertTrue(activity.clear("%7"))
+        self.assertEqual(adapter.wake_count, 1)
+        self.assertEqual(adapter.read("%7").marker, "")
+        self.assertEqual(adapter.read("%7").waiting_marker, "")
+        self.assertEqual(adapter.read("%7").reporter, "")
+        self.assertEqual(adapter.read("%7").record, "")
+
+        # Repeated clear on an already-empty pane is a no-op and does not wake.
+        self.assertFalse(activity.clear("%7"))
+        self.assertEqual(adapter.wake_count, 1)
+
+        # 2. Clearing an effective busy-only marker wakes once.
+        busy_only = PaneActivity(
+            "%7b",
+            "claude",
+            marker="claude",
+            reporter="claude",
+            marker_updated_at="100",
+        )
+        busy_activity, busy_adapter = self.activity_for(busy_only)
+        self.assertTrue(busy_activity.clear("%7b"))
+        self.assertEqual(busy_adapter.wake_count, 1)
+        self.assertEqual(busy_adapter.read("%7b").marker, "")
+
+        # 3. Clearing an orphan waiting marker unsets it without waking.
+        orphan_waiting = PaneActivity("%8", "claude", waiting_marker="claude")
+        waiting_activity, waiting_adapter = self.activity_for(orphan_waiting)
+        self.assertTrue(waiting_activity.clear("%8"))
+        self.assertEqual(waiting_adapter.wake_count, 0)
+        self.assertEqual(waiting_adapter.read("%8").waiting_marker, "")
+
+        # 4. Clearing stale mismatched-command markers unsets them without waking.
+        stale_mismatch = PaneActivity(
+            "%8b",
+            "zsh",
+            marker="claude",
+            waiting_marker="claude",
+            reporter="claude",
+            marker_updated_at="100",
+            record='{"version":1}',
+        )
+        stale_activity, stale_adapter = self.activity_for(stale_mismatch)
+        self.assertTrue(stale_activity.clear("%8b"))
+        self.assertEqual(stale_adapter.wake_count, 0)
+        self.assertEqual(stale_adapter.read("%8b").marker, "")
+        self.assertEqual(stale_adapter.read("%8b").waiting_marker, "")
+        self.assertEqual(stale_adapter.read("%8b").record, "")
+
+        # 5. Clearing metadata-only idle options clears them without waking.
+        idle_only = PaneActivity(
+            "%9",
+            "claude",
+            reporter="claude",
+            record='{"version":1}',
+        )
+        idle_activity, idle_adapter = self.activity_for(idle_only)
+        self.assertTrue(idle_activity.clear("%9"))
+        self.assertEqual(idle_adapter.wake_count, 0)
+        self.assertEqual(idle_adapter.read("%9").reporter, "")
+        self.assertEqual(idle_adapter.read("%9").record, "")
+
+        # 6. Identity mismatch under lock returns False without clearing or waking.
+        class ShiftOnSecondReadAdapter(InMemoryActivityAdapter):
+            def __init__(self, panes):
+                super().__init__(panes)
+                self.reads = 0
+
+            def read(self, target: str) -> PaneActivity:
+                self.reads += 1
+                pane = super().read(target)
+                return replace(pane, pane_pid="2002") if self.reads >= 2 else pane
+
+        shift_adapter = ShiftOnSecondReadAdapter([busy_waiting])
+        shift_activity = AgentActivity(adapter=shift_adapter)
+        self.assertFalse(shift_activity.clear("%7"))
+        self.assertEqual(shift_adapter.wake_count, 0)
+        self.assertEqual(shift_adapter.writes, [])
 
     def test_plan_input_pairs_calls_across_appends_cancellation_and_reopen(self):
         from codex_sessions import waiting_for_plan_input

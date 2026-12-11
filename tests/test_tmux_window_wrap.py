@@ -2440,6 +2440,403 @@ class WindowWrapCliTests(unittest.TestCase):
             " 1:x##[bg=red]y #[bg=default]#[fg=blue]#[default]#[norange]",
         )
 
+    def test_waiting_window_renders_active_and_inactive_styles_without_width_change(self):
+        namespace = runpy.run_path(str(SCRIPT))
+        waiting_palettes = namespace["DEFAULT_WAITING_ACTIVITY_PALETTES"]
+        self.assertEqual(
+            namespace["WAITING_WINDOW_FORMAT"],
+            "#{m:*1*,#{P:#{?#{!=:#{@tmux-window-wrap-waiting},},"
+            "#{&&:#{!:#{pane_dead}},#{&&:#{==:#{@tmux-window-wrap-activity},"
+            "#{pane_current_command}},#{==:#{@tmux-window-wrap-waiting},"
+            "#{pane_current_command}}}},0}}}",
+        )
+        for scheme in ("light", "dark"):
+            for role in ("inactive", "active"):
+                self.assertEqual(len(waiting_palettes[scheme][role]), 13)
+
+        # Non-waiting output must stay byte-for-byte identical whether waiting is
+        # omitted or explicitly False.
+        base_payload = {
+            "width": 80,
+            "left_width": 4,
+            "right_width": 5,
+            "active": "@1",
+            "animation_tick": 0,
+            "color_scheme": "dark",
+            "activity_palettes": TEST_ACTIVITY_PALETTES,
+            "windows": [
+                {
+                    "id": "@1",
+                    "index": "1",
+                    "name": "one",
+                    "label": " 1:one ",
+                    "busy_activity_count": 1,
+                    "agent_count": 2,
+                    "synchronized": True,
+                },
+                {
+                    "id": "@2",
+                    "index": "2",
+                    "name": "two",
+                    "label": " 2:two ",
+                    "busy_activity_count": 1,
+                    "agent_count": 2,
+                    "synchronized": True,
+                },
+            ],
+        }
+        explicit_false_payload = {
+            **base_payload,
+            "windows": [{**w, "waiting": False} for w in base_payload["windows"]],
+        }
+        self.assertEqual(
+            self.run_render(explicit_false_payload, 0),
+            self.run_render(base_payload, 0),
+        )
+
+        # Static dark and light active/inactive waiting styles (with & without ▓).
+        inactive_tokens = {
+            "dark": ("#[bg=colour52]#[fg=colour224]", "#[fg=colour224]"),
+            "light": ("#[bg=colour224]#[fg=colour88]", "#[fg=colour88]"),
+        }
+        for scheme in ("dark", "light"):
+            inactive_style, inactive_fg = inactive_tokens[scheme]
+            for busy_count in (0, 1):
+                with self.subTest(scheme=scheme, busy_count=busy_count):
+                    payload = {
+                        "width": 80,
+                        "left_width": 4,
+                        "right_width": 5,
+                        "active": "@1",
+                        "animation_tick": 0,
+                        "color_scheme": scheme,
+                        "activity_palettes": TEST_ACTIVITY_PALETTES,
+                        "windows": [
+                            {
+                                "id": "@1",
+                                "index": "1",
+                                "name": "act",
+                                "label": " 1:act ",
+                                "busy_activity_count": busy_count,
+                                "waiting": True,
+                            },
+                            {
+                                "id": "@2",
+                                "index": "2",
+                                "name": "bg",
+                                "label": " 2:bg ",
+                                "busy_activity_count": busy_count,
+                                "waiting": True,
+                            },
+                        ],
+                    }
+                    non_waiting = {
+                        **payload,
+                        "windows": [
+                            {**w, "waiting": False} for w in payload["windows"]
+                        ],
+                    }
+                    rendered = self.run_render(payload, 0)
+                    non_waiting_rendered = self.run_render(non_waiting, 0)
+
+                    # Zero display-width change and identical wrapping plan.
+                    self.assertEqual(self.run_plan(payload), self.run_plan(non_waiting))
+                    self.assertEqual(
+                        re.sub(r"#\[[^\]]*\]", "", rendered),
+                        re.sub(r"#\[[^\]]*\]", "", non_waiting_rendered),
+                    )
+                    if busy_count == 1:
+                        active_glyph = (
+                            f"#[fg=#{waiting_palettes[scheme]['active'][0]}]▓"
+                            "#[fg=colour231]"
+                        )
+                        inactive_glyph = (
+                            f"#[fg=#{waiting_palettes[scheme]['inactive'][12]}]▓"
+                            f"{inactive_fg}"
+                        )
+                        expected = (
+                            "#[range=window|1]#[bg=red]#[fg=colour231]#[bold]"
+                            f"{active_glyph}1:act #[bg=default]#[default]#[norange]"
+                            f"#[range=window|2]{inactive_style}"
+                            f"{inactive_glyph}2:bg#[default] #[norange]"
+                        )
+                    else:
+                        expected = (
+                            "#[range=window|1]#[bg=red]#[fg=colour231]#[bold]"
+                            " 1:act #[bg=default]#[default]#[norange]"
+                            f"#[range=window|2] {inactive_style}"
+                            "2:bg#[default] #[norange]"
+                        )
+                    self.assertEqual(rendered, expected)
+
+        # client_theme=True dynamic dispatch uses comma-free tokens.
+        scheme_ref = "#{?client_theme,#{client_theme},#{@tmux-window-wrap-color-scheme}}"
+        dynamic_payload = {
+            "width": 80,
+            "left_width": 4,
+            "right_width": 5,
+            "active": "@1",
+            "animation_variable": "TMUX_WINDOW_WRAP_ANIMATION_TICK",
+            "client_theme": True,
+            "activity_palettes": TEST_ACTIVITY_PALETTES,
+            "windows": [
+                {
+                    "id": "@1",
+                    "index": "1",
+                    "name": "act",
+                    "label": " 1:act ",
+                    "busy_activity_count": 1,
+                    "waiting": True,
+                },
+                {
+                    "id": "@2",
+                    "index": "2",
+                    "name": "bg",
+                    "label": " 2:bg ",
+                    "busy_activity_count": 1,
+                    "waiting": True,
+                },
+            ],
+        }
+        dynamic_rendered = self.run_render(dynamic_payload, 0)
+        self.assertIn(
+            "#[range=window|1]#[bg=red]#[fg=colour231]#[bold]",
+            dynamic_rendered,
+        )
+        self.assertIn("}#[fg=colour231]1:act #[bg=default]#[default]#[norange]", dynamic_rendered)
+        self.assertIn(
+            "#[range=window|2]#{?#{==:"
+            + scheme_ref
+            + ",dark},#[bg=colour52]#[fg=colour224],#[bg=colour224]#[fg=colour88]}",
+            dynamic_rendered,
+        )
+        self.assertIn(
+            "}#{?#{==:"
+            + scheme_ref
+            + ",dark},#[fg=colour224],#[fg=colour88]}2:bg#[default] #[norange]",
+            dynamic_rendered,
+        )
+        self.assertNotIn("#[bg=colour52,fg=colour224]", dynamic_rendered)
+        self.assertNotIn("#[bg=colour224,fg=colour88]", dynamic_rendered)
+
+    def test_waiting_window_avoids_sub_element_clashes_and_preserves_phases_and_depth(self):
+        namespace = runpy.run_path(str(SCRIPT))
+        waiting_palettes = namespace["DEFAULT_WAITING_ACTIVITY_PALETTES"]
+        window_width = namespace["window_width"]
+        distribute_phases = namespace["distribute_activity_phases"]
+
+        waiting_win = {
+            "id": "@1",
+            "index": "1",
+            "name": "wait",
+            "label": " 1:wait ▶ ",
+            "agent_count": 2,
+            "busy_activity_count": 2,
+            "synchronized": True,
+            "waiting": True,
+        }
+        normal_win = {
+            "id": "@2",
+            "index": "2",
+            "name": "busy",
+            "label": " 2:busy ",
+            "agent_count": 2,
+            "busy_activity_count": 1,
+            "synchronized": False,
+            "waiting": False,
+        }
+        non_waiting_copy = {**waiting_win, "waiting": False}
+
+        # window_width() and distribute_activity_phases() are unchanged by waiting.
+        for count_style in ("subscript", "plain", "off"):
+            self.assertEqual(
+                window_width(waiting_win, count_style),
+                window_width(non_waiting_copy, count_style),
+            )
+        self.assertEqual(
+            distribute_phases([waiting_win, normal_win]),
+            distribute_phases([non_waiting_copy, normal_win]),
+        )
+        # 3 total busy cells -> phases (0, 8) for @1 and (16,) for @2.
+        self.assertEqual(
+            distribute_phases([waiting_win, normal_win]),
+            {"@1": (0, 8), "@2": (16,)},
+        )
+
+        for active_id in ("@1", "@2"):
+            for scheme in ("dark", "light"):
+                for count_style in ("subscript", "plain"):
+                    with self.subTest(
+                        active_id=active_id,
+                        scheme=scheme,
+                        count_style=count_style,
+                    ):
+                        payload = {
+                            "width": 80,
+                            "left_width": 4,
+                            "right_width": 5,
+                            "active": active_id,
+                            "animation_tick": 0,
+                            "color_scheme": scheme,
+                            "pane_count_style": count_style,
+                            "pane_count_text_style": "fg=#f00000,bold",
+                            "pane_count_active_text_style": "fg=#103b49,nobold",
+                            "activity_palettes": TEST_ACTIVITY_PALETTES,
+                            "windows": [waiting_win, normal_win],
+                        }
+                        rendered = self.run_render(payload, 0)
+                        wait_seg, normal_seg = rendered.split("#[range=window|2]", 1)
+                        normal_seg = "#[range=window|2]" + normal_seg
+
+                        # Waiting window has zero sub-element style clashes.
+                        self.assertNotIn("#f00000", wait_seg)
+                        self.assertNotIn("#103b49", wait_seg)
+                        self.assertNotIn("#[push-default]", wait_seg)
+                        self.assertNotIn("#[fg=red]▶", wait_seg)
+                        # Uses DEFAULT_WAITING_ACTIVITY_PALETTES, not TEST_ACTIVITY_PALETTES.
+                        role = "active" if active_id == "@1" else "inactive"
+                        # Tick 0 with phases (0, 8) -> levels (0, 8).
+                        expected_glyphs = (
+                            f"#[fg=#{waiting_palettes[scheme][role][0]}]▓"
+                            f"#[fg=#{waiting_palettes[scheme][role][8]}]▓"
+                        )
+                        self.assertIn(expected_glyphs, wait_seg)
+                        self.assertNotIn(TEST_ACTIVITY_PALETTES[scheme][role][0], wait_seg)
+
+                        count_token = "₂" if count_style == "subscript" else "[2]"
+                        if active_id == "@1":
+                            self.assertIn(
+                                f"{expected_glyphs}#[fg=colour231]"
+                                f"1{count_token}:wait ▶ #[bg=default]#[default]#[norange]",
+                                wait_seg,
+                            )
+                        else:
+                            expected_fg = (
+                                "#[fg=colour224]"
+                                if scheme == "dark"
+                                else "#[fg=colour88]"
+                            )
+                            self.assertIn(
+                                f"{expected_glyphs}{expected_fg}"
+                                f"1{count_token}:wait ▶#[default] #[norange]",
+                                wait_seg,
+                            )
+                        # Sibling non-waiting window keeps its normal count style & palette.
+                        expected_sibling_style = (
+                            "fg=#103b49,nobold"
+                            if active_id == "@2"
+                            else "fg=#f00000,bold"
+                        )
+                        self.assertIn(expected_sibling_style, normal_seg)
+
+        # Logarithmic format depth <= 10 for waiting windows with client_theme +
+        # deferred animation_variable, both with live_active=False and live_active=True.
+        for live_active in (False, True):
+            with self.subTest(live_active=live_active):
+                rendered = self.run_render(
+                    {
+                        "width": 80,
+                        "left_width": 4,
+                        "right_width": 5,
+                        "active": "@1",
+                        "animation_variable": "TMUX_WINDOW_WRAP_ANIMATION_TICK",
+                        "client_theme": True,
+                        "live_active": live_active,
+                        "windows": [waiting_win],
+                    },
+                    0,
+                )
+                self.assertLessEqual(self.maximum_tmux_format_depth(rendered), 10)
+                if live_active:
+                    self.assertIn("#{==:#{window_id},@1},#[range=window|1]", rendered)
+                # Waiting window never references personal pane-count style options.
+                self.assertNotIn("@tmux-window-wrap-pane-count-", rendered)
+                self.assertNotIn("#[fg=red]▶", rendered)
+
+    def test_static_tick_with_color_scheme_option_dispatches_dark_and_light_activity_palettes(self):
+        namespace = runpy.run_path(str(SCRIPT))
+        waiting_palettes = namespace["DEFAULT_WAITING_ACTIVITY_PALETTES"]
+        scheme_options = (
+            (
+                {"client_theme": True},
+                "#{?client_theme,#{client_theme},#{@tmux-window-wrap-color-scheme}}",
+            ),
+            (
+                {"color_scheme_option": "@tmux-window-wrap-color-scheme"},
+                "#{@tmux-window-wrap-color-scheme}",
+            ),
+        )
+        for option_fields, scheme_ref in scheme_options:
+            for waiting in (True, False):
+                with self.subTest(option_fields=option_fields, waiting=waiting):
+                    palettes = waiting_palettes if waiting else TEST_ACTIVITY_PALETTES
+                    payload = {
+                        "width": 80,
+                        "left_width": 4,
+                        "right_width": 5,
+                        "active": "@1",
+                        "animation_tick": 0,
+                        "color_scheme": "light",
+                        "activity_palettes": TEST_ACTIVITY_PALETTES,
+                        **option_fields,
+                        "windows": [
+                            {
+                                "id": "@1",
+                                "index": "1",
+                                "name": "act",
+                                "label": " 1:act ",
+                                "busy_activity_count": 1,
+                                "waiting": waiting,
+                            },
+                            {
+                                "id": "@2",
+                                "index": "2",
+                                "name": "bg",
+                                "label": " 2:bg ",
+                                "busy_activity_count": 1,
+                                "waiting": waiting,
+                            },
+                            {
+                                "id": "@3",
+                                "index": "3",
+                                "name": "idle",
+                                "label": " 3:idle ",
+                                "busy_activity_count": 0,
+                                "waiting": waiting,
+                            },
+                        ],
+                    }
+                    rendered = self.run_render(payload, 0)
+                    # Two busy windows -> phases (0,) for @1 and (12,) for @2.
+                    expected_active = (
+                        "#{?#{==:" + scheme_ref + ",dark},"
+                        f"#[fg=#{palettes['dark']['active'][0]}]▓,"
+                        f"#[fg=#{palettes['light']['active'][0]}]▓}}"
+                    )
+                    expected_inactive = (
+                        "#{?#{==:" + scheme_ref + ",dark},"
+                        f"#[fg=#{palettes['dark']['inactive'][12]}]▓,"
+                        f"#[fg=#{palettes['light']['inactive'][12]}]▓}}"
+                    )
+                    self.assertIn(expected_active, rendered)
+                    self.assertIn(expected_inactive, rendered)
+                    # Window @3 has no busy panes; must not emit an empty conditional.
+                    self.assertNotIn(",dark},,}", rendered)
+                    if waiting:
+                        self.assertIn(
+                            expected_active + "#[fg=colour231]1:act ",
+                            rendered,
+                        )
+                        self.assertIn(
+                            expected_inactive
+                            + "#{?#{==:" + scheme_ref + ",dark},#[fg=colour224],#[fg=colour88]}2:bg#[default] #[norange]",
+                            rendered,
+                        )
+                    else:
+                        self.assertIn(expected_active + "#[fg=colour15]1:act ", rendered)
+                        self.assertIn(expected_inactive + "#[fg=colour7]2:bg", rendered)
+                    self.assertLessEqual(self.maximum_tmux_format_depth(rendered), 10)
+
 
 class AnimationLogTests(unittest.TestCase):
     def setUp(self):
@@ -4936,12 +5333,15 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.assertIn("#{T;=/#{status-right-length}:status-right}", first_row)
         self.assertEqual(second_row, "#[align=left]#{E:@tmux-window-wrap-row-1}")
         self.assertEqual(third_row, "#[align=left]#{E:@tmux-window-wrap-row-2}")
+        namespace = runpy.run_path(str(SCRIPT))
+        waiting_format = namespace["WAITING_WINDOW_FORMAT"]
         cache_keys = (
             "TMUX_WINDOW_WRAP_GENERATION=#{TMUX_WINDOW_WRAP_GENERATION}",
             "TMUX_WINDOW_WRAP_WINDOWS=#{W:",
             "#{q:window_name}_#{||:#{e|>=:#{n:#{s/0//:#{P:#{pane_synchronized}}}},2},#{&&:#{==:#{window_panes},1},#{pane_synchronized}}}",
             "#{P:#{&&:#{!=:#{@tmux-window-wrap-activity},},"
             "#{==:#{@tmux-window-wrap-activity},#{pane_current_command}}}}",
+            waiting_format,
             "TMUX_WINDOW_WRAP_CLIENTS=#{L:",
             "#{q:client_name}_#{client_width}",
             "TMUX_WINDOW_WRAP_ACTIVE=#{q:window_id}:#{window_index}",
@@ -4962,6 +5362,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         layout_key = self.tmux(
             "show-options", "-g", "-v", "@tmux-window-wrap-layout-key"
         ).stdout.strip()
+        self.assertIn(waiting_format, layout_key)
         self.assertIn("TMUX_WINDOW_WRAP_ACTIVE_DEPENDENT", layout_key)
         self.assertNotIn("#{m/r:^.+$,#{@tmux-window-wrap-activity}}", layout_key)
         self.assertEqual(
@@ -5108,6 +5509,347 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
                 break
             time.sleep(0.05)
         self.assertEqual(dep_clipped, "1")
+
+    def test_live_active_waiting_window_preserves_special_name_and_slot_fresh_regex(self):
+        namespace = runpy.run_path(str(SCRIPT))
+        waiting_palettes = namespace["DEFAULT_WAITING_ACTIVITY_PALETTES"]
+        name = "a,b}#{window_id}#[bg=red]'\"$HOME;set -g @oops 1"
+        self.tmux("rename-window", "-t", "wrap:1", name.replace("#{", "##{"))
+        self.assertEqual(
+            self.tmux("display-message", "-p", "-t", "wrap:1", "#{window_name}")
+            .stdout.strip(),
+            name,
+        )
+        win_id = self.tmux(
+            "display-message", "-p", "-t", "wrap:1", "#{window_id}",
+        ).stdout.strip()
+        pane_id = self.tmux(
+            "display-message", "-p", "-t", "wrap:1", "#{pane_id}",
+        ).stdout.strip()
+        self.tmux("split-window", "-d", "-t", "wrap:1", "sleep 120")
+        self.project_agent_panes("wrap:1")
+        self.tmux("set-window-option", "-t", "wrap:1", "synchronize-panes", "on")
+        self.tmux("set-option", "-p", "-t", pane_id, "@tmux-window-wrap-activity", "sleep")
+        self.tmux("set-option", "-p", "-t", pane_id, "@tmux-window-wrap-waiting", "sleep")
+        for option, style in (
+            ("light", "fg=#f00000,bold"),
+            ("dark", "fg=#4cd8f0,nobold"),
+            ("active", "fg=#654321,bold"),
+        ):
+            self.tmux(
+                "set-option", "-g", f"@tmux-window-wrap-pane-count-{option}-style",
+                style,
+            )
+        self.tmux("set-environment", "-gh", "TMUX_WINDOW_WRAP_ANIMATION_TICK", "0")
+        self.store_runtime_row(
+            0,
+            width=120,
+            extra_arguments=("--animation-variable", "TMUX_WINDOW_WRAP_ANIMATION_TICK"),
+        )
+        raw_row = self.tmux(
+            "show-options", "-qv", "-t", self.session_id, "@tmux-window-wrap-row-0",
+        ).stdout.rstrip("\n")
+        self.assertIn(f"#{{==:#{{window_id}},{win_id}}},#[range=window|1]", raw_row)
+        self.assertLessEqual(WindowWrapCliTests.maximum_tmux_format_depth(raw_row), 10)
+
+        # Verify compatibility with workstation's @aipane-status-slot-fresh regex.
+        workstation_text = (ROOT / "conf/tmux-workstation.conf").read_text(encoding="utf-8")
+        slot_match = re.search(
+            r"set -g @aipane-status-slot-fresh '([^']+)'", workstation_text
+        )
+        self.assertIsNotNone(slot_match)
+        self.tmux("set-option", "-g", "@aipane-status-slot-fresh", slot_match.group(1))
+        self.tmux(
+            "set-option", "-g", "status-format[0]",
+            "#{E:@tmux-window-wrap-row-0}",
+        )
+        fresh = self.tmux(
+            "display-message", "-p", "-t", "wrap:1", "#{E:@aipane-status-slot-fresh}",
+        ).stdout.strip()
+        self.assertEqual(fresh, "1")
+
+        escaped_literal = name.replace("#[", "##[")
+        for scheme in ("dark", "light"):
+            self.tmux("set-option", "-g", "@tmux-window-wrap-color-scheme", scheme)
+
+            # Active + waiting
+            self.tmux("select-window", "-t", "wrap:1")
+            active_row = self.tmux(
+                "display-message", "-p", "-t", self.session_id,
+                "#{E:@tmux-window-wrap-row-0}",
+            ).stdout
+            self.assertIn(
+                f"#[range=window|1]#[bg=red]#[fg=colour231]#[bold]"
+                f"#[fg=#{waiting_palettes[scheme]['active'][0]}]▓#[fg=colour231]"
+                f"1₂:{escaped_literal} ▶ #[bg=default]#[default]#[norange]",
+                active_row,
+            )
+            self.assertNotIn("#f00000", active_row)
+            self.assertNotIn("#654321", active_row)
+            self.assertNotIn("#[fg=red]▶", active_row)
+            self.assertNotIn("#{?", active_row)
+
+            # Inactive + waiting
+            self.tmux("select-window", "-t", "wrap:0")
+            inactive_row = self.tmux(
+                "display-message", "-p", "-t", self.session_id,
+                "#{E:@tmux-window-wrap-row-0}",
+            ).stdout
+            expected_bg_fg = (
+                "#[bg=colour52]#[fg=colour224]"
+                if scheme == "dark"
+                else "#[bg=colour224]#[fg=colour88]"
+            )
+            expected_fg = "#[fg=colour224]" if scheme == "dark" else "#[fg=colour88]"
+            self.assertIn(
+                f"#[range=window|1]{expected_bg_fg}"
+                f"#[fg=#{waiting_palettes[scheme]['inactive'][0]}]▓{expected_fg}"
+                f"1₂:{escaped_literal} ▶#[default] #[norange]",
+                inactive_row,
+            )
+            self.assertNotIn("#f00000", inactive_row)
+            self.assertNotIn("#4cd8f0", inactive_row)
+            self.assertNotIn("#[fg=red]▶", inactive_row)
+            self.assertNotIn("#{?", inactive_row)
+        self.assertEqual(self.tmux("show-options", "-gqv", "@oops").stdout, "")
+
+    def test_cached_waiting_selection_matches_direct_render_for_every_frame_and_scheme(self):
+        render = runpy.run_path(str(SCRIPT))["render"]
+        payload = {
+            "width": 80,
+            "left_width": 0,
+            "right_width": 0,
+            "active": "@1",
+            "activity_palettes": TEST_ACTIVITY_PALETTES,
+            "windows": [
+                {
+                    "id": "@0",
+                    "index": "0",
+                    "name": "busy",
+                    "label": " 0:busy ",
+                    "busy_activity_count": 1,
+                    "waiting": False,
+                },
+                {
+                    "id": "@1",
+                    "index": "1",
+                    "name": "wait",
+                    "label": " 1:wait ▶ ",
+                    "busy_activity_count": 2,
+                    "agent_count": 2,
+                    "synchronized": True,
+                    "waiting": True,
+                },
+            ],
+        }
+        cached = render(
+            {
+                **payload,
+                "live_active": True,
+                "client_theme": True,
+                "animation_option": "@tmux-window-wrap-animation-tick",
+            },
+            0,
+        )
+        self.tmux("set-option", "-t", self.session_id, "@cached-wait", cached)
+        for scheme in ("light", "dark"):
+            self.tmux("set-option", "-g", "@tmux-window-wrap-color-scheme", scheme)
+            for index in ("0", "1"):
+                self.tmux("select-window", "-t", f"wrap:{index}")
+                for tick in range(24):
+                    with self.subTest(scheme=scheme, index=index, tick=tick):
+                        self.tmux(
+                            "set-option",
+                            "-g",
+                            "@tmux-window-wrap-animation-tick",
+                            str(tick),
+                        )
+                        expanded = self.tmux(
+                            "display-message",
+                            "-p",
+                            "-t",
+                            self.session_id,
+                            "#{E:@cached-wait}",
+                        ).stdout.rstrip("\n")
+                        expected = render(
+                            {
+                                **payload,
+                                "active": f"@{index}",
+                                "color_scheme": scheme,
+                                "animation_tick": tick,
+                            },
+                            0,
+                        )
+                        self.assertEqual(expanded, expected)
+
+        # Also verify static-tick (no animation_variable) + client_theme + live_active
+        # resolves matching dark/light palettes for both waiting and normal windows.
+        static_cached = render(
+            {
+                **payload,
+                "live_active": True,
+                "client_theme": True,
+                "animation_tick": 3,
+            },
+            0,
+        )
+        self.tmux("set-option", "-t", self.session_id, "@cached-wait-static", static_cached)
+        for scheme in ("light", "dark"):
+            self.tmux("set-option", "-g", "@tmux-window-wrap-color-scheme", scheme)
+            for index in ("0", "1"):
+                self.tmux("select-window", "-t", f"wrap:{index}")
+                with self.subTest(static=True, scheme=scheme, index=index):
+                    expanded = self.tmux(
+                        "display-message",
+                        "-p",
+                        "-t",
+                        self.session_id,
+                        "#{E:@cached-wait-static}",
+                    ).stdout.rstrip("\n")
+                    expected = render(
+                        {
+                            **payload,
+                            "active": f"@{index}",
+                            "color_scheme": scheme,
+                            "animation_tick": 3,
+                        },
+                        0,
+                    )
+                    self.assertEqual(expanded, expected)
+
+    def test_runtime_waiting_qualification_matrix_and_layout_key(self):
+        namespace = runpy.run_path(str(SCRIPT))
+        load_payload = namespace["load_tmux_payload"]
+        waiting_palettes = namespace["DEFAULT_WAITING_ACTIVITY_PALETTES"]
+        arguments = namespace["argparse"].Namespace(
+            session_id=self.session_id,
+            socket_name=self.socket_name,
+            width=80,
+            left_width=4,
+            right_width=5,
+        )
+        self.source_window_wrap_config(animate=False)
+        pane_id = self.tmux(
+            "display-message", "-p", "-t", "wrap:1", "#{pane_id}",
+        ).stdout.strip()
+
+        def window_state():
+            payload = load_payload(arguments)
+            return next(w for w in payload["windows"] if w["index"] == "1")
+
+        def expanded_layout_key():
+            return self.tmux(
+                "display-message",
+                "-p",
+                "-t",
+                self.session_id,
+                "#{E:@tmux-window-wrap-layout-key}",
+            ).stdout.strip()
+
+        # Baseline: neither activity nor waiting set -> not red.
+        self.assertFalse(window_state()["waiting"])
+        self.assertNotIn("#[bg=red]", self.render_runtime(line=0, width=80))
+
+        # 1. Waiting-only transition on an already-busy pane (same generation
+        #    and active window) must invalidate @tmux-window-wrap-layout-key and
+        #    round-trip cleanly when ONLY @tmux-window-wrap-waiting is cleared.
+        self.tmux("set-option", "-p", "-t", pane_id, "@tmux-window-wrap-activity", "sleep")
+        state_busy = window_state()
+        self.assertFalse(state_busy["waiting"])
+        self.assertEqual(state_busy["busy_activity_count"], 1)
+        k_busy = expanded_layout_key()
+        rendered_busy = self.render_runtime(line=0, width=80, animation_tick=0)
+        self.assertEqual(rendered_busy.count("▓"), 1)
+        self.assertIn("#[bg=blue]", rendered_busy)
+        self.assertNotIn("#[bg=red]", rendered_busy)
+
+        # Set ONLY @tmux-window-wrap-waiting -> key changes, tab turns red, ▓ count unchanged.
+        self.tmux("set-option", "-p", "-t", pane_id, "@tmux-window-wrap-waiting", "sleep")
+        k_wait = expanded_layout_key()
+        self.assertNotEqual(k_wait, k_busy)
+        state_wait = window_state()
+        self.assertTrue(state_wait["waiting"])
+        self.assertEqual(state_wait["busy_activity_count"], 1)
+        rendered_active = self.render_runtime(line=0, width=80, animation_tick=0)
+        self.assertEqual(rendered_active.count("▓"), 1)
+        self.assertIn("#[range=window|1]#[bg=red]#[fg=colour231]#[bold]", rendered_active)
+        self.assertIn(f"#[fg=#{waiting_palettes['light']['active'][0]}]▓#[fg=colour231]", rendered_active)
+
+        # When another window is active, wrap:1 renders inactive soft red pill.
+        self.tmux("select-window", "-t", "wrap:0")
+        rendered_inactive = self.render_runtime(line=0, width=80, animation_tick=0)
+        self.assertIn(
+            f"#[range=window|1]#[bg=colour224]#[fg=colour88]"
+            f"#[fg=#{waiting_palettes['light']['inactive'][0]}]▓#[fg=colour88]1:手册#[default] #[norange]",
+            rendered_inactive,
+        )
+        self.tmux("select-window", "-t", "wrap:1")
+
+        # Clear ONLY @tmux-window-wrap-waiting -> key returns to k_busy, tab
+        # returns to non-red with busy ▓ intact.
+        self.tmux("set-option", "-p", "-u", "-t", pane_id, "@tmux-window-wrap-waiting")
+        self.assertEqual(expanded_layout_key(), k_busy)
+        state_restored = window_state()
+        self.assertFalse(state_restored["waiting"])
+        self.assertEqual(state_restored["busy_activity_count"], 1)
+        rendered_restored = self.render_runtime(line=0, width=80, animation_tick=0)
+        self.assertEqual(rendered_restored, rendered_busy)
+        self.assertEqual(rendered_restored.count("▓"), 1)
+        self.assertNotIn("#[bg=red]", rendered_restored)
+
+        # 2. Orphan waiting without activity -> NOT waiting, NOT red.
+        self.tmux("set-option", "-p", "-u", "-t", pane_id, "@tmux-window-wrap-activity")
+        self.tmux("set-option", "-p", "-t", pane_id, "@tmux-window-wrap-waiting", "sleep")
+        self.assertFalse(window_state()["waiting"])
+        rendered_orphan = self.render_runtime(line=0, width=80)
+        self.assertNotIn("#[bg=red]", rendered_orphan)
+        self.assertNotIn("#[bg=colour224]", rendered_orphan)
+        self.assertNotIn("#[bg=colour52]", rendered_orphan)
+
+        # 3. Mismatched command -> NOT waiting, NOT red.
+        self.tmux("set-option", "-p", "-t", pane_id, "@tmux-window-wrap-activity", "sleep")
+        self.tmux("set-option", "-p", "-t", pane_id, "@tmux-window-wrap-waiting", "codex")
+        self.assertFalse(window_state()["waiting"])
+        rendered_mismatch = self.render_runtime(line=0, width=80)
+        self.assertNotIn("#[bg=red]", rendered_mismatch)
+        self.assertIn("#[bg=blue]", rendered_mismatch)
+
+        self.tmux("set-option", "-p", "-t", pane_id, "@tmux-window-wrap-activity", "codex")
+        self.assertFalse(window_state()["waiting"])
+        self.assertNotIn("#[bg=red]", self.render_runtime(line=0, width=80))
+
+        # 4. pane_dead=1 with matching activity + waiting -> NOT waiting, NOT red.
+        self.tmux("set-option", "-w", "-t", "wrap:1", "remain-on-exit", "on")
+        self.tmux("set-option", "-p", "-t", pane_id, "@tmux-window-wrap-activity", "sleep")
+        self.tmux("set-option", "-p", "-t", pane_id, "@tmux-window-wrap-waiting", "sleep")
+        self.assertTrue(window_state()["waiting"])
+        pane_pid = int(
+            self.tmux("display-message", "-p", "-t", pane_id, "#{pane_pid}").stdout.strip()
+        )
+        os.kill(pane_pid, signal.SIGTERM)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if self.tmux("display-message", "-p", "-t", pane_id, "#{pane_dead}").stdout.strip() == "1":
+                break
+            time.sleep(0.01)
+        self.assertEqual(
+            self.tmux("display-message", "-p", "-t", pane_id, "#{pane_dead}").stdout.strip(),
+            "1",
+        )
+        self.assertFalse(window_state()["waiting"])
+        rendered_dead = self.render_runtime(line=0, width=80)
+        self.assertNotIn("#[bg=red]", rendered_dead)
+        self.assertNotIn("#[bg=colour224]", rendered_dead)
+
+        # 5. Adding a second live waiting pane in the same window qualifies it again.
+        live_pane = self.tmux(
+            "split-window", "-d", "-P", "-F", "#{pane_id}", "-t", "wrap:1", "sleep 120",
+        ).stdout.strip()
+        self.assertFalse(window_state()["waiting"])
+        self.tmux("set-option", "-p", "-t", live_pane, "@tmux-window-wrap-activity", "sleep")
+        self.tmux("set-option", "-p", "-t", live_pane, "@tmux-window-wrap-waiting", "sleep")
+        self.assertTrue(window_state()["waiting"])
+        self.assertIn("#[range=window|1]#[bg=red]#[fg=colour231]#[bold]", self.render_runtime(line=0, width=80))
 
 
 class PowerAndBackoffUnitTests(unittest.TestCase):

@@ -1040,6 +1040,140 @@ class AgentActivityIntegrationTests(unittest.TestCase):
             finally:
                 subprocess.run([*tmux, "kill-server"], check=False, capture_output=True, text=True, env=environment)
 
+    @unittest.skipUnless(shutil.which("cc"), "requires a C compiler")
+    def test_mcode_session_end_while_waiting_or_busy_wakes_once(self):
+        import shlex
+
+        socket_name = f"aipane-mcode-wake-test-{uuid.uuid4().hex}"
+        tmux_bin = shutil.which("tmux") or "tmux"
+        tmux = [tmux_bin, "-L", socket_name]
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            executable = tmp / "minimax-code"
+            subprocess.run(
+                ["cc", "-x", "c", "-o", str(executable), "-"],
+                input="#include <unistd.h>\nint main(void) {sleep(60); return 0;}\n",
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            tmux_log = tmp / "tmux.log"
+            tmux_wrapper = tmp / "tmux-wrap.sh"
+            tmux_wrapper.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >> {shlex.quote(str(tmux_log))}\n"
+                f"exec {shlex.quote(tmux_bin)} -L {shlex.quote(socket_name)} \"$@\"\n",
+                encoding="utf-8",
+            )
+            tmux_wrapper.chmod(0o755)
+            state_dir = tmp / "state"
+            registry = state_dir / "registry.jsonl"
+            environment = os.environ.copy()
+            environment.pop("TMUX", None)
+            environment.pop("TMUX_PANE", None)
+            try:
+                subprocess.run(
+                    [*tmux, "-f", "/dev/null", "new-session", "-d", str(executable)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                    env=environment,
+                )
+                deadline = time.monotonic() + 3.0
+                pane_id = ""
+                while time.monotonic() < deadline:
+                    info = subprocess.run(
+                        [*tmux, "display-message", "-p", "#{pane_id}\t#{pane_current_command}"],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        env=environment,
+                    ).stdout.strip().split("\t")
+                    if len(info) == 2 and info[1] == "minimax-code":
+                        pane_id = info[0]
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(pane_id, "minimax-code pane did not start")
+
+                hook_env = {
+                    **environment,
+                    "HOME": str(tmp),
+                    "AIPANE_STATE_DIR": str(state_dir),
+                    "AIPANE_REGISTRY": str(registry),
+                    "AIPANE_TMUX": shlex.quote(str(tmux_wrapper)),
+                    "TMUX_PANE": pane_id,
+                }
+                sid = "mvs_0123456789abcdef0123456789abcdef"
+
+                def run_hook(payload):
+                    proc = subprocess.run(
+                        [str(MCODE_ACTIVITY)],
+                        input=json.dumps(payload),
+                        check=False,
+                        capture_output=True,
+                        text=True,
+                        env=hook_env,
+                        timeout=5,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(proc.stdout, "")
+
+                def show_opt(name):
+                    return subprocess.run(
+                        [*tmux, "show-options", "-p", "-q", "-v", "-t", pane_id, name],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        env=environment,
+                    ).stdout.strip()
+
+                def wake_calls() -> int:
+                    if not tmux_log.exists():
+                        return 0
+                    return sum(
+                        1
+                        for line in tmux_log.read_text(encoding="utf-8").splitlines()
+                        if "set-environment -g TMUX_WINDOW_WRAP_GENERATION" in line
+                    )
+
+                # 1. SessionEnd while busy + waiting wakes exactly once.
+                run_hook({"hook_event_name": "SessionStart", "session_id": sid, "cwd": str(tmp)})
+                run_hook({"hook_event_name": "UserPromptSubmit", "session_id": sid, "turn_id": "t1", "cwd": str(tmp)})
+                run_hook({"hook_event_name": "PreToolUse", "tool_name": "ask_user", "session_id": sid, "turn_id": "t1"})
+                self.assertEqual(show_opt("@tmux-window-wrap-activity"), "minimax-code")
+                self.assertEqual(show_opt("@tmux-window-wrap-waiting"), "minimax-code")
+                tmux_log.write_text("", encoding="utf-8")
+
+                run_hook({"hook_event_name": "SessionEnd", "session_id": sid})
+                self.assertEqual(show_opt("@tmux-window-wrap-activity"), "")
+                self.assertEqual(show_opt("@tmux-window-wrap-waiting"), "")
+                self.assertEqual(show_opt("@tmux-window-wrap-activity-record"), "")
+                self.assertEqual(wake_calls(), 1)
+
+                # 2. SessionEnd while busy (not waiting) also wakes exactly once.
+                run_hook({"hook_event_name": "SessionStart", "session_id": sid, "cwd": str(tmp)})
+                run_hook({"hook_event_name": "UserPromptSubmit", "session_id": sid, "turn_id": "t2", "cwd": str(tmp)})
+                self.assertEqual(show_opt("@tmux-window-wrap-activity"), "minimax-code")
+                self.assertEqual(show_opt("@tmux-window-wrap-waiting"), "")
+                tmux_log.write_text("", encoding="utf-8")
+
+                run_hook({"hook_event_name": "SessionEnd", "session_id": sid})
+                self.assertEqual(show_opt("@tmux-window-wrap-activity"), "")
+                self.assertEqual(show_opt("@tmux-window-wrap-activity-record"), "")
+                self.assertEqual(wake_calls(), 1)
+
+                # 3. SessionEnd while idle (metadata-only) clears without waking.
+                run_hook({"hook_event_name": "SessionStart", "session_id": sid, "cwd": str(tmp)})
+                self.assertEqual(show_opt("@tmux-window-wrap-activity"), "")
+                tmux_log.write_text("", encoding="utf-8")
+
+                run_hook({"hook_event_name": "SessionEnd", "session_id": sid})
+                self.assertEqual(show_opt("@tmux-window-wrap-activity-record"), "")
+                self.assertEqual(show_opt("@tmux-window-wrap-activity-reporter"), "")
+                self.assertEqual(wake_calls(), 0)
+            finally:
+                subprocess.run([*tmux, "kill-server"], check=False, capture_output=True, text=True, env=environment)
+
     def test_claude_activity_bg_worker_touches_wake_file_without_touching_tmux(self):
         with tempfile.TemporaryDirectory() as raw_tmp:
             home = Path(raw_tmp) / "home"

@@ -28,6 +28,7 @@ if str(LIB_DIR) not in sys.path:
 
 from agent_activity_contract import (
     ACTIVITY_MARKER_OPTION,
+    ACTIVITY_WAITING_OPTION,
     PANE_AGENT_OPTION,
     ActivityError,
 )
@@ -38,6 +39,8 @@ WINDOW_SEPARATOR = "\x1f"
 MAX_STATUS_LINES = 3
 PANE_ACTIVITY_OPTION = ACTIVITY_MARKER_OPTION
 PANE_ACTIVITY_REFERENCE = "#{" + PANE_ACTIVITY_OPTION + "}"
+PANE_WAITING_OPTION = ACTIVITY_WAITING_OPTION
+PANE_WAITING_REFERENCE = "#{" + PANE_WAITING_OPTION + "}"
 MARKED_BUSY_PANE_FORMAT = (
     "#{&&:#{!=:"
     + PANE_ACTIVITY_REFERENCE
@@ -50,6 +53,16 @@ AGENT_PANES_FORMAT = (
     "#{P:#{&&:#{!:#{pane_dead}},#{==:#{" + PANE_AGENT_OPTION
     + "},#{pane_pid}:#{pane_current_command}}}}"
 )
+MARKED_WAITING_PANE_FORMAT = (
+    "#{?#{!=:"
+    + PANE_WAITING_REFERENCE
+    + ",},#{&&:#{!:#{pane_dead}},#{&&:#{==:"
+    + PANE_ACTIVITY_REFERENCE
+    + ",#{pane_current_command}},#{==:"
+    + PANE_WAITING_REFERENCE
+    + ",#{pane_current_command}}}},0}"
+)
+WAITING_WINDOW_FORMAT = "#{m:*1*,#{P:" + MARKED_WAITING_PANE_FORMAT + "}}"
 ACTIVITY_GLYPH = "▓"
 ACTIVITY_LEVEL_COUNT = 13
 ACTIVITY_LEVEL_SEQUENCE = (
@@ -226,6 +239,72 @@ DEFAULT_ACTIVITY_PALETTES = {
         ),
     },
 }
+DEFAULT_WAITING_ACTIVITY_PALETTES = {
+    "light": {
+        "inactive": (
+            "E6AEB4",
+            "DDA2A8",
+            "D4959D",
+            "CA8891",
+            "C17C85",
+            "B8707A",
+            "AF636E",
+            "A65662",
+            "9D4A57",
+            "943E4B",
+            "8A313F",
+            "812434",
+            "781828",
+        ),
+        "active": (
+            "944A5E",
+            "8C4659",
+            "844154",
+            "7C3C4E",
+            "753849",
+            "6D3444",
+            "652F3F",
+            "5D2A3A",
+            "552635",
+            "4E2230",
+            "461D2A",
+            "3E1825",
+            "361420",
+        ),
+    },
+    "dark": {
+        "inactive": (
+            "7D282C",
+            "873539",
+            "914246",
+            "9B5052",
+            "A55D5F",
+            "AF6A6C",
+            "B87779",
+            "C28486",
+            "CC9193",
+            "D69EA0",
+            "E0ACAC",
+            "EAB9B9",
+            "F4C6C6",
+        ),
+        "active": (
+            "9E2F34",
+            "952C31",
+            "8C2A2E",
+            "84272C",
+            "7B2429",
+            "722226",
+            "691F23",
+            "601C20",
+            "571A1D",
+            "4E171A",
+            "461418",
+            "3D1215",
+            "340F12",
+        ),
+    },
+}
 WINDOW_SYNC_FORMAT = (
     "#{||:#{e|>=:#{n:#{s/0//:#{P:#{pane_synchronized}}}},2},"
     "#{&&:#{==:#{window_panes},1},#{pane_synchronized}}}"
@@ -239,6 +318,7 @@ WINDOW_FORMAT = WINDOW_SEPARATOR.join(
         WINDOW_SYNC_FORMAT,
         BUSY_PANES_FORMAT,
         AGENT_PANES_FORMAT,
+        WAITING_WINDOW_FORMAT,
         "#{variation-selector-always-wide}",
         f"#{{w: #{{window_index}}:#{{window_name}}#{{?{WINDOW_SYNC_FORMAT}, ▶,}} }}",
     )
@@ -606,6 +686,19 @@ def layout_depends_on_active(payload):
     return len(all_lines) > MAX_STATUS_LINES - 1
 
 
+def _waiting_inactive_tokens(color_scheme, color_scheme_option):
+    if color_scheme_option:
+        scheme_reference = color_scheme_reference(color_scheme_option)
+        prefix = "#{?#{==:" + scheme_reference + ",dark},"
+        return (
+            prefix + "#[bg=colour52]#[fg=colour224],#[bg=colour224]#[fg=colour88]}",
+            prefix + "#[fg=colour224],#[fg=colour88]}",
+        )
+    if color_scheme == "dark":
+        return "#[bg=colour52]#[fg=colour224]", "#[fg=colour224]"
+    return "#[bg=colour224]#[fg=colour88]", "#[fg=colour88]"
+
+
 def render_window(
     window,
     active_id,
@@ -640,46 +733,94 @@ def render_window(
         )
     window_range = f"#[range=window|{window['index']}]"
     synchronized = window.get("synchronized", False)
+    waiting = bool(window.get("waiting", False))
     active = window["id"] == active_id
     palette_role = "active" if active else "inactive"
+    palettes = (
+        DEFAULT_WAITING_ACTIVITY_PALETTES if waiting else activity_palettes
+    )
     if animation_variable and color_scheme_option:
         pane_activity = activity_indicator_format(
             activity_phase_offsets,
             animation_variable,
             color_scheme_option,
-            activity_palettes["light"][palette_role],
-            activity_palettes["dark"][palette_role],
+            palettes["light"][palette_role],
+            palettes["dark"][palette_role],
         )
     elif animation_variable:
         pane_activity = animated_activity_indicator(
             activity_phase_offsets,
             animation_variable,
-            activity_palettes[color_scheme][palette_role],
+            palettes[color_scheme][palette_role],
         )
+    elif color_scheme_option:
+        light_indicator = activity_indicator(
+            activity_phase_offsets,
+            animation_tick,
+            palettes["light"][palette_role],
+        )
+        if light_indicator:
+            dark_indicator = activity_indicator(
+                activity_phase_offsets,
+                animation_tick,
+                palettes["dark"][palette_role],
+            )
+            scheme_reference = color_scheme_reference(color_scheme_option)
+            pane_activity = (
+                "#{?#{==:"
+                + scheme_reference
+                + ",dark},"
+                + dark_indicator
+                + ","
+                + light_indicator
+                + "}"
+            )
+        else:
+            pane_activity = ""
     else:
         pane_activity = activity_indicator(
             activity_phase_offsets,
             animation_tick,
-            activity_palettes[color_scheme][palette_role],
+            palettes[color_scheme][palette_role],
+        )
+    waiting_inactive_style = ""
+    waiting_inactive_fg = ""
+    if waiting and not active:
+        waiting_inactive_style, waiting_inactive_fg = _waiting_inactive_tokens(
+            color_scheme,
+            color_scheme_option,
         )
     if pane_activity:
-        name_colour = "colour15" if active else "colour7"
-        pane_activity += f"#[fg={name_colour}]"
+        if waiting:
+            pane_activity += "#[fg=colour231]" if active else waiting_inactive_fg
+        else:
+            name_colour = "colour15" if active else "colour7"
+            pane_activity += f"#[fg={name_colour}]"
     escaped_name = window["name"].replace("#", "##")
     count_label = agent_count_annotation(window, pane_count_style)
-    count_text_style = (
-        pane_count_active_text_style
-        if active and pane_count_active_text_style
-        else pane_count_text_style
-    )
-    if count_label and count_text_style:
-        count_label = (
-            f"#[push-default]#[{count_text_style}]{count_label}"
-            "#[default]#[pop-default]"
+    if not waiting:
+        count_text_style = (
+            pane_count_active_text_style
+            if active and pane_count_active_text_style
+            else pane_count_text_style
         )
+        if count_label and count_text_style:
+            count_label = (
+                f"#[push-default]#[{count_text_style}]{count_label}"
+                "#[default]#[pop-default]"
+            )
     index_label = f"{window['index']}{count_label}"
     if active:
         inner_padding = "" if pane_activity else " "
+        if waiting:
+            rendered = (
+                f"{window_range}#[bg=red]#[fg=colour231]#[bold]"
+                f"{inner_padding}{pane_activity}"
+                f"{index_label}:{escaped_name} "
+            )
+            if synchronized:
+                rendered += "▶ "
+            return rendered + "#[bg=default]#[default]#[norange]"
         rendered = (
             f"{window_range}#[fg=blue]#[bg=blue]"
             f"#[fg=colour15]#[bold]"
@@ -691,6 +832,14 @@ def render_window(
         return rendered + "#[bg=default]#[fg=blue]#[default]#[norange]"
 
     leading_padding = "" if pane_activity else " "
+    if waiting:
+        rendered = (
+            f"{window_range}{leading_padding}{waiting_inactive_style}"
+            f"{pane_activity}{index_label}:{escaped_name}"
+        )
+        if synchronized:
+            rendered += " ▶"
+        return rendered + "#[default] #[norange]"
     rendered = (
         f"{window_range}{leading_padding}#[fg=colour7]{pane_activity}"
         f"{index_label}:{escaped_name}"
@@ -2588,9 +2737,10 @@ def load_tmux_payload(arguments):
             synchronized,
             pane_activity_flags,
             agent_flags,
+            waiting_flag,
             variation_selector_always_wide,
             label_width,
-        ) = record.split(WINDOW_SEPARATOR, 8)
+        ) = record.split(WINDOW_SEPARATOR, 9)
         is_synchronized = synchronized == "1"
         label = f" {index}:{name}"
         if is_synchronized:
@@ -2609,6 +2759,7 @@ def load_tmux_payload(arguments):
                 "synchronized": is_synchronized,
                 "agent_count": agent_flags.count("1"),
                 "busy_activity_count": pane_activity_flags.count("1"),
+                "waiting": waiting_flag == "1",
             }
         )
         if active == "1":

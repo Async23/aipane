@@ -101,8 +101,8 @@ def main() -> int:
                 or (is_mcode_command(pane.current_command) and same_or_unknown_sid)
                 or (pane.current_command == "node" and not pane.record)
             )
-            if owns_pane and activity.clear(ctx.pane_id):
-                activity._wake_best_effort()
+            if owns_pane:
+                activity.clear(ctx.pane_id)
             return 0
 
         existing_sid = ""

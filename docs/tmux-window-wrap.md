@@ -138,6 +138,23 @@ The session picker displays `? Needs input` and `* Running`. Across sessions,
 it lists waiting panes first, then running panes, then the remaining live
 sessions. Within each group it prefers the current window.
 
+In the status window list, any window containing at least one live (`!pane_dead`)
+pane whose `@tmux-window-wrap-activity` and `@tmux-window-wrap-waiting` both
+match `#{pane_current_command}` highlights its tab in red without changing
+column width or wrapping. An active waiting window uses a solid red tab
+(`bg=red`, `fg=colour231`, bold) across its slot; an inactive waiting window
+uses a theme-aware soft red pill (`bg=colour52`/`fg=colour224` on dark themes,
+`bg=colour224`/`fg=colour88` on light themes, resolved per client when
+`--client-theme` is active) while keeping outer spacing outside the pill so
+adjacent waiting tabs stay visually separated. On waiting tabs, agent-count
+annotations and the sync indicator (`▶`) skip custom count styles and red-arrow
+overrides so they inherit the waiting foreground and weight. Waiting panes
+continue counting as busy (`▓`) with unchanged global phase distribution, and
+their breathing cells switch to built-in 13-level red palettes (no extra tmux
+options). Both `@tmux-window-wrap-layout-key` and `@tmux-window-wrap-render-job`
+include the per-window waiting flag, and attached-pane waiting transitions wake
+the status cache during activity reconciliation so tabs update immediately.
+
 ## Pane identity indicators
 
 Beside the activity badge, each live agent pane shows a compact pure-ASCII
