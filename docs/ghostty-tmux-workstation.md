@@ -173,6 +173,25 @@ customize idle border colours via `@aipane-pane-border-idle` and
 `@aipane-pane-border-active-idle` and include all picker status pills via
 `#{E:@aipane-status-pills}`.
 
+### Open AI replies in a Markdown viewer
+
+Use `Cmd+Opt+O` (`prefix O`) to export the active pane's latest AI assistant
+reply to a cached Markdown file and open it in an external viewer, or
+`Cmd+Opt+Shift+O` (`prefix R`) to export and open the full session conversation.
+Both shortcuts delegate to `aipane-sessions open` (`--mode last` /
+`--mode session`), and the same actions are available on any pane—without
+changing focus—from the pane top bar right-click menu (**Open Last Reply** /
+**Open Full Session**).
+
+By default `@aipane-markdown-app` is empty (`''`), so `aipane-sessions open`
+falls back to `AIPANE_MARKDOWN_APP` or the OS default `.md` handler. To pin a
+specific Markdown viewer (such as Typora or Visual Studio Code), set it in your
+personal `~/.tmux.conf` (before or after sourcing `tmux-workstation.conf`):
+
+```tmux
+set -g @aipane-markdown-app 'Typora'
+```
+
 ### Repeated-digit window jump
 
 The workstation sets window `base-index` to `1`. `Cmd+1…9` on the main number

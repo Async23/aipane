@@ -49,6 +49,8 @@ class GhosttyFragmentTests(unittest.TestCase):
         self.assertIn("keybind = super+alt+p=text:\\x00Q", text)
         self.assertIn("keybind = super+alt+y=text:\\x00y", text)
         self.assertIn("keybind = super+alt+shift+y=text:\\x00Y", text)
+        self.assertIn("keybind = super+alt+o=text:\\x00O", text)
+        self.assertIn("keybind = super+alt+shift+o=text:\\x00R", text)
         self.assertIn("keybind = super+alt+w=unbind", text)
         self.assertIn("keybind = super+alt+w=text:\\x00X", text)
         self.assertIn("keybind = cmd+t=text:\\x00c", text)
@@ -859,13 +861,18 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
         self.assertIn('if-shell \'test -x "$HOME/.local/bin/tmux-session-picker"\'', text)
         self.assertIn("tmux-session-picker", text)
         self.assertIn("AIPANE_PICKER_ORIGIN_PANE=#{pane_id}", text)
+        self.assertIn("set -goq @aipane-markdown-app ''", text)
         self.assertIn("bind y run-shell", text)
+        self.assertIn("bind O run-shell", text)
+        self.assertIn("bind R run-shell", text)
         self.assertIn("bind -n DoubleClick1Status", text)
         self.assertIn("unbind -n MouseDown1Border", text)
         self.assertIn("bind -n DoubleClick1Border resize-pane -Z -t =", text)
         self.assertIn("bind -n MouseDown3Border display-menu", text)
         self.assertIn("bind -n M-MouseDown3Border display-menu", text)
         self.assertIn("unbind A", text)
+        self.assertNotIn("unbind O", text)
+        self.assertNotIn("Typora", text)
         self.assertNotIn("bind A display-popup", text)
         self.assertIn("bind , {", text)
         self.assertIn("run-shell -C 'display-popup", text)
@@ -1000,6 +1007,31 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                     r"prefix\s+y\s+.*AIPANE_CLOSE_PICK_.*tmux-close-pick.*cancel --quiet --expected.*aipane-sessions.*yank"
                 ),
             )
+            self.assertRegex(
+                keys,
+                re.compile(
+                    r"prefix\s+O\s+.*AIPANE_CLOSE_PICK_.*tmux-close-pick.*cancel --quiet --expected"
+                    r".*AIPANE_SESSION_PICK_.*tmux-session-pick.*cancel --quiet"
+                    r".*AIPANE_SYNC_PICK_.*tmux-pane-sync.*cancel --quiet"
+                    r".*aipane-sessions.*open --mode last --app=.* -- "
+                ),
+            )
+            self.assertRegex(
+                keys,
+                re.compile(
+                    r"prefix\s+R\s+.*AIPANE_CLOSE_PICK_.*tmux-close-pick.*cancel --quiet --expected"
+                    r".*AIPANE_SESSION_PICK_.*tmux-session-pick.*cancel --quiet"
+                    r".*AIPANE_SYNC_PICK_.*tmux-pane-sync.*cancel --quiet"
+                    r".*aipane-sessions.*open --mode session --app=.* -- "
+                ),
+            )
+            markdown_app = subprocess.run(
+                ["tmux", "-L", socket, "show-options", "-gqv", "@aipane-markdown-app"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            self.assertEqual(markdown_app, "")
             self.assertRegex(
                 keys,
                 re.compile(
@@ -1255,8 +1287,8 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                 (r"M-S-L", r"resize-pane -R 2"),
                 (r"DoubleClick1Border", r"resize-pane -Z -t ="),
                 (r"DoubleClick1Status", r".*resize-pane -Z -t =.*"),
-                (r"MouseDown3Border", r"display-menu.*Copy Session Ref.*Copy Raw Session ID"),
-                (r"M-MouseDown3Border", r"display-menu.*Copy Session Ref.*Copy Raw Session ID"),
+                (r"MouseDown3Border", r"display-menu.*Copy Session Ref.*Copy Raw Session ID.*Open Last Reply.*Open Full Session"),
+                (r"M-MouseDown3Border", r"display-menu.*Copy Session Ref.*Copy Raw Session ID.*Open Last Reply.*Open Full Session"),
             ):
                 self.assertRegex(
                     root_keys,
@@ -3372,6 +3404,271 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                     pass
             tmux("kill-server", check=False)
 
+    def test_markdown_reader_shortcuts_and_border_menu_wiring_live(self):
+        socket = f"ws-md-open-{os.getpid()}-{id(self)}"
+        child_pid = None
+        master_fd = None
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            fake_home = tmp / "home"
+            bin_dir = fake_home / ".local" / "bin"
+            bin_dir.mkdir(parents=True)
+            log_file = tmp / "calls.jsonl"
+
+            def install_logger(name: str, extra: str = "") -> Path:
+                script = bin_dir / name
+                script.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import json, sys\n"
+                    f"{extra}"
+                    f"with open({str(log_file)!r}, 'a', encoding='utf-8') as fh:\n"
+                    f"    fh.write(json.dumps({{'bin': {name!r}, 'argv': sys.argv[1:]}}) + '\\n')\n",
+                    encoding="utf-8",
+                )
+                script.chmod(0o755)
+                return script
+
+            install_logger("tmux-close-pick", extra="import time; time.sleep(0.03)\n")
+            install_logger("tmux-session-pick", extra="import time; time.sleep(0.02)\n")
+            install_logger("tmux-pane-sync", extra="import time; time.sleep(0.02)\n")
+            install_logger("aipane-sessions")
+
+            environment = os.environ.copy()
+            environment.pop("TMUX", None)
+            environment.pop("TMUX_PANE", None)
+            environment["TERM"] = "xterm-256color"
+            environment["HOME"] = str(fake_home)
+
+            def tmux(*args: str, check: bool = True):
+                return subprocess.run(
+                    ["tmux", "-L", socket, *args],
+                    check=check,
+                    capture_output=True,
+                    text=True,
+                    env=environment,
+                )
+
+            def drain_pty() -> None:
+                if master_fd is None:
+                    return
+                while True:
+                    try:
+                        if not os.read(master_fd, 65536):
+                            break
+                    except BlockingIOError:
+                        break
+
+            def read_calls() -> list[dict]:
+                if not log_file.exists():
+                    return []
+                return [
+                    json.loads(line)
+                    for line in log_file.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+
+            def clear_calls() -> None:
+                if log_file.exists():
+                    log_file.unlink()
+
+            def wait_until(predicate, timeout: float = 3.0) -> bool:
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    drain_pty()
+                    if predicate():
+                        return True
+                    time.sleep(0.02)
+                return predicate()
+
+            try:
+                tmux(
+                    "-f", "/dev/null", "new-session", "-d", "-s", "md",
+                    "-x", "100", "-y", "30", "sleep 120",
+                )
+                # Pre-existing @aipane-markdown-app must be preserved by `set -goq`.
+                tmux("set-option", "-g", "@aipane-markdown-app", "PreConfigured")
+                tmux("source-file", str(TMUX_WS))
+                self.assertEqual(
+                    tmux("show-options", "-gqv", "@aipane-markdown-app").stdout.strip(),
+                    "PreConfigured",
+                )
+
+                w1 = tmux("display-message", "-p", "-t", "md", "#{window_id}").stdout.strip()
+                s1_id = tmux("display-message", "-p", "-t", "md", "#{session_id}").stdout.strip()
+                p1 = tmux("display-message", "-p", "-t", w1, "#{pane_id}").stdout.strip()
+                p2 = tmux(
+                    "split-window", "-h", "-P", "-F", "#{pane_id}",
+                    "-t", p1, "sleep 120",
+                ).stdout.strip()
+                tmux("select-pane", "-t", p1)
+                p2_left = int(tmux("display-message", "-p", "-t", p2, "#{pane_left}").stdout.strip())
+                x_p2 = p2_left + 4
+
+                child_pid, master_fd = pty.fork()
+                if child_pid == 0:
+                    termios.tcsetwinsize(0, (30, 100))
+                    os.execvpe(
+                        "tmux",
+                        ["tmux", "-L", socket, "attach-session", "-t", "md"],
+                        environment,
+                    )
+                os.set_blocking(master_fd, False)
+
+                client_info = ""
+                for _ in range(100):
+                    client_info = tmux(
+                        "list-clients", "-F", "#{client_pid} #{client_name}"
+                    ).stdout.strip()
+                    if client_info:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(client_info, "tmux client did not attach")
+                client_pid, client_name = client_info.splitlines()[0].split(" ", 1)
+                time.sleep(0.1)
+                drain_pty()
+
+                expected_close = f"{w1}|tok4242|{s1_id}"
+                app_cases = [
+                    "",
+                    "Typora",
+                    "Visual Studio Code",
+                    "-DashApp",
+                    "App's \"Name\" $HOME",
+                ]
+
+                # 1. prefix O (Cmd+Opt+O -> \x00O) and prefix R (Cmd+Opt+Shift+O -> \x00R)
+                #    cancel active close-pick / session-pick / sync-pick and pass exact
+                #    --mode and --app=<val> -- <pane_id> tokens.
+                for key_bytes, mode in ((b"\x00O", "last"), (b"\x00R", "session")):
+                    for app_val in app_cases:
+                        tmux("set-option", "-g", "@aipane-markdown-app", app_val)
+                        tmux("set-environment", "-gh", f"AIPANE_CLOSE_PICK_{client_pid}", expected_close)
+                        clear_calls()
+                        os.write(master_fd, key_bytes)
+                        self.assertTrue(
+                            wait_until(lambda: len(read_calls()) >= 2),
+                            f"binding {key_bytes!r} (app={app_val!r}) with close-pick failed: {read_calls()}",
+                        )
+                        self.assertEqual(
+                            read_calls(),
+                            [
+                                {
+                                    "bin": "tmux-close-pick",
+                                    "argv": [
+                                        "cancel", "--quiet", "--expected", expected_close,
+                                        client_pid, client_name,
+                                    ],
+                                },
+                                {
+                                    "bin": "aipane-sessions",
+                                    "argv": ["open", "--mode", mode, f"--app={app_val}", "--", p1],
+                                },
+                            ],
+                        )
+
+                        tmux("set-environment", "-gu", f"AIPANE_CLOSE_PICK_{client_pid}")
+                        clear_calls()
+                        os.write(master_fd, key_bytes)
+                        self.assertTrue(
+                            wait_until(lambda: len(read_calls()) >= 1),
+                            f"binding {key_bytes!r} (app={app_val!r}) without close-pick failed: {read_calls()}",
+                        )
+                        time.sleep(0.08)
+                        self.assertEqual(
+                            read_calls(),
+                            [
+                                {
+                                    "bin": "aipane-sessions",
+                                    "argv": ["open", "--mode", mode, f"--app={app_val}", "--", p1],
+                                }
+                            ],
+                        )
+
+                    # Active session-pick and sync-pick overlays are also cancelled quietly.
+                    tmux("set-option", "-g", "@aipane-markdown-app", "Typora")
+                    for env_name, helper_bin in (
+                        (f"AIPANE_SESSION_PICK_{client_pid}", "tmux-session-pick"),
+                        (f"AIPANE_SYNC_PICK_{client_pid}", "tmux-pane-sync"),
+                    ):
+                        tmux("set-environment", "-gh", env_name, w1)
+                        clear_calls()
+                        os.write(master_fd, key_bytes)
+                        self.assertTrue(
+                            wait_until(lambda: len(read_calls()) >= 2),
+                            f"binding {key_bytes!r} with {env_name} failed: {read_calls()}",
+                        )
+                        self.assertEqual(
+                            read_calls(),
+                            [
+                                {
+                                    "bin": helper_bin,
+                                    "argv": ["cancel", "--quiet", client_pid, client_name],
+                                },
+                                {
+                                    "bin": "aipane-sessions",
+                                    "argv": ["open", "--mode", mode, "--app=Typora", "--", p1],
+                                },
+                            ],
+                        )
+                        tmux("set-environment", "-gu", env_name)
+
+                # 2. MouseDown3Border (button 2) and M-MouseDown3Border (button 10)
+                #    on inactive p2 open last reply ('o') / full session ('O') targeting p2
+                #    without stealing focus from p1, preserving exact --app=<val> quoting.
+                menu_cases = [
+                    (2, b"o", "last", ""),
+                    (2, b"O", "session", "Typora"),
+                    (2, b"o", "last", "-DashApp"),
+                    (10, b"o", "last", "Visual Studio Code"),
+                    (10, b"O", "session", "App's \"Name\" $HOME"),
+                ]
+                for button, menu_key, mode, app_val in menu_cases:
+                    tmux("set-option", "-g", "@aipane-markdown-app", app_val)
+                    clear_calls()
+                    # Separate right-clicks so tmux does not treat them as DoubleClick3.
+                    time.sleep(0.35)
+                    os.write(
+                        master_fd,
+                        f"\x1b[<{button};{x_p2};1M\x1b[<{button};{x_p2};1m".encode(),
+                    )
+                    time.sleep(0.15)
+                    os.write(master_fd, menu_key)
+                    self.assertTrue(
+                        wait_until(lambda: len(read_calls()) >= 1),
+                        f"border menu button={button} key={menu_key!r} app={app_val!r} did not invoke aipane-sessions: {read_calls()}",
+                    )
+                    self.assertEqual(
+                        read_calls(),
+                        [
+                            {
+                                "bin": "aipane-sessions",
+                                "argv": ["open", "--mode", mode, f"--app={app_val}", "--", p2],
+                            }
+                        ],
+                    )
+                    self.assertEqual(
+                        tmux("display-message", "-p", "-t", w1, "#{pane_id}").stdout.strip(),
+                        p1,
+                        "border right-click Markdown open stole focus from active pane",
+                    )
+            finally:
+                if master_fd is not None:
+                    os.close(master_fd)
+                if child_pid is not None:
+                    try:
+                        os.kill(child_pid, signal.SIGHUP)
+                    except ProcessLookupError:
+                        pass
+                    for _ in range(50):
+                        if os.waitpid(child_pid, os.WNOHANG)[0]:
+                            break
+                        time.sleep(0.02)
+                    else:
+                        os.kill(child_pid, signal.SIGKILL)
+                        os.waitpid(child_pid, 0)
+                tmux("kill-server", check=False)
+
 
 class RenameWindowPopupTests(unittest.TestCase):
     def setUp(self):
@@ -3845,6 +4142,13 @@ class DocsPointerTests(unittest.TestCase):
         self.assertIn("tmux-close-pick", README_CN.read_text(encoding="utf-8"))
         self.assertIn("`Cmd+Opt+P`", doc)
         self.assertIn("`Cmd+Opt+W`", doc)
+        self.assertIn("`Cmd+Opt+O`", doc)
+        self.assertIn("`Cmd+Opt+Shift+O`", doc)
+        self.assertIn("@aipane-markdown-app", doc)
+        self.assertIn("Cmd+Opt+O", README.read_text(encoding="utf-8"))
+        self.assertIn("Cmd+Opt+Shift+O", README.read_text(encoding="utf-8"))
+        self.assertIn("Cmd+Opt+O", README_CN.read_text(encoding="utf-8"))
+        self.assertIn("Cmd+Opt+Shift+O", README_CN.read_text(encoding="utf-8"))
 
         cheatsheet = CHEATSHEET.read_text(encoding="utf-8")
         self.assertIn("| `Cmd+S` | prefix only |", cheatsheet)
@@ -3852,6 +4156,11 @@ class DocsPointerTests(unittest.TestCase):
         self.assertIn("| `Cmd+Opt+P` | interactive session & pane picker popup", cheatsheet)
         self.assertIn("| `Cmd+Opt+Y` | copy current pane's AI session ref (`<agent>:<id>`) to clipboard |", cheatsheet)
         self.assertIn("| `Cmd+Opt+Shift+Y` | in-place spatial multi-pane AI session copy pick", cheatsheet)
+        self.assertIn("| `Cmd+Opt+O` | open current pane's last AI reply in a Markdown viewer", cheatsheet)
+        self.assertIn("| `Cmd+Opt+Shift+O` | open current pane's full AI session in a Markdown viewer", cheatsheet)
+        self.assertIn("| `prefix O` / `Cmd+Opt+O` | open current pane's last AI reply in a Markdown viewer |", cheatsheet)
+        self.assertIn("| `prefix R` / `Cmd+Opt+Shift+O` | open current pane's full AI session in a Markdown viewer |", cheatsheet)
+        self.assertIn("@aipane-markdown-app", cheatsheet)
         self.assertIn("| `Cmd+Opt+W` | in-place spatial multi-pane close pick", cheatsheet)
         self.assertIn("| `Cmd+I` | centered popup rename window |", cheatsheet)
         self.assertIn("| `Cmd+B` | toggle tmux statusline |", cheatsheet)

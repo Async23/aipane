@@ -80,7 +80,7 @@ Add `Cmd` key chords, per-pane input broadcast, multi-line wrapped window tabs w
 | Command / surface | Description |
 |---|---|
 | `ai [--new\|-n] [--layout\|-l <layout>] <tools_string> [tool_args...]` | Launch one AI CLI directly or orchestrate multiple CLIs in tmux panes |
-| `aipane-sessions <list\|find\|read\|yank>` | Query, search, export, or copy local sessions across 8 AI CLIs with zero background indexers |
+| `aipane-sessions <list\|find\|read\|yank\|open>` | Query, search, export, copy, or open local sessions across 8 AI CLIs with zero background indexers |
 | `killmcp [options]` | Clean up stale detached/orphaned MCP helper processes |
 | `killrod [options]` | Force-clean matching Rod/Leakless browser processes and Playwright `chrome-headless-shell` processes |
 | Optional Ghostty + tmux workstation | Cmd↔tmux key bridge, per-pane broadcast, multi-line window list, `Cmd+Opt+P` session picker (not loaded by `init.zsh`) |
@@ -187,7 +187,7 @@ Terminal shell tuned for many AI CLI panes. **Not** loaded by `init.zsh`. Person
 
 | Piece | What it does |
 |-------|----------------|
-| Ghostty Cmd bridge | `Cmd+S` prefix; one-shot `Cmd+T/W/D/[]/…`; `Cmd+I` renames in a centered popup; `Cmd+Opt+P` opens session & pane picker; `Cmd+Opt+Y` copies current pane's AI session ref (`<agent>:<id>`); `Cmd+Opt+Shift+Y` enters in-place multi-pane session copy pick; `Cmd+Opt+W` enters in-place multi-pane close pick |
+| Ghostty Cmd bridge | `Cmd+S` prefix; one-shot `Cmd+T/W/D/[]/…`; `Cmd+I` renames in a centered popup; `Cmd+Opt+P` opens session & pane picker; `Cmd+Opt+Y` copies current pane's AI session ref (`<agent>:<id>`); `Cmd+Opt+Shift+Y` enters in-place multi-pane session copy pick; `Cmd+Opt+O` / `Cmd+Opt+Shift+O` opens the last AI reply / full session in a Markdown viewer; `Cmd+Opt+W` enters in-place multi-pane close pick |
 | Shift+Enter | Newline for Codex/other CLIs under tmux (`→` Ctrl+J) |
 | tmux workstation | repeated-digit window jump, zoom-aware nav, per-pane broadcast + numeric sync-pick, pane top bar, 256-colour palette (`prefix P`), vi copy-mode |
 | window-wrap | status window labels wrap up to 3 lines with subscript agent count & activity pulse |
@@ -238,7 +238,7 @@ If Ghostty is already running, reload config with **Cmd+Shift+,** (`reload_confi
 | `bin/tmux-status-autohide` | global persisted statusline toggle & optional auto-hide state machine (`@aipane-status-auto-hide`) |
 | `bin/tmux-window-wrap` | renderer CLI |
 | `bin/aipane-activity` | Agent Activity CLI |
-| `bin/aipane-sessions` | zero-index local session lookup, search, and export CLI (`list` / `find` / `read` / `yank`) |
+| `bin/aipane-sessions` | zero-index local session lookup, search, export, and Markdown reader CLI (`list` / `find` / `read` / `yank` / `open`) |
 | `skills/aipane-sessions/SKILL.md` | Agent Skill wrapper for `aipane-sessions` |
 | `bin/ai-restart` | confirm and seal an exact in-place AI pane restart plan |
 | `bin/aipane-restore-executor` | exclusively execute, verify, retry, and persist recovery |

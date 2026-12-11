@@ -1,0 +1,1838 @@
+"""Unit tests for `aipane-sessions open` Markdown reader export in lib/agent_sessions.py."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "lib"))
+
+import agent_sessions as mod  # noqa: E402
+import live_sessions  # noqa: E402
+
+
+def write_jsonl(path: Path, records: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def write_zstd_jsonl(path: Path, records: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records).encode("utf-8")
+    proc = subprocess.run(
+        [mod.zstd_binary(), "-q", "-o", str(path)],
+        input=raw,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.decode("utf-8", errors="replace"))
+
+
+def make_pane(
+    *,
+    pane_id: str = "%329",
+    coord: str = "0:2.1",
+    current_command: str = "codex",
+    agent: str = "codex",
+    agent_alias: str | None = None,
+    session_id: str = "11111111-1111-4111-8111-111111111111",
+    title: str = "Inspect reader flow",
+    active_path: str = "",
+    storage_root: str = "",
+    activity: str = "idle",
+    cwd: str = "/tmp/project",
+) -> live_sessions.LivePaneSession:
+    alias = (
+        agent_alias
+        if agent_alias is not None
+        else live_sessions.DISPLAY_AGENT.get(agent, agent)
+    )
+    return live_sessions.LivePaneSession(
+        pane_id=pane_id,
+        coord=coord,
+        session_name="0",
+        window_id="@2",
+        window_index="2",
+        window_name="work",
+        pane_index="1",
+        pane_active=True,
+        window_active=True,
+        current_command=current_command,
+        cwd=cwd,
+        pane_tty="/dev/ttys001",
+        pane_title=title,
+        agent=agent,
+        agent_alias=alias,
+        session_id=session_id,
+        title=title,
+        authority="runtime",
+        is_self=True,
+        active_path=active_path,
+        storage_root=storage_root,
+        activity=activity,
+    )
+
+
+class SessionReaderTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="aipane-reader-test-")
+        self.home = Path(self.tmp.name)
+        self.out_dir = self.home / "reader-out"
+        self.now = 1796980000.0
+        self._env_patch: dict[str, str | None] = {}
+        for k in (
+            "CODEX_HOME",
+            "CLAUDE_CONFIG_DIR",
+            "GEMINI_HOME",
+            "DSH_HOME",
+            "DSH_SESSION_ROOT",
+            "DSH_TUI_SESSION_ROOT",
+            "GROK_HOME",
+            "PI_CODING_AGENT_DIR",
+            "PI_CODING_AGENT_SESSION_DIR",
+            "KIMI_HOME",
+            "KIMI_CODE_HOME",
+            "MINIMAX_DATA_DIR",
+            "MAVIS_DATA_DIR",
+            "AIPANE_MARKDOWN_APP",
+            "AIPANE_READER_DIR",
+            "XDG_CACHE_HOME",
+            "TMUX_PANE",
+        ):
+            self._env_patch[k] = os.environ.pop(k, None)
+
+    def tearDown(self) -> None:
+        for k, v in self._env_patch.items():
+            if v is not None:
+                os.environ[k] = v
+            else:
+                os.environ.pop(k, None)
+        self.tmp.cleanup()
+
+    def _base_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        env = {"HOME": str(self.home), "TMUX_PANE": "%329"}
+        if extra:
+            env.update(extra)
+        return env
+
+    def _run_open(
+        self,
+        pane: live_sessions.LivePaneSession | None,
+        *,
+        target: str | None = "%329",
+        mode: str = "last",
+        app: str | None = None,
+        output_dir: str | Path | None = None,
+        open_viewer: bool = False,
+        display: bool = False,
+        env_extra: dict[str, str] | None = None,
+        now: float | None = None,
+    ) -> tuple[dict, int]:
+        panes = [pane] if pane is not None else []
+        out = self.out_dir if output_dir is None else output_dir
+        with (
+            mock.patch.object(live_sessions, "list_live_panes", return_value=panes),
+            mock.patch.object(mod, "_tmux_display_message"),
+        ):
+            return mod.open_pane_session(
+                target=target,
+                mode=mode,
+                app=app,
+                output_dir=out,
+                open_viewer=open_viewer,
+                display=display,
+                home=self.home,
+                environment=self._base_env(env_extra),
+                now=self.now if now is None else now,
+            )
+
+    def test_all_eight_agents_last_and_session_modes(self) -> None:
+        long_md = (
+            "## Summary\n\n"
+            + ("Long markdown body with **formatting** and `code`. " * 20)
+            + "\n\n```python\ndef answer():\n    return 42\n```"
+        )
+        self.assertGreater(len(long_md), 600)
+
+        # 1. Antigravity
+        agy_sid = "11111111-aaaa-4111-8111-111111111111"
+        agy_path = (
+            self.home
+            / ".gemini"
+            / "antigravity-cli"
+            / "brain"
+            / agy_sid
+            / ".system_generated"
+            / "logs"
+            / "transcript_full.jsonl"
+        )
+        write_jsonl(
+            agy_path,
+            [
+                {
+                    "type": "USER_INPUT",
+                    "created_at": "2026-12-11T08:00:00Z",
+                    "content": "<USER_REQUEST>\nExplain the parser\n</USER_REQUEST>",
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-11T08:00:05Z",
+                    "content": "Checking source files first.",
+                    "tool_calls": [{"name": "read_file"}, {"name": "grep_search"}],
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-11T08:00:10Z",
+                    "content": "",
+                    "tool_calls": [{"name": "run_command"}],
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-11T08:00:20Z",
+                    "content": long_md,
+                },
+            ],
+        )
+        agy_pane = make_pane(
+            agent="antigravity",
+            current_command="agy",
+            session_id=agy_sid,
+            title="Parser review",
+        )
+        res_last, code = self._run_open(agy_pane, mode="last")
+        self.assertEqual(code, 0)
+        self.assertTrue(res_last["ok"])
+        self.assertFalse(res_last["running"])
+        last_text = Path(res_last["path"]).read_text(encoding="utf-8")
+        self.assertIn("`agy:11111111`", last_text)
+        self.assertIn("`0:2.1`", last_text)
+        self.assertIn("`Parser review`", last_text)
+        self.assertIn(long_md, last_text)
+
+        res_sess, code = self._run_open(agy_pane, mode="session")
+        self.assertEqual(code, 0)
+        self.assertEqual(res_sess["turns"], 1)
+        sess_text = Path(res_sess["path"]).read_text(encoding="utf-8")
+        self.assertIn("# Parser review", sess_text)
+        self.assertIn("Explain the parser", sess_text)
+        self.assertIn("Checking source files first.", sess_text)
+        self.assertIn("*(3 tool calls)*", sess_text)
+        self.assertIn(long_md, sess_text)
+
+        # 2. Codex
+        codex_sid = "22222222-bbbb-4222-8222-222222222222"
+        codex_path = (
+            self.home
+            / ".codex"
+            / "sessions"
+            / "2026"
+            / "12"
+            / "11"
+            / f"rollout-2026-12-11T10-00-00-{codex_sid}.jsonl"
+        )
+        write_jsonl(
+            codex_path,
+            [
+                {
+                    "ordinal": 0,
+                    "type": "session_meta",
+                    "timestamp": "2026-12-11T08:00:00Z",
+                    "payload": {"id": codex_sid},
+                },
+                {
+                    "ordinal": 1,
+                    "type": "response_item",
+                    "timestamp": "2026-12-11T08:00:01Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "# AGENTS.md noise"}],
+                    },
+                },
+                {
+                    "ordinal": 2,
+                    "type": "response_item",
+                    "timestamp": "2026-12-11T08:00:02Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Refactor cache pruning"}],
+                    },
+                },
+                {
+                    "ordinal": 3,
+                    "type": "response_item",
+                    "timestamp": "2026-12-11T08:00:03Z",
+                    "payload": {"type": "function_call", "name": "exec_command"},
+                },
+                {
+                    "ordinal": 4,
+                    "type": "response_item",
+                    "timestamp": "2026-12-11T08:00:04Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": long_md}],
+                    },
+                },
+            ],
+        )
+        codex_pane = make_pane(
+            agent="codex",
+            current_command="codex",
+            session_id=codex_sid,
+            active_path=str(codex_path),
+            storage_root=str(self.home / ".codex"),
+        )
+        res_last, code = self._run_open(codex_pane, mode="last")
+        self.assertEqual(code, 0)
+        self.assertIn(long_md, Path(res_last["path"]).read_text(encoding="utf-8"))
+        res_sess, code = self._run_open(codex_pane, mode="session")
+        self.assertEqual(code, 0)
+        sess_text = Path(res_sess["path"]).read_text(encoding="utf-8")
+        self.assertIn("Refactor cache pruning", sess_text)
+        self.assertNotIn("# AGENTS.md noise", sess_text)
+        self.assertIn(long_md, sess_text)
+
+        # 3. Claude (multi-line same message.id: thinking + text + text, plus tool_result user skip)
+        claude_sid = "33333333-cccc-4333-8333-333333333333"
+        claude_path = self.home / ".claude" / "projects" / "-tmp-proj" / f"{claude_sid}.jsonl"
+        write_jsonl(
+            claude_path,
+            [
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-11T08:10:00Z",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "Audit auth middleware"}],
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-11T08:10:01Z",
+                    "message": {
+                        "id": "msg_step1",
+                        "role": "assistant",
+                        "content": [{"type": "thinking", "thinking": "SECRET_THINKING_1"}],
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-11T08:10:02Z",
+                    "message": {
+                        "id": "msg_step1",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Opening auth.py first."}],
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-11T08:10:03Z",
+                    "message": {
+                        "id": "msg_step1",
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "name": "Read", "input": {"file": "auth.py"}}],
+                    },
+                },
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-11T08:10:04Z",
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "tu_1",
+                                "content": "RAW_TOOL_OUTPUT_NOT_USER_PROMPT",
+                            }
+                        ],
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-11T08:10:05Z",
+                    "message": {
+                        "id": "msg_final",
+                        "role": "assistant",
+                        "content": [{"type": "thinking", "thinking": "SECRET_THINKING_FINAL"}],
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-11T08:10:06Z",
+                    "message": {
+                        "id": "msg_final",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Part 1: root cause found."}],
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-11T08:10:07Z",
+                    "message": {
+                        "id": "msg_final",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Part 2: fix verified."}],
+                    },
+                },
+            ],
+        )
+        claude_pane = make_pane(
+            agent="claude",
+            current_command="claude",
+            session_id=claude_sid,
+            active_path=str(claude_path),
+        )
+        res_last, code = self._run_open(claude_pane, mode="last")
+        self.assertEqual(code, 0)
+        self.assertFalse(res_last["running"])
+        last_text = Path(res_last["path"]).read_text(encoding="utf-8")
+        self.assertIn("Part 1: root cause found.\n\nPart 2: fix verified.", last_text)
+        self.assertNotIn("SECRET_THINKING", last_text)
+        self.assertNotIn("Opening auth.py first.", last_text)
+
+        res_sess, code = self._run_open(claude_pane, mode="session")
+        self.assertEqual(code, 0)
+        self.assertEqual(res_sess["turns"], 1)
+        sess_text = Path(res_sess["path"]).read_text(encoding="utf-8")
+        self.assertIn("Audit auth middleware", sess_text)
+        self.assertNotIn("RAW_TOOL_OUTPUT_NOT_USER_PROMPT", sess_text)
+        self.assertNotIn("SECRET_THINKING", sess_text)
+        self.assertIn("Opening auth.py first.", sess_text)
+        self.assertIn("*(1 tool call)*", sess_text)
+        self.assertIn("Part 1: root cause found.\n\nPart 2: fix verified.", sess_text)
+
+        # 4. Pi
+        pi_sid = "44444444-dddd-4444-8444-444444444444"
+        pi_path = self.home / ".pi" / "agent" / "sessions" / f"2026-12-11_{pi_sid}.jsonl"
+        write_jsonl(
+            pi_path,
+            [
+                {"type": "session", "id": pi_sid, "timestamp": "2026-12-11T08:20:00Z"},
+                {
+                    "type": "message",
+                    "timestamp": "2026-12-11T08:20:01Z",
+                    "message": {"role": "user", "content": [{"type": "text", "text": "Check pi logs"}]},
+                },
+                {
+                    "type": "message",
+                    "timestamp": "2026-12-11T08:20:02Z",
+                    "message": {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "thinking": "PI_HIDDEN_THOUGHT"},
+                            {"type": "toolCall", "name": "bash"},
+                        ],
+                    },
+                },
+                {
+                    "type": "message",
+                    "message": {
+                        "role": "assistant",
+                        "timestamp": 1796977210000,
+                        "content": [
+                            {"type": "thinking", "thinking": "PI_HIDDEN_THOUGHT_2"},
+                            {"type": "text", "text": "Pi final answer."},
+                        ],
+                    },
+                },
+            ],
+        )
+        pi_pane = make_pane(agent="pi", current_command="pi", session_id=pi_sid)
+        res_last, code = self._run_open(pi_pane, mode="last")
+        self.assertEqual(code, 0)
+        last_text = Path(res_last["path"]).read_text(encoding="utf-8")
+        self.assertIn("Pi final answer.", last_text)
+        self.assertNotIn("PI_HIDDEN_THOUGHT", last_text)
+        res_sess, code = self._run_open(pi_pane, mode="session")
+        self.assertEqual(code, 0)
+        sess_text = Path(res_sess["path"]).read_text(encoding="utf-8")
+        self.assertIn("Check pi logs", sess_text)
+        self.assertIn("Pi final answer.", sess_text)
+        self.assertNotIn("PI_HIDDEN_THOUGHT", sess_text)
+
+        # 5. DSH (.zstd)
+        if shutil.which("zstd"):
+            dsh_sid = "55555555-eeee-4555-8555-555555555555"
+            dsh_path = (
+                self.home / ".dsh" / "sessions" / "--tmp-proj--" / dsh_sid / "session.v4.jsonl.zstd"
+            )
+            write_zstd_jsonl(
+                dsh_path,
+                [
+                    {"type": "session", "version": 4, "id": dsh_sid, "createdAt": 1796977000000},
+                    {
+                        "type": "user/message",
+                        "time": 1796977001000,
+                        "data": {
+                            "source": {"kind": "user"},
+                            "content": [{"type": "text", "text": "Compress test question"}],
+                        },
+                    },
+                    {
+                        "type": "tool/call",
+                        "time": 1796977002000,
+                        "data": {"name": "shell"},
+                    },
+                    {
+                        "type": "assistant/message",
+                        "time": 1796977003000,
+                        "data": {
+                            "message": {
+                                "role": "assistant",
+                                "content": [{"type": "text", "text": long_md}],
+                            }
+                        },
+                    },
+                ],
+            )
+            dsh_pane = make_pane(
+                agent="dsh",
+                current_command="dsh-tui",
+                session_id=dsh_sid,
+                active_path=str(dsh_path),
+            )
+            res_last, code = self._run_open(dsh_pane, mode="last")
+            self.assertEqual(code, 0)
+            self.assertIn(long_md, Path(res_last["path"]).read_text(encoding="utf-8"))
+            res_sess, code = self._run_open(dsh_pane, mode="session")
+            self.assertEqual(code, 0)
+            sess_text = Path(res_sess["path"]).read_text(encoding="utf-8")
+            self.assertIn("Compress test question", sess_text)
+            self.assertIn(long_md, sess_text)
+
+        # 6. Kimi (content.part think+text merge, tool.call split, plus legacy append_message & bare role)
+        kimi_sid = "session_66666666-ffff-4666-8666-666666666666"
+        kimi_path = (
+            self.home / ".kimi-code" / "sessions" / "wd_1" / kimi_sid / "agents" / "main" / "wire.jsonl"
+        )
+        write_jsonl(
+            kimi_path,
+            [
+                {"type": "metadata", "protocol_version": 2},
+                {
+                    "type": "turn.prompt",
+                    "time": 1796977300000,
+                    "origin": {"kind": "user"},
+                    "input": [{"type": "text", "text": "Analyze Kimi stream"}],
+                },
+                {
+                    "type": "context.append_message",
+                    "time": 1796977300100,
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "text", "text": "Analyze Kimi stream"}],
+                    },
+                },
+                {
+                    "type": "context.append_loop_event",
+                    "time": 1796977301000,
+                    "event": {
+                        "type": "content.part",
+                        "turnId": "1",
+                        "part": {"type": "think", "think": "KIMI_HIDDEN_THINK_1"},
+                    },
+                },
+                {
+                    "type": "context.append_loop_event",
+                    "time": 1796977302000,
+                    "event": {
+                        "type": "content.part",
+                        "turnId": "1",
+                        "part": {"type": "text", "text": "Before tool call."},
+                    },
+                },
+                {
+                    "type": "context.append_loop_event",
+                    "time": 1796977303000,
+                    "event": {"type": "tool.call", "turnId": "1", "name": "ReadFile"},
+                },
+                {
+                    "type": "context.append_loop_event",
+                    "time": 1796977304000,
+                    "event": {
+                        "type": "content.part",
+                        "turnId": "1",
+                        "part": {"type": "think", "think": "KIMI_HIDDEN_THINK_2"},
+                    },
+                },
+                {
+                    "type": "context.append_loop_event",
+                    "time": 1796977305000,
+                    "event": {
+                        "type": "content.part",
+                        "turnId": "1",
+                        "part": {"type": "text", "text": "Kimi part A."},
+                    },
+                },
+                {
+                    "type": "context.append_loop_event",
+                    "time": 1796977306000,
+                    "event": {
+                        "type": "content.part",
+                        "turnId": "1",
+                        "part": {"type": "text", "text": "Kimi part B."},
+                    },
+                },
+            ],
+        )
+        kimi_pane = make_pane(agent="kimi", current_command="kimi", session_id=kimi_sid)
+        res_last, code = self._run_open(kimi_pane, mode="last")
+        self.assertEqual(code, 0)
+        last_text = Path(res_last["path"]).read_text(encoding="utf-8")
+        self.assertIn("Kimi part A.\n\nKimi part B.", last_text)
+        self.assertNotIn("Before tool call.", last_text)
+        self.assertNotIn("KIMI_HIDDEN_THINK", last_text)
+
+        res_sess, code = self._run_open(kimi_pane, mode="session")
+        self.assertEqual(code, 0)
+        self.assertEqual(res_sess["turns"], 1)
+        sess_text = Path(res_sess["path"]).read_text(encoding="utf-8")
+        # turn.prompt + identical context.append_message must not duplicate the user prompt
+        self.assertEqual(sess_text.count("Analyze Kimi stream"), 1)
+        self.assertIn("Before tool call.", sess_text)
+        self.assertIn("*(1 tool call)*", sess_text)
+        self.assertIn("Kimi part A.\n\nKimi part B.", sess_text)
+        self.assertNotIn("KIMI_HIDDEN_THINK", sess_text)
+
+        # Kimi context.append_message assistant & plain role: assistant
+        kimi_legacy_sid = "session_66666666-0000-4666-8666-666666666666"
+        kimi_legacy_path = self.home / ".kimi-code" / "sessions" / kimi_legacy_sid / "wire.jsonl"
+        write_jsonl(
+            kimi_legacy_path,
+            [
+                {
+                    "type": "context.append_message",
+                    "time": 1796977400000,
+                    "message": {"role": "user", "content": "Legacy Q1"},
+                },
+                {
+                    "type": "context.append_message",
+                    "time": 1796977401000,
+                    "message": {"role": "assistant", "content": "Legacy append_message reply"},
+                },
+                {"role": "user", "content": "Legacy Q2"},
+                {"role": "assistant", "content": "Legacy bare assistant reply"},
+            ],
+        )
+        kimi_legacy_pane = make_pane(
+            agent="kimi", current_command="kimi", session_id=kimi_legacy_sid
+        )
+        res_last, code = self._run_open(kimi_legacy_pane, mode="last")
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "Legacy bare assistant reply", Path(res_last["path"]).read_text(encoding="utf-8")
+        )
+        res_sess, code = self._run_open(kimi_legacy_pane, mode="session")
+        self.assertEqual(code, 0)
+        self.assertEqual(res_sess["turns"], 2)
+        sess_text = Path(res_sess["path"]).read_text(encoding="utf-8")
+        self.assertIn("Legacy append_message reply", sess_text)
+        self.assertIn("Legacy bare assistant reply", sess_text)
+
+        # 7. Grok (streaming agent_message_chunk merge)
+        grok_sid = "77777777-1111-4777-8777-777777777777"
+        grok_path = self.home / ".grok" / "sessions" / "ws" / grok_sid / "updates.jsonl"
+        write_jsonl(
+            grok_path,
+            [
+                {
+                    "timestamp": "2026-12-11T08:30:00Z",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "user_message_chunk",
+                            "content": {"text": "Summarize "},
+                        }
+                    },
+                },
+                {
+                    "timestamp": "2026-12-11T08:30:01Z",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "user_message_chunk",
+                            "content": {"text": "the patch"},
+                        }
+                    },
+                },
+                {
+                    "timestamp": "2026-12-11T08:30:02Z",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"text": "Chunk 1 " + ("A" * 220)},
+                        }
+                    },
+                },
+                {
+                    "timestamp": "2026-12-11T08:30:03Z",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"text": "\nChunk 2 " + ("B" * 220)},
+                        }
+                    },
+                },
+            ],
+        )
+        grok_pane = make_pane(agent="grok", current_command="grok", session_id=grok_sid)
+        expected_grok = "Chunk 1 " + ("A" * 220) + "\nChunk 2 " + ("B" * 220)
+        res_last, code = self._run_open(grok_pane, mode="last")
+        self.assertEqual(code, 0)
+        self.assertIn(expected_grok, Path(res_last["path"]).read_text(encoding="utf-8"))
+        res_sess, code = self._run_open(grok_pane, mode="session")
+        self.assertEqual(code, 0)
+        sess_text = Path(res_sess["path"]).read_text(encoding="utf-8")
+        self.assertIn("Summarize the patch", sess_text)
+        self.assertIn(expected_grok, sess_text)
+
+        # 8. Mcode (with custom storage_root -> MINIMAX_DATA_DIR & UTF-16 slicing)
+        mcode_sid = "mvs_88888888888888888888888888888888"
+        mcode_root = self.home / "custom-minimax"
+        mcode_rel = "2026/12/11/10-00-00-session_mcode"
+        mcode_dir = mcode_root / "v2" / "sessions" / mcode_rel
+        mcode_path = mcode_dir / "messages.jsonl"
+        preamble = "PTC is enabled for this turn. 🚀\n\n"
+        mcode_prompt = "Check mcode UTF-16 🎉"
+        full_u = preamble + mcode_prompt
+        s_off = len(preamble.encode("utf-16-le")) // 2
+        e_off = len(full_u.encode("utf-16-le")) // 2
+        write_jsonl(
+            mcode_path,
+            [
+                {
+                    "message_id": "m1",
+                    "message": {
+                        "role": "user",
+                        "timestamp": 1796977500000,
+                        "canonicalTextRange": {"startOffset": s_off, "endOffset": e_off},
+                        "content": [{"type": "text", "text": full_u}],
+                    },
+                },
+                {
+                    "message_id": "m2",
+                    "message": {
+                        "role": "assistant",
+                        "timestamp": 1796977505000,
+                        "content": [
+                            {"type": "thinking", "thinking": "MCODE_SECRET_THINK"},
+                            {"type": "text", "text": "Mcode final response."},
+                        ],
+                    },
+                },
+            ],
+        )
+        (mcode_dir / "manifest.json").write_text(
+            json.dumps({"sessionId": mcode_sid}), encoding="utf-8"
+        )
+        mcode_pane = make_pane(
+            agent="mcode",
+            current_command="mcode",
+            session_id=mcode_sid,
+            storage_root=str(mcode_root),
+        )
+        res_last, code = self._run_open(mcode_pane, mode="last")
+        self.assertEqual(code, 0)
+        last_text = Path(res_last["path"]).read_text(encoding="utf-8")
+        self.assertIn("Mcode final response.", last_text)
+        self.assertNotIn("MCODE_SECRET_THINK", last_text)
+        res_sess, code = self._run_open(mcode_pane, mode="session")
+        self.assertEqual(code, 0)
+        sess_text = Path(res_sess["path"]).read_text(encoding="utf-8")
+        self.assertIn(mcode_prompt, sess_text)
+        self.assertNotIn("PTC is enabled", sess_text)
+        self.assertIn("Mcode final response.", sess_text)
+        self.assertNotIn("MCODE_SECRET_THINK", sess_text)
+
+    def test_codex_active_path_fast_path_and_rollback_rollover_fallbacks(self) -> None:
+        sid = "aaaaaaaa-1111-4aaa-8aaa-aaaaaaaaaaaa"
+        rid1 = "bbbbbbbb-2222-4bbb-8bbb-bbbbbbbbbbbb"
+        rid2 = "cccccccc-3333-4ccc-8ccc-cccccccccccc"
+        chome = self.home / ".codex"
+        seg1 = chome / "sessions/2026/12/10" / f"rollout-2026-12-10T10-00-00-{sid}_{rid1}.jsonl"
+        write_jsonl(
+            seg1,
+            [
+                {
+                    "ordinal": 0,
+                    "type": "session_meta",
+                    "timestamp": "2026-12-10T02:00:00Z",
+                    "payload": {"id": sid, "rollout_id": rid1},
+                },
+                {
+                    "ordinal": 1,
+                    "type": "response_item",
+                    "timestamp": "2026-12-10T02:00:01Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Turn 1 prompt"}],
+                    },
+                },
+                {
+                    "ordinal": 2,
+                    "type": "response_item",
+                    "timestamp": "2026-12-10T02:00:02Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Kept assistant reply 1"}],
+                    },
+                },
+                {
+                    "ordinal": 3,
+                    "type": "response_item",
+                    "timestamp": "2026-12-10T02:00:03Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Rolled-back prompt 2"}],
+                    },
+                },
+                {
+                    "ordinal": 4,
+                    "type": "response_item",
+                    "timestamp": "2026-12-10T02:00:04Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "RETRACTED_ASSISTANT_2"}],
+                    },
+                },
+            ],
+        )
+
+        # 1. Fast path on active_path must skip discover_agent_files entirely
+        pane_seg1 = make_pane(
+            agent="codex",
+            session_id=sid,
+            active_path=str(seg1),
+            storage_root=str(chome),
+        )
+        with (
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[pane_seg1]),
+            mock.patch.object(mod, "discover_agent_files") as disc_spy,
+            mock.patch.object(mod, "_tmux_display_message"),
+        ):
+            res_fast, code = mod.open_pane_session(
+                target="%329",
+                mode="last",
+                output_dir=self.out_dir,
+                open_viewer=False,
+                display=False,
+                home=self.home,
+                environment=self._base_env(),
+                now=self.now,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(disc_spy.call_count, 0)
+        self.assertIn("RETRACTED_ASSISTANT_2", Path(res_fast["path"]).read_text(encoding="utf-8"))
+
+        # 2. Rollback segment (active_path) has only session_meta + new user prompt (no assistant yet)
+        #    and truncates seg1 at end_ordinal_exclusive=3 (retracting ordinal 4).
+        #    Fallback must skip RETRACTED_ASSISTANT_2, return Kept assistant reply 1, and mark running=True.
+        seg2 = chome / "sessions/2026/12/11" / f"rollout-2026-12-11T10-00-00-{sid}_{rid2}.jsonl"
+        write_jsonl(
+            seg2,
+            [
+                {
+                    "ordinal": 3,
+                    "type": "session_meta",
+                    "timestamp": "2026-12-11T02:00:00Z",
+                    "payload": {
+                        "id": sid,
+                        "rollout_id": rid2,
+                        "history_base": {
+                            "rollout_id": rid1,
+                            "end_ordinal_exclusive": 3,
+                        },
+                    },
+                },
+                {
+                    "ordinal": 4,
+                    "type": "response_item",
+                    "timestamp": "2026-12-11T02:00:05Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "Replacement prompt 2"}],
+                    },
+                },
+            ],
+        )
+        pane_seg2 = make_pane(
+            agent="codex",
+            session_id=sid,
+            active_path=str(seg2),
+            storage_root=str(chome),
+        )
+        res_fb, code = self._run_open(pane_seg2, mode="last")
+        self.assertEqual(code, 0)
+        self.assertTrue(res_fb["running"])
+        fb_md = Path(res_fb["path"]).read_text(encoding="utf-8")
+        self.assertIn("Kept assistant reply 1", fb_md)
+        self.assertNotIn("RETRACTED_ASSISTANT_2", fb_md)
+        self.assertIn("`running (latest)`", fb_md)
+
+        # 3. Unknown pane CODEX_HOME safety guard: never fall back to ~/.codex when unanchored
+        pane_unknown = make_pane(
+            agent="codex",
+            session_id=sid,
+            active_path="",
+            storage_root="",
+        )
+        res_unk, code = self._run_open(pane_unknown, mode="last")
+        self.assertEqual(code, 1)
+        self.assertFalse(res_unk["ok"])
+        self.assertTrue(any("unknown_pane_storage_root" in w for w in res_unk.get("warnings", [])))
+
+    def test_scan_budget_exceeded_falls_back_to_full_parse(self) -> None:
+        sid = "99999999-1111-4999-8999-999999999999"
+        claude_path = self.home / ".claude" / "projects" / "-tmp-proj" / f"{sid}.jsonl"
+        write_jsonl(
+            claude_path,
+            [
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-11T08:00:00Z",
+                    "message": {"role": "user", "content": "Run huge tool"},
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-11T08:00:01Z",
+                    "message": {
+                        "id": "msg_before_tool",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Earlier reply before huge output"}],
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-11T08:00:02Z",
+                    "message": {
+                        "id": "msg_before_tool",
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "name": "Bash"}],
+                    },
+                },
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-11T08:00:03Z",
+                    "message": {
+                        "role": "user",
+                        "content": [{"type": "tool_result", "content": "X" * 20000}],
+                    },
+                },
+            ],
+        )
+        pane = make_pane(
+            agent="claude",
+            current_command="claude",
+            session_id=sid,
+            active_path=str(claude_path),
+        )
+        # Simulate >16 MB budget exhaustion by tightening max_scan_bytes to 1024
+        orig_scan = mod._scan_last_assistant_backward
+
+        def tiny_budget_scan(agent, path, **kwargs):
+            kwargs["max_scan_bytes"] = 1024
+            kwargs["chunk_bytes"] = 512
+            return orig_scan(agent, path, **kwargs)
+
+        with (
+            mock.patch.object(mod, "_scan_last_assistant_backward", side_effect=tiny_budget_scan),
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[pane]),
+            mock.patch.object(mod, "_tmux_display_message"),
+        ):
+            res, code = mod.open_pane_session(
+                target="%329",
+                mode="last",
+                output_dir=self.out_dir,
+                open_viewer=False,
+                display=False,
+                home=self.home,
+                environment=self._base_env(),
+                now=self.now,
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(res["running"])
+        self.assertIn(
+            "Earlier reply before huge output", Path(res["path"]).read_text(encoding="utf-8")
+        )
+
+    def test_running_detection_via_trailing_tool_call_and_busy_activity(self) -> None:
+        sid = "abababab-1111-4aba-8aba-abababababab"
+        codex_path = (
+            self.home
+            / ".codex"
+            / "sessions"
+            / "2026"
+            / "12"
+            / "11"
+            / f"rollout-2026-12-11T10-00-00-{sid}.jsonl"
+        )
+        # Case A: trailing function_call after assistant reply (pane activity=idle)
+        write_jsonl(
+            codex_path,
+            [
+                {"ordinal": 0, "type": "session_meta", "timestamp": "2026-12-11T08:00:00Z", "payload": {"id": sid}},
+                {
+                    "ordinal": 1,
+                    "type": "response_item",
+                    "timestamp": "2026-12-11T08:00:01Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Checking tests now."}],
+                    },
+                },
+                {
+                    "ordinal": 2,
+                    "type": "response_item",
+                    "timestamp": "2026-12-11T08:00:02Z",
+                    "payload": {"type": "function_call", "name": "exec_command"},
+                },
+            ],
+        )
+        pane_idle = make_pane(
+            agent="codex",
+            session_id=sid,
+            active_path=str(codex_path),
+            storage_root=str(self.home / ".codex"),
+            activity="idle",
+        )
+        res_a, code = self._run_open(pane_idle, mode="last")
+        self.assertEqual(code, 0)
+        self.assertTrue(res_a["running"])
+        self.assertIn("running", res_a["banner"])
+        self.assertIn("`running (latest)`", Path(res_a["path"]).read_text(encoding="utf-8"))
+
+        # Case B: clean finished log, but live pane activity="busy"
+        write_jsonl(
+            codex_path,
+            [
+                {"ordinal": 0, "type": "session_meta", "timestamp": "2026-12-11T08:00:00Z", "payload": {"id": sid}},
+                {
+                    "ordinal": 1,
+                    "type": "response_item",
+                    "timestamp": "2026-12-11T08:00:01Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Previous completed reply."}],
+                    },
+                },
+            ],
+        )
+        pane_busy = make_pane(
+            agent="codex",
+            session_id=sid,
+            active_path=str(codex_path),
+            storage_root=str(self.home / ".codex"),
+            activity="busy",
+        )
+        res_b, code = self._run_open(pane_busy, mode="last")
+        self.assertEqual(code, 0)
+        self.assertTrue(res_b["running"])
+        self.assertIn("running", res_b["banner"])
+        self.assertIn("`running (latest)`", Path(res_b["path"]).read_text(encoding="utf-8"))
+
+        res_b_sess, code = self._run_open(pane_busy, mode="session")
+        self.assertEqual(code, 0)
+        self.assertTrue(res_b_sess["running"])
+        sess_md = Path(res_b_sess["path"]).read_text(encoding="utf-8")
+        self.assertIn("`running`", sess_md)
+        # Assistant-before-user turn handled gracefully
+        self.assertIn("## Turn 1 · Assistant", sess_md)
+
+        # Case C: pane activity="waiting" + empty title fallback in session heading
+        pane_waiting = make_pane(
+            agent="codex",
+            session_id=sid,
+            title="",
+            active_path=str(codex_path),
+            storage_root=str(self.home / ".codex"),
+            activity="waiting",
+        )
+        res_w, code = self._run_open(pane_waiting, mode="session")
+        self.assertEqual(code, 0)
+        self.assertTrue(res_w["running"])
+        w_md = Path(res_w["path"]).read_text(encoding="utf-8")
+        self.assertTrue(w_md.startswith("# codex:abababab\n\n"))
+        self.assertIn("`running`", w_md)
+
+    def test_metadata_header_and_deterministic_deduplication(self) -> None:
+        sid = "dededede-1111-4ded-8ded-dededededede"
+        claude_path = self.home / ".claude" / "projects" / "-tmp-proj" / f"{sid}.jsonl"
+        # No timestamp on record -> must fall back to deterministic file mtime (NOT wall-clock now!)
+        write_jsonl(
+            claude_path,
+            [
+                {
+                    "type": "assistant",
+                    "message": {
+                        "id": "m1",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Stable deterministic answer."}],
+                    },
+                }
+            ],
+        )
+        fixed_mtime = 1796900000.0
+        os.utime(claude_path, (fixed_mtime, fixed_mtime))
+        pane = make_pane(
+            agent="claude",
+            current_command="claude",
+            session_id=sid,
+            title="Title with `backticks`",
+            active_path=str(claude_path),
+        )
+
+        res1, code1 = self._run_open(pane, mode="last", now=self.now)
+        res2, code2 = self._run_open(pane, mode="last", now=self.now + 3600)
+        self.assertEqual(code1, 0)
+        self.assertEqual(code2, 0)
+        self.assertEqual(res1["path"], res2["path"])
+        self.assertEqual(len(list(self.out_dir.glob("*.md"))), 1)
+
+        md = Path(res1["path"]).read_text(encoding="utf-8")
+        self.assertTrue(md.startswith("> `claude:dededede` · `0:2.1` · `"))
+        self.assertIn("`Title with 'backticks'`", md)
+        self.assertTrue(md.endswith("\n\nStable deterministic answer.\n"))
+
+    def test_output_dir_precedence_and_cache_pruning(self) -> None:
+        # Output dir precedence: --output-dir > AIPANE_READER_DIR > XDG_CACHE_HOME > ~/.cache
+        self.assertEqual(
+            mod._resolve_reader_output_dir("/tmp/explicit", {"AIPANE_READER_DIR": "/tmp/env"}, self.home),
+            Path("/tmp/explicit").resolve(),
+        )
+        self.assertEqual(
+            mod._resolve_reader_output_dir(None, {"AIPANE_READER_DIR": "/tmp/env", "XDG_CACHE_HOME": "/tmp/xdg"}, self.home),
+            Path("/tmp/env").resolve(),
+        )
+        self.assertEqual(
+            mod._resolve_reader_output_dir(None, {"XDG_CACHE_HOME": "/tmp/xdg"}, self.home),
+            (Path("/tmp/xdg") / "aipane" / "reader").resolve(),
+        )
+        self.assertEqual(
+            mod._resolve_reader_output_dir(None, {}, self.home),
+            (self.home / ".cache/aipane/reader").resolve(),
+        )
+        # Relative dash-prefixed --output-dir resolves to absolute path (never starts with '-')
+        dash_resolved = mod._resolve_reader_output_dir("-dash-reader-dir", {}, self.home)
+        self.assertTrue(dash_resolved.is_absolute())
+        self.assertFalse(str(dash_resolved).startswith("-"))
+
+        # Cache pruning: delete managed files >7 days old, keep at most 50 newest,
+        # never touch unrelated .md files even if their names contain "-last-" or "-session-"
+        cache_dir = self.home / "prune-cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        unrelated_files = [
+            cache_dir / "my-notes.md",
+            cache_dir / "2026-session-notes.md",
+            cache_dir / "draft-last-review.md",
+        ]
+        very_old = self.now - 30 * 86400
+        for uf in unrelated_files:
+            uf.write_text("do not delete", encoding="utf-8")
+            os.utime(uf, (very_old, very_old))
+
+        old_managed = cache_dir / "codex-11111111-last-00000001.md"
+        old_managed.write_text("stale", encoding="utf-8")
+        os.utime(old_managed, (self.now - 8 * 86400, self.now - 8 * 86400))
+
+        # Create 55 recent managed files with increasing mtimes
+        recent_paths: list[Path] = []
+        for i in range(55):
+            kind = "last" if i % 2 == 0 else "session"
+            p = cache_dir / f"codex-aaaa{i:04d}-{kind}-{i:08x}.md"
+            p.write_text(f"body {i}", encoding="utf-8")
+            ts = self.now - (1000 - i)
+            os.utime(p, (ts, ts))
+            recent_paths.append(p)
+
+        # Write one new file -> total 56 recent managed files before pruning
+        newest = mod._write_reader_markdown(
+            cache_dir,
+            agent_tag="codex",
+            session_id="ffffffff-1111-4fff-8fff-ffffffffffff",
+            mode="last",
+            markdown_text="> `codex:ffffffff`\n\nfresh\n",
+            now=self.now,
+        )
+        self.assertTrue(newest.is_file())
+        for uf in unrelated_files:
+            self.assertTrue(uf.is_file(), f"unrelated file deleted: {uf.name}")
+        self.assertFalse(old_managed.is_file())
+
+        unrelated_names = {uf.name for uf in unrelated_files}
+        remaining_managed = [
+            p
+            for p in cache_dir.iterdir()
+            if p.name not in unrelated_names
+        ]
+        self.assertEqual(len(remaining_managed), 50)
+        self.assertIn(newest, remaining_managed)
+        # Oldest 6 of the 55 recent files should have been evicted
+        for evicted in recent_paths[:6]:
+            self.assertFalse(evicted.exists())
+        for kept in recent_paths[6:]:
+            self.assertTrue(kept.exists())
+
+    def test_opener_command_construction_no_open_and_failure_handling(self) -> None:
+        md_file = self.out_dir / "sample.md"
+        # macOS command construction
+        self.assertEqual(
+            mod._build_opener_command(md_file, "Typora", platform="darwin"),
+            ["open", "-a", "Typora", str(md_file)],
+        )
+        self.assertEqual(
+            mod._build_opener_command(md_file, "Visual Studio Code", platform="darwin"),
+            ["open", "-a", "Visual Studio Code", str(md_file)],
+        )
+        self.assertEqual(
+            mod._build_opener_command(md_file, "", platform="darwin"),
+            ["open", str(md_file)],
+        )
+        # Linux command construction
+        self.assertEqual(
+            mod._build_opener_command(md_file, "typora", platform="linux"),
+            ["typora", str(md_file)],
+        )
+        self.assertEqual(
+            mod._build_opener_command(md_file, "", platform="linux"),
+            ["xdg-open", str(md_file)],
+        )
+
+        # App fallback precedence: explicit --app > AIPANE_MARKDOWN_APP > ""
+        self.assertEqual(mod._resolve_markdown_app("Typora", {"AIPANE_MARKDOWN_APP": "Obsidian"}), "Typora")
+        self.assertEqual(mod._resolve_markdown_app("", {"AIPANE_MARKDOWN_APP": "Marked 2"}), "Marked 2")
+        self.assertEqual(mod._resolve_markdown_app("   ", {"AIPANE_MARKDOWN_APP": "  "}), "")
+
+        # End-to-end open_pane_session opener invocation cases
+        sid = "12121212-1111-4121-8121-121212121212"
+        claude_path = self.home / ".claude" / "projects" / "-tmp-proj" / f"{sid}.jsonl"
+        write_jsonl(
+            claude_path,
+            [
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-11T09:00:00Z",
+                    "message": {"id": "m1", "role": "assistant", "content": "Hello opener."},
+                }
+            ],
+        )
+        pane = make_pane(
+            agent="claude",
+            current_command="claude",
+            session_id=sid,
+            active_path=str(claude_path),
+        )
+
+        # 1. Empty --app "" falls back to AIPANE_MARKDOWN_APP="Visual Studio Code"
+        with (
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[pane]),
+            mock.patch.object(mod.sys, "platform", "darwin"),
+            mock.patch.object(
+                mod.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, stdout="", stderr=""),
+            ) as run_spy,
+            mock.patch.object(mod, "_tmux_display_message") as toast_spy,
+        ):
+            res, code = mod.open_pane_session(
+                target="%329",
+                mode="last",
+                app="",
+                output_dir=self.out_dir,
+                open_viewer=True,
+                display=True,
+                home=self.home,
+                environment=self._base_env({"AIPANE_MARKDOWN_APP": "Visual Studio Code"}),
+                now=self.now,
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["opened"])
+        self.assertEqual(res["app"], "Visual Studio Code")
+        run_spy.assert_called_once()
+        self.assertEqual(
+            run_spy.call_args.args[0],
+            ["open", "-a", "Visual Studio Code", res["path"]],
+        )
+        toast_spy.assert_called_once()
+        self.assertIn("Visual Studio Code", toast_spy.call_args.args[0])
+
+        # 2. --no-open skips subprocess.run
+        with (
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[pane]),
+            mock.patch.object(mod.subprocess, "run") as run_spy,
+            mock.patch.object(mod, "_tmux_display_message") as toast_spy,
+        ):
+            res_no, code = mod.open_pane_session(
+                target="%329",
+                mode="last",
+                app="Typora",
+                output_dir=self.out_dir,
+                open_viewer=False,
+                display=False,
+                home=self.home,
+                environment=self._base_env(),
+                now=self.now,
+            )
+        self.assertEqual(code, 0)
+        self.assertFalse(res_no["opened"])
+        run_spy.assert_not_called()
+        toast_spy.assert_not_called()
+
+        # 3. Non-zero opener exit returns ok=False, code=1, concise error banner
+        with (
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[pane]),
+            mock.patch.object(mod.sys, "platform", "darwin"),
+            mock.patch.object(
+                mod.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(
+                    [], 1, stdout="", stderr="Unable to find application named 'NoSuchApp'\n"
+                ),
+            ),
+            mock.patch.object(mod, "_tmux_display_message") as toast_spy,
+        ):
+            res_err, code = mod.open_pane_session(
+                target="%329",
+                mode="last",
+                app="NoSuchApp",
+                output_dir=self.out_dir,
+                open_viewer=True,
+                display=True,
+                home=self.home,
+                environment=self._base_env(),
+                now=self.now,
+            )
+        self.assertEqual(code, 1)
+        self.assertFalse(res_err["ok"])
+        self.assertFalse(res_err["opened"])
+        self.assertIn("NoSuchApp", res_err["banner"])
+        toast_spy.assert_called_once()
+
+        # 4. OSError from opener returns ok=False, code=1
+        with (
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[pane]),
+            mock.patch.object(mod.subprocess, "run", side_effect=FileNotFoundError("xdg-open not found")),
+            mock.patch.object(mod, "_tmux_display_message"),
+        ):
+            res_os, code = mod.open_pane_session(
+                target="%329",
+                mode="last",
+                app="",
+                output_dir=self.out_dir,
+                open_viewer=True,
+                display=True,
+                home=self.home,
+                environment=self._base_env(),
+                now=self.now,
+            )
+        self.assertEqual(code, 1)
+        self.assertFalse(res_os["ok"])
+        self.assertIn("xdg-open not found", res_os["error"])
+
+    def test_error_banners_single_pane_fast_lookup_and_cli_main(self) -> None:
+        # 1. No live pane found
+        res, code = self._run_open(None, target="%999")
+        self.assertEqual(code, 1)
+        self.assertFalse(res["ok"])
+        self.assertIn("No live tmux pane found for %999", res["banner"])
+
+        # 2. Non-AI pane
+        shell_pane = make_pane(agent="", agent_alias="", current_command="zsh", session_id="")
+        res, code = self._run_open(shell_pane)
+        self.assertEqual(code, 1)
+        self.assertEqual(res["banner"], "No AI agent in 0:2.1 (zsh)")
+
+        # 3. AI pane with no active session yet
+        no_sid_pane = make_pane(agent="codex", current_command="codex", session_id="")
+        res, code = self._run_open(no_sid_pane)
+        self.assertEqual(code, 1)
+        self.assertEqual(res["banner"], "codex in 0:2.1 has no active session yet")
+
+        # 4. Session with only a user prompt -> last fails, session succeeds with running=True
+        only_user_sid = "13131313-1111-4131-8131-131313131313"
+        only_user_path = self.home / ".claude" / "projects" / "-tmp-proj" / f"{only_user_sid}.jsonl"
+        write_jsonl(
+            only_user_path,
+            [{"type": "user", "message": {"role": "user", "content": "Hello without reply yet"}}],
+        )
+        only_user_pane = make_pane(
+            agent="claude",
+            current_command="claude",
+            session_id=only_user_sid,
+            active_path=str(only_user_path),
+        )
+        res_last, code = self._run_open(only_user_pane, mode="last")
+        self.assertEqual(code, 1)
+        self.assertEqual(res_last["banner"], "claude in 0:2.1 has no assistant reply yet")
+
+        res_sess, code = self._run_open(only_user_pane, mode="session")
+        self.assertEqual(code, 0)
+        self.assertTrue(res_sess["running"])
+        self.assertEqual(res_sess["turns"], 1)
+        # Missing timestamp -> no empty backticks in Turn heading
+        sess_md = Path(res_sess["path"]).read_text(encoding="utf-8")
+        self.assertIn("## Turn 1 · User\n\nHello without reply yet", sess_md)
+
+        # 5. Completely empty session -> session mode returns "has no messages yet"
+        empty_sid = "14141414-1111-4141-8141-141414141414"
+        empty_path = self.home / ".claude" / "projects" / "-tmp-proj" / f"{empty_sid}.jsonl"
+        write_jsonl(empty_path, [{"type": "system", "subtype": "init"}])
+        empty_pane = make_pane(
+            agent="claude",
+            current_command="claude",
+            session_id=empty_sid,
+            active_path=str(empty_path),
+        )
+        res_empty, code = self._run_open(empty_pane, mode="session")
+        self.assertEqual(code, 1)
+        self.assertEqual(res_empty["banner"], "claude in 0:2.1 has no messages yet")
+
+        # 6. Single-pane fast lookup passes target="%329" to list_live_panes for "." with TMUX_PANE
+        #    and accepts tmux-bridge argv order: `open --mode <m> --app "$app" "#{pane_id}"`
+        ok_sid = "15151515-1111-4151-8151-151515151515"
+        ok_path = self.home / ".claude" / "projects" / "-tmp-proj" / f"{ok_sid}.jsonl"
+        write_jsonl(
+            ok_path,
+            [
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-11T09:10:00Z",
+                    "message": {"id": "m1", "role": "assistant", "content": "CLI reply text"},
+                }
+            ],
+        )
+        ok_pane = make_pane(
+            agent="claude",
+            current_command="claude",
+            session_id=ok_sid,
+            active_path=str(ok_path),
+        )
+        with (
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[ok_pane]) as lp_spy,
+            mock.patch.object(mod, "_tmux_display_message"),
+            mock.patch.dict(os.environ, {"HOME": str(self.home), "TMUX_PANE": "%329"}),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mod.main(
+                    [
+                        "open",
+                        ".",
+                        "--mode",
+                        "last",
+                        "--app",
+                        "",
+                        "--output-dir",
+                        str(self.out_dir),
+                        "--no-open",
+                        "--no-display",
+                    ]
+                )
+        self.assertEqual(rc, 0)
+        lp_spy.assert_called_once()
+        self.assertEqual(lp_spy.call_args.kwargs.get("target"), "%329")
+        parsed = json.loads(buf.getvalue())
+        self.assertEqual(parsed["command"], "open")
+        self.assertTrue(parsed["ok"])
+        self.assertEqual(parsed["mode"], "last")
+        self.assertFalse(parsed["opened"])
+        self.assertEqual(parsed["turns"], 1)
+        self.assertGreater(parsed["chars"], 0)
+        self.assertTrue(Path(parsed["path"]).is_file())
+
+        # Verify exact tmux-bridge flag order: `open --mode session --app "" %329`
+        with (
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[ok_pane]) as lp_spy2,
+            mock.patch.object(mod, "_tmux_display_message"),
+            mock.patch.dict(os.environ, {"HOME": str(self.home)}),
+        ):
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = mod.main(
+                    [
+                        "open",
+                        "--mode",
+                        "session",
+                        "--app",
+                        "",
+                        "%329",
+                        "--output-dir",
+                        str(self.out_dir),
+                        "--no-open",
+                        "--no-display",
+                    ]
+                )
+        self.assertEqual(rc2, 0)
+        lp_spy2.assert_called_once()
+        self.assertEqual(lp_spy2.call_args.kwargs.get("target"), "%329")
+        parsed2 = json.loads(buf2.getvalue())
+        self.assertEqual(parsed2["command"], "open")
+        self.assertTrue(parsed2["ok"])
+        self.assertEqual(parsed2["mode"], "session")
+
+    def test_qa_regressions_dsh_reasoning_kimi_origin_claude_tool_split_null_and_write_oserror(
+        self,
+    ) -> None:
+        # 1. DSH reasoning & tool-call blocks must not leak and trailing tool-call sets running=True
+        if shutil.which("zstd"):
+            dsh_sid = "d5000001-1111-4d50-8d50-d50000000001"
+            dsh_path = (
+                self.home / ".dsh" / "sessions" / "--tmp-proj--" / dsh_sid / "session.v4.jsonl.zstd"
+            )
+            write_zstd_jsonl(
+                dsh_path,
+                [
+                    {"type": "session", "version": 4, "id": dsh_sid, "createdAt": 1796977000000},
+                    {
+                        "type": "user/message",
+                        "time": 1796977001000,
+                        "data": {
+                            "source": {"kind": "user"},
+                            "content": [{"type": "text", "text": "Diagnose DSH reasoning leak"}],
+                        },
+                    },
+                    {
+                        "type": "assistant/message",
+                        "time": 1796977002000,
+                        "data": {
+                            "message": {
+                                "role": "assistant",
+                                "content": [
+                                    {"type": "reasoning", "text": "SECRET_DSH_COT_STEP1"},
+                                    {"type": "text", "text": "Visible DSH step 1."},
+                                    {"type": "tool-call", "toolName": "read_file"},
+                                ],
+                            }
+                        },
+                    },
+                    {
+                        "type": "assistant/message",
+                        "time": 1796977003000,
+                        "data": {
+                            "message": {
+                                "role": "assistant",
+                                "content": [
+                                    {"type": "reasoning", "text": "SECRET_DSH_COT_STEP2"},
+                                    {"type": "tool-call", "toolName": "shell"},
+                                    {"type": "tool-result", "text": "SECRET_DSH_TOOL_RESULT"},
+                                ],
+                            }
+                        },
+                    },
+                ],
+            )
+            dsh_pane = make_pane(
+                agent="dsh",
+                current_command="dsh-tui",
+                session_id=dsh_sid,
+                active_path=str(dsh_path),
+            )
+            res_dsh_last, code = self._run_open(dsh_pane, mode="last")
+            self.assertEqual(code, 0)
+            self.assertTrue(res_dsh_last["running"])
+            dsh_last_md = Path(res_dsh_last["path"]).read_text(encoding="utf-8")
+            self.assertIn("Visible DSH step 1.", dsh_last_md)
+            self.assertNotIn("SECRET_DSH_COT", dsh_last_md)
+            self.assertNotIn("SECRET_DSH_TOOL_RESULT", dsh_last_md)
+
+            res_dsh_sess, code = self._run_open(dsh_pane, mode="session")
+            self.assertEqual(code, 0)
+            self.assertTrue(res_dsh_sess["running"])
+            dsh_sess_md = Path(res_dsh_sess["path"]).read_text(encoding="utf-8")
+            self.assertIn("Visible DSH step 1.", dsh_sess_md)
+            self.assertNotIn("SECRET_DSH_COT", dsh_sess_md)
+            self.assertNotIn("SECRET_DSH_TOOL_RESULT", dsh_sess_md)
+
+            # 1b. DSH embedded tool-call (id="c1") + top-level tool/call (callId="c1") deduplicates to 1
+            dsh_dedup_sid = "d5000002-1111-4d50-8d50-d50000000002"
+            dsh_dedup_path = (
+                self.home
+                / ".dsh"
+                / "sessions"
+                / "--tmp-proj--"
+                / dsh_dedup_sid
+                / "session.v4.jsonl.zstd"
+            )
+            write_zstd_jsonl(
+                dsh_dedup_path,
+                [
+                    {"type": "session", "version": 4, "id": dsh_dedup_sid, "createdAt": 1796977100000},
+                    {
+                        "type": "user/message",
+                        "time": 1796977101000,
+                        "data": {
+                            "source": {"kind": "user"},
+                            "content": [{"type": "text", "text": "Count tool calls once"}],
+                        },
+                    },
+                    {
+                        "type": "assistant/message",
+                        "time": 1796977102000,
+                        "data": {
+                            "message": {
+                                "role": "assistant",
+                                "content": [
+                                    {"type": "text", "text": "Checking file."},
+                                    {"type": "tool-call", "id": "c1", "toolName": "read_file"},
+                                ],
+                            }
+                        },
+                    },
+                    {
+                        "type": "tool/call",
+                        "time": 1796977103000,
+                        "data": {"callId": "c1", "name": "read_file"},
+                    },
+                    {
+                        "type": "assistant/message",
+                        "time": 1796977104000,
+                        "data": {
+                            "message": {
+                                "role": "assistant",
+                                "content": [{"type": "text", "text": "Done checking file."}],
+                            }
+                        },
+                    },
+                ],
+            )
+            dsh_dedup_pane = make_pane(
+                agent="dsh",
+                current_command="dsh-tui",
+                session_id=dsh_dedup_sid,
+                active_path=str(dsh_dedup_path),
+            )
+            res_dd, code = self._run_open(dsh_dedup_pane, mode="session")
+            self.assertEqual(code, 0)
+            self.assertFalse(res_dd["running"])
+            dd_md = Path(res_dd["path"]).read_text(encoding="utf-8")
+            self.assertIn("*(1 tool call)*", dd_md)
+            self.assertNotIn("*(2 tool calls)*", dd_md)
+
+        # 2. Kimi context.append_message with non-user origin (skill_activation) must not leak
+        #    as a fake user turn in session mode or falsely set running=True in last mode.
+        kimi_sid = "session_f1000001-1111-4f10-8f10-f10000000001"
+        kimi_path = (
+            self.home / ".kimi-code" / "sessions" / "wd_1" / kimi_sid / "agents" / "main" / "wire.jsonl"
+        )
+        write_jsonl(
+            kimi_path,
+            [
+                {
+                    "type": "context.append_message",
+                    "time": 1796978000000,
+                    "message": {
+                        "role": "user",
+                        "origin": {"kind": "user"},
+                        "content": [{"type": "text", "text": "Genuine Kimi user prompt"}],
+                    },
+                },
+                {
+                    "type": "context.append_message",
+                    "time": 1796978001000,
+                    "message": {
+                        "role": "user",
+                        "origin": {"kind": "skill_activation", "skill": "demo"},
+                        "content": [{"type": "text", "text": "Skill tool loaded instructions..."}],
+                    },
+                },
+                {
+                    "type": "context.append_loop_event",
+                    "time": 1796978002000,
+                    "event": {
+                        "type": "content.part",
+                        "turnId": "1",
+                        "part": {"type": "text", "text": "Clean Kimi reply."},
+                    },
+                },
+                {
+                    "type": "context.append_message",
+                    "time": 1796978003000,
+                    "message": {
+                        "role": "user",
+                        "origin": {"kind": "skill_activation", "skill": "post"},
+                        "content": [{"type": "text", "text": "Skill tool loaded trailing instructions..."}],
+                    },
+                },
+            ],
+        )
+        kimi_pane = make_pane(
+            agent="kimi",
+            current_command="kimi",
+            session_id=kimi_sid,
+            active_path=str(kimi_path),
+        )
+        res_k_last, code = self._run_open(kimi_pane, mode="last")
+        self.assertEqual(code, 0)
+        self.assertFalse(res_k_last["running"])
+        self.assertIn("Clean Kimi reply.", Path(res_k_last["path"]).read_text(encoding="utf-8"))
+
+        res_k_sess, code = self._run_open(kimi_pane, mode="session")
+        self.assertEqual(code, 0)
+        self.assertFalse(res_k_sess["running"])
+        self.assertEqual(res_k_sess["turns"], 1)
+        k_sess_md = Path(res_k_sess["path"]).read_text(encoding="utf-8")
+        self.assertIn("Genuine Kimi user prompt", k_sess_md)
+        self.assertIn("Clean Kimi reply.", k_sess_md)
+        self.assertNotIn("Skill tool loaded", k_sess_md)
+
+        # 3. Claude same-message.id text(A) -> tool_use -> text(B): fast path matches full parse
+        claude_sid = "c1000001-1111-4c10-8c10-c10000000001"
+        claude_path = self.home / ".claude" / "projects" / "-tmp-proj" / f"{claude_sid}.jsonl"
+        write_jsonl(
+            claude_path,
+            [
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-11T09:20:00Z",
+                    "message": {"role": "user", "content": "Split test"},
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-11T09:20:01Z",
+                    "message": {
+                        "id": "msg_same_mid",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Before tool A"}],
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-11T09:20:02Z",
+                    "message": {
+                        "id": "msg_same_mid",
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "name": "Read"}],
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-11T09:20:03Z",
+                    "message": {
+                        "id": "msg_same_mid",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "After tool B"}],
+                    },
+                },
+            ],
+        )
+        claude_pane = make_pane(
+            agent="claude",
+            current_command="claude",
+            session_id=claude_sid,
+            active_path=str(claude_path),
+        )
+        res_cl_fast, code = self._run_open(claude_pane, mode="last")
+        self.assertEqual(code, 0)
+        cl_fast_md = Path(res_cl_fast["path"]).read_text(encoding="utf-8")
+        self.assertIn("After tool B", cl_fast_md)
+        self.assertNotIn("Before tool A", cl_fast_md)
+
+        # Force fallback path and confirm identical markdown & filename hash
+        with (
+            mock.patch.object(mod, "_scan_last_assistant_backward", return_value=None),
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[claude_pane]),
+            mock.patch.object(mod, "_tmux_display_message"),
+        ):
+            res_cl_fb, code_fb = mod.open_pane_session(
+                target="%329",
+                mode="last",
+                output_dir=self.out_dir,
+                open_viewer=False,
+                display=False,
+                home=self.home,
+                environment=self._base_env(),
+                now=self.now,
+            )
+        self.assertEqual(code_fb, 0)
+        self.assertEqual(res_cl_fb["path"], res_cl_fast["path"])
+
+        # 4. Antigravity JSON null content must never serialize as "None"
+        agy_sid = "a1000001-1111-4a10-8a10-a10000000001"
+        agy_path = (
+            self.home
+            / ".gemini"
+            / "antigravity-cli"
+            / "brain"
+            / agy_sid
+            / ".system_generated"
+            / "logs"
+            / "transcript_full.jsonl"
+        )
+        write_jsonl(
+            agy_path,
+            [
+                {"type": "USER_INPUT", "created_at": "2026-12-11T09:30:00Z", "content": None},
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-11T09:30:01Z",
+                    "content": "Actual reply before null tool step.",
+                },
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "created_at": "2026-12-11T09:30:02Z",
+                    "content": None,
+                    "tool_calls": [{"name": "read_file"}],
+                },
+            ],
+        )
+        agy_pane = make_pane(
+            agent="antigravity",
+            current_command="agy",
+            session_id=agy_sid,
+            active_path=str(agy_path),
+        )
+        res_agy, code = self._run_open(agy_pane, mode="last")
+        self.assertEqual(code, 0)
+        self.assertTrue(res_agy["running"])
+        agy_md = Path(res_agy["path"]).read_text(encoding="utf-8")
+        self.assertIn("Actual reply before null tool step.", agy_md)
+        self.assertNotIn("\nNone", agy_md)
+
+        # 5. Unwritable output_dir returns ok=False, code=1, and displays error toast
+        blocker = self.home / "file-blocking-dir"
+        blocker.write_text("not a directory", encoding="utf-8")
+        blocked_out = blocker / "nested"
+        with (
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[claude_pane]),
+            mock.patch.object(mod, "_tmux_display_message") as toast_spy,
+        ):
+            res_werr, code_werr = mod.open_pane_session(
+                target="%329",
+                mode="last",
+                output_dir=blocked_out,
+                open_viewer=False,
+                display=True,
+                home=self.home,
+                environment=self._base_env(),
+                now=self.now,
+            )
+        self.assertEqual(code_werr, 1)
+        self.assertFalse(res_werr["ok"])
+        self.assertFalse(res_werr["opened"])
+        self.assertIn("Failed to write Markdown", res_werr["banner"])
+        toast_spy.assert_called_once()
+        self.assertIn("Failed to write Markdown", toast_spy.call_args.args[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

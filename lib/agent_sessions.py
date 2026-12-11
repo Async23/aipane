@@ -2661,6 +2661,173 @@ def export_sources(
         raise
 
 
+_NON_TEXT_BLOCK_TYPES = frozenset(
+    {
+        "thinking",
+        "redacted_thinking",
+        "think",
+        "reasoning",
+        "toolCall",
+        "tool_call",
+        "tool-call",
+        "tool_use",
+        "server_tool_use",
+        "toolResult",
+        "tool_result",
+        "tool-result",
+        "web_search_tool_result",
+    }
+)
+_READER_MANAGED_FILE_RE = re.compile(
+    r"^[a-z0-9_]+-[A-Za-z0-9_]+-(?:last|session)-[0-9a-f]{8}\.md$"
+)
+
+
+def _join_text_blocks(parts: Sequence[str], *, strip: bool = True) -> str:
+    """Join discrete text blocks without duplicating existing newline boundaries."""
+    out = ""
+    for raw in parts:
+        if not raw or not raw.strip():
+            continue
+        if not out:
+            out = raw
+        elif out.endswith("\n") or raw.startswith("\n"):
+            out = out + raw
+        else:
+            out = out + "\n\n" + raw
+    return out.strip() if strip else out
+
+
+def _extract_claude_user_text(content: Any) -> str:
+    """Extract genuine user text from a Claude user message, skipping tool_result blocks."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        if content.get("type") == "tool_result":
+            return ""
+        t = content.get("text")
+        return t if isinstance(t, str) else ""
+    if isinstance(content, list):
+        if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+            return ""
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif (
+                isinstance(item, dict)
+                and item.get("type") in (None, "text", "input_text")
+                and isinstance(item.get("text"), str)
+            ):
+                parts.append(item["text"])
+        return _join_text_blocks(parts)
+    return ""
+
+
+def _extract_claude_assistant_text(content: Any) -> str:
+    """Extract assistant reply text from a Claude message, skipping thinking/tool_use."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        if content.get("type") in (None, "text") and isinstance(content.get("text"), str):
+            return content["text"]
+        return ""
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif (
+                isinstance(item, dict)
+                and item.get("type") in (None, "text")
+                and isinstance(item.get("text"), str)
+            ):
+                parts.append(item["text"])
+        return _join_text_blocks(parts)
+    return ""
+
+
+def _extract_non_thinking_text(content: Any) -> str:
+    """Extract text blocks while skipping thinking and tool blocks."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        if content.get("type") in _NON_TEXT_BLOCK_TYPES:
+            return ""
+        t = content.get("text") or content.get("content")
+        return t if isinstance(t, str) else ""
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                if item.get("type") in _NON_TEXT_BLOCK_TYPES:
+                    continue
+                t = item.get("text") or item.get("content")
+                if isinstance(t, str):
+                    parts.append(t)
+        return _join_text_blocks(parts)
+    return ""
+
+
+def _extract_record_timestamp(agent: str, rec: dict[str, Any]) -> str:
+    ts: Any = rec.get("timestamp") or rec.get("created_at") or rec.get("time") or ""
+    if not ts and agent in ("mcode", "pi"):
+        msg = rec.get("message")
+        if isinstance(msg, dict):
+            ts = msg.get("timestamp") or ""
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        sec = ts / 1000.0 if ts > 1e12 else float(ts)
+        return iso_local(sec)
+    if isinstance(ts, str):
+        return ts.strip()
+    return ""
+
+
+def _parse_timestamp_local(ts: Any) -> dt.datetime | None:
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+        sec = ts / 1000.0 if ts > 1e12 else float(ts)
+        try:
+            return dt.datetime.fromtimestamp(sec).astimezone()
+        except (OSError, OverflowError, ValueError):
+            return None
+    if isinstance(ts, str):
+        s = ts.strip()
+        if not s:
+            return None
+        try:
+            num = float(s)
+            sec = num / 1000.0 if num > 1e12 else num
+            return dt.datetime.fromtimestamp(sec).astimezone()
+        except (OSError, OverflowError, ValueError):
+            pass
+        if s.endswith(("Z", "z")):
+            s = s[:-1] + "+00:00"
+        try:
+            parsed = dt.datetime.fromisoformat(s)
+        except ValueError:
+            return None
+        return parsed.astimezone()
+    return None
+
+
+def _format_local_datetime(ts: Any, fallback_mtime: float | None = None) -> str:
+    parsed = _parse_timestamp_local(ts)
+    if parsed is None and fallback_mtime is not None:
+        parsed = _parse_timestamp_local(fallback_mtime)
+    if parsed is None:
+        return ""
+    return parsed.strftime("%Y-%m-%d %H:%M")
+
+
+def _format_local_hhmm(ts: Any) -> str:
+    parsed = _parse_timestamp_local(ts)
+    if parsed is None:
+        return ""
+    return parsed.strftime("%H:%M")
+
+
 def _parse_timeline_events_with_stats(
     agent: str,
     path: Path,
@@ -2673,12 +2840,18 @@ def _parse_timeline_events_with_stats(
     expected_sid: str | None = None,
     require_header: bool = False,
     expected_inode: tuple[int, int] | None = None,
+    for_reader: bool = False,
 ) -> tuple[list[dict[str, Any]], int, int, int, list[str]]:
     events: list[dict[str, Any]] = []
     total_records = 0
     superseded_records = 0
     malformed_lines = 0
     parse_warnings: list[str] = []
+    last_claude_mid: str | None = None
+    last_kimi_part_open = False
+    last_kimi_turn_id: str | None = None
+    last_kimi_prompt_text: str | None = None
+    seen_dsh_call_ids: set[str] = set()
 
     def fmt(text: str) -> str:
         return text.strip() if full else clean_preview(text, 300)
@@ -2820,20 +2993,24 @@ def _parse_timeline_events_with_stats(
                                 "text": fmt(txt),
                             }
                         )
-                elif pt in ("function_call", "custom_tool_call"):
+                elif pt in (
+                    ("function_call", "custom_tool_call", "web_search_call", "local_shell_call")
+                    if for_reader
+                    else ("function_call", "custom_tool_call")
+                ):
                     events.append(
                         {
                             "line": idx,
                             "ts": ts,
                             "kind": "tool_call",
-                            "tool": p.get("name"),
+                            "tool": p.get("name") or pt,
                         }
                     )
 
         elif agent == "antigravity":
             t = rec.get("type")
             if t == "USER_INPUT":
-                txt = str(rec.get("content", ""))
+                txt = str(rec.get("content") or "")
                 m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", txt, re.S)
                 if m:
                     txt = m.group(1)
@@ -2847,7 +3024,7 @@ def _parse_timeline_events_with_stats(
                         }
                     )
             elif t == "PLANNER_RESPONSE":
-                txt = str(rec.get("content", ""))
+                txt = str(rec.get("content") or "")
                 tcs = rec.get("tool_calls")
                 if txt.strip():
                     events.append(
@@ -2872,12 +3049,17 @@ def _parse_timeline_events_with_stats(
 
         elif agent == "claude":
             t = rec.get("type")
-            if t == "user" and not rec.get("isMeta"):
+            if t == "user" and not rec.get("isMeta") and (not for_reader or not rec.get("isCompactSummary")):
                 msg = rec.get("message")
                 if not isinstance(msg, dict):
                     continue
-                txt = extract_text_from_content(msg.get("content"))
+                txt = (
+                    _extract_claude_user_text(msg.get("content"))
+                    if for_reader
+                    else extract_text_from_content(msg.get("content"))
+                )
                 if txt.strip() and not is_noise_user_text(txt):
+                    last_claude_mid = None
                     events.append(
                         {
                             "line": idx,
@@ -2891,19 +3073,37 @@ def _parse_timeline_events_with_stats(
                 if not isinstance(msg, dict):
                     continue
                 content = msg.get("content") or []
-                txt = extract_text_from_content(content)
+                txt = (
+                    _extract_claude_assistant_text(content)
+                    if for_reader
+                    else extract_text_from_content(content)
+                )
+                msg_id = msg.get("id") if isinstance(msg.get("id"), str) else ""
                 if txt.strip():
-                    events.append(
-                        {
-                            "line": idx,
-                            "ts": ts,
-                            "kind": "assistant",
-                            "text": fmt(txt),
-                        }
-                    )
+                    if (
+                        for_reader
+                        and msg_id
+                        and last_claude_mid == msg_id
+                        and events
+                        and events[-1]["kind"] == "assistant"
+                    ):
+                        events[-1]["text"] = _join_text_blocks([events[-1]["text"], fmt(txt)])
+                        if ts:
+                            events[-1]["ts"] = ts
+                    else:
+                        events.append(
+                            {
+                                "line": idx,
+                                "ts": ts,
+                                "kind": "assistant",
+                                "text": fmt(txt),
+                            }
+                        )
+                        last_claude_mid = msg_id or None
                 if isinstance(content, list):
                     for block in content:
                         if isinstance(block, dict) and block.get("type") == "tool_use":
+                            last_claude_mid = None
                             events.append(
                                 {
                                     "line": idx,
@@ -2918,6 +3118,13 @@ def _parse_timeline_events_with_stats(
                 msg = rec.get("message")
                 if not isinstance(msg, dict):
                     continue
+                if for_reader and not ts:
+                    msg_ts = msg.get("timestamp")
+                    if isinstance(msg_ts, (int, float)) and not isinstance(msg_ts, bool):
+                        sec = msg_ts / 1000.0 if msg_ts > 1e12 else float(msg_ts)
+                        ts = iso_local(sec)
+                    elif isinstance(msg_ts, str):
+                        ts = msg_ts
                 role = msg.get("role")
                 content = msg.get("content")
                 if role == "user":
@@ -2932,7 +3139,11 @@ def _parse_timeline_events_with_stats(
                             }
                         )
                 elif role == "assistant":
-                    txt = extract_text_from_content(content)
+                    txt = (
+                        _extract_non_thinking_text(content)
+                        if for_reader
+                        else extract_text_from_content(content)
+                    )
                     if txt.strip():
                         events.append(
                             {
@@ -2975,7 +3186,12 @@ def _parse_timeline_events_with_stats(
             elif t == "assistant/message":
                 raw_msg = data.get("message")
                 msg = raw_msg if isinstance(raw_msg, dict) else data
-                txt = extract_text_from_content(msg.get("content"))
+                content = msg.get("content")
+                txt = (
+                    _extract_non_thinking_text(content)
+                    if for_reader
+                    else extract_text_from_content(content)
+                )
                 if txt.strip():
                     events.append(
                         {
@@ -2985,7 +3201,44 @@ def _parse_timeline_events_with_stats(
                             "text": fmt(txt),
                         }
                     )
+                if for_reader and isinstance(content, list):
+                    for block in content:
+                        if isinstance(block, dict) and block.get("type") in (
+                            "tool-call",
+                            "tool_call",
+                            "toolCall",
+                            "tool_use",
+                        ):
+                            raw_cid = (
+                                block.get("id")
+                                or block.get("callId")
+                                or block.get("toolCallId")
+                            )
+                            cid = str(raw_cid) if raw_cid not in (None, "") else ""
+                            if cid:
+                                if cid in seen_dsh_call_ids:
+                                    continue
+                                seen_dsh_call_ids.add(cid)
+                            events.append(
+                                {
+                                    "line": idx,
+                                    "ts": ts,
+                                    "kind": "tool_call",
+                                    "tool": block.get("toolName") or block.get("name"),
+                                }
+                            )
             elif t in ("tool/call", "tool/start"):
+                if for_reader:
+                    raw_cid = (
+                        data.get("callId")
+                        or data.get("id")
+                        or data.get("toolCallId")
+                    )
+                    cid = str(raw_cid) if raw_cid not in (None, "") else ""
+                    if cid:
+                        if cid in seen_dsh_call_ids:
+                            continue
+                        seen_dsh_call_ids.add(cid)
                 events.append(
                     {
                         "line": idx,
@@ -3007,6 +3260,8 @@ def _parse_timeline_events_with_stats(
                 if full:
                     if events and events[-1]["kind"] == kind:
                         events[-1]["text"] += txt
+                        if for_reader and ts and not events[-1]["ts"]:
+                            events[-1]["ts"] = ts
                     elif txt.strip():
                         events.append(
                             {
@@ -3044,20 +3299,48 @@ def _parse_timeline_events_with_stats(
         elif agent == "kimi":
             t = rec.get("type")
             if t == "context.append_message":
+                last_kimi_part_open = False
+                last_kimi_turn_id = None
                 msg = rec.get("message")
                 if isinstance(msg, dict):
                     role = msg.get("role")
                     if role in ("user", "assistant"):
-                        txt = extract_text_from_content(msg.get("content"))
-                        if txt.strip() and (role != "user" or not is_noise_user_text(txt)):
-                            events.append(
-                                {
-                                    "line": idx,
-                                    "ts": ts,
-                                    "kind": role,
-                                    "text": fmt(txt),
-                                }
+                        if for_reader and role == "user":
+                            origin = (
+                                msg.get("origin")
+                                if msg.get("origin") is not None
+                                else rec.get("origin")
                             )
+                            if origin is not None and not (
+                                isinstance(origin, dict) and origin.get("kind") == "user"
+                            ):
+                                continue
+                        txt = (
+                            _extract_non_thinking_text(msg.get("content"))
+                            if (for_reader and role == "assistant")
+                            else extract_text_from_content(msg.get("content"))
+                        )
+                        if txt.strip() and (role != "user" or not is_noise_user_text(txt)):
+                            formatted = fmt(txt)
+                            if (
+                                for_reader
+                                and role == "user"
+                                and last_kimi_prompt_text is not None
+                                and events
+                                and events[-1]["kind"] == "user"
+                                and events[-1]["text"] == formatted
+                            ):
+                                last_kimi_prompt_text = None
+                            else:
+                                last_kimi_prompt_text = None
+                                events.append(
+                                    {
+                                        "line": idx,
+                                        "ts": ts,
+                                        "kind": role,
+                                        "text": formatted,
+                                    }
+                                )
             elif t == "context.append_loop_event":
                 ev = rec.get("event")
                 if isinstance(ev, dict):
@@ -3065,17 +3348,48 @@ def _parse_timeline_events_with_stats(
                     if et == "content.part":
                         part = ev.get("part")
                         if isinstance(part, dict) and part.get("type") == "text":
+                            last_kimi_prompt_text = None
                             txt = str(part.get("text") or "")
                             if txt.strip():
-                                events.append(
-                                    {
-                                        "line": idx,
-                                        "ts": ts,
-                                        "kind": "assistant",
-                                        "text": fmt(txt),
-                                    }
+                                turn_id = (
+                                    str(ev.get("turnId"))
+                                    if ev.get("turnId") not in (None, "")
+                                    else None
                                 )
+                                same_turn = (
+                                    last_kimi_turn_id is None
+                                    or turn_id is None
+                                    or last_kimi_turn_id == turn_id
+                                )
+                                if (
+                                    for_reader
+                                    and last_kimi_part_open
+                                    and same_turn
+                                    and events
+                                    and events[-1]["kind"] == "assistant"
+                                ):
+                                    events[-1]["text"] = _join_text_blocks(
+                                        [events[-1]["text"], txt], strip=False
+                                    )
+                                    if ts:
+                                        events[-1]["ts"] = ts
+                                    if turn_id is not None:
+                                        last_kimi_turn_id = turn_id
+                                else:
+                                    events.append(
+                                        {
+                                            "line": idx,
+                                            "ts": ts,
+                                            "kind": "assistant",
+                                            "text": txt if (for_reader and full) else fmt(txt),
+                                        }
+                                    )
+                                    last_kimi_part_open = True
+                                    last_kimi_turn_id = turn_id
                     elif et == "tool.call":
+                        last_kimi_part_open = False
+                        last_kimi_turn_id = None
+                        last_kimi_prompt_text = None
                         events.append(
                             {
                                 "line": idx,
@@ -3084,11 +3398,35 @@ def _parse_timeline_events_with_stats(
                                 "tool": ev.get("name"),
                             }
                         )
+            elif for_reader and t == "turn.prompt":
+                last_kimi_part_open = False
+                last_kimi_turn_id = None
+                origin = rec.get("origin")
+                if origin is None or (isinstance(origin, dict) and origin.get("kind") == "user"):
+                    txt = extract_text_from_content(rec.get("input"))
+                    if txt.strip() and not is_noise_user_text(txt):
+                        formatted = fmt(txt)
+                        events.append(
+                            {
+                                "line": idx,
+                                "ts": ts,
+                                "kind": "user",
+                                "text": formatted,
+                            }
+                        )
+                        last_kimi_prompt_text = formatted
+            elif for_reader and t in ("turn.ended", "agent.turn.ended", "agent.turn.started"):
+                last_kimi_part_open = False
+                last_kimi_turn_id = None
+                last_kimi_prompt_text = None
             else:
                 role = rec.get("role")
                 if role in ("user", "assistant"):
+                    last_kimi_part_open = False
+                    last_kimi_turn_id = None
+                    last_kimi_prompt_text = None
                     txt = extract_text_from_content(rec.get("content"))
-                    if txt.strip():
+                    if txt.strip() and (not for_reader or role != "user" or not is_noise_user_text(txt)):
                         events.append(
                             {
                                 "line": idx,
@@ -3147,7 +3485,7 @@ def _parse_timeline_events_with_stats(
                                 }
                             )
 
-    if agent == "grok" and full:
+    if full and (agent == "grok" or (agent == "kimi" and for_reader)):
         for ev in events:
             if "text" in ev:
                 ev["text"] = ev["text"].strip()
@@ -4469,6 +4807,1210 @@ def yank_pane_session(
     }, 0
 
 
+@dataclass
+class _ReaderRecordInfo:
+    has_user: bool = False
+    has_assistant: bool = False
+    assistant_text: str = ""
+    has_tool_call: bool = False
+    has_activity_after_assistant_in_same_record: bool = False
+    ts: str = ""
+    claude_msg_id: str = ""
+    is_claude_assistant: bool = False
+    is_kimi_part: bool = False
+    kimi_turn_id: str = ""
+    is_kimi_boundary: bool = False
+    kimi_prompt_user: bool = False
+
+
+@dataclass
+class _LastAssistantResult:
+    text: str
+    ts: str
+    running_from_log: bool
+    source_path: Path
+
+
+def _classify_reader_record(agent: str, rec: dict[str, Any]) -> _ReaderRecordInfo | None:
+    ts = _extract_record_timestamp(agent, rec)
+
+    if agent == "codex":
+        if rec.get("type") != "response_item":
+            return None
+        p = rec.get("payload")
+        if not isinstance(p, dict):
+            return None
+        pt = p.get("type")
+        if pt == "message":
+            role = p.get("role")
+            if role == "user":
+                txt = extract_text_from_content(p.get("content"))
+                if txt.strip() and not is_noise_user_text(txt):
+                    return _ReaderRecordInfo(has_user=True, ts=ts)
+            elif role == "assistant":
+                txt = extract_text_from_content(p.get("content"))
+                if txt.strip():
+                    return _ReaderRecordInfo(has_assistant=True, assistant_text=txt.strip(), ts=ts)
+        elif pt in ("function_call", "custom_tool_call", "web_search_call", "local_shell_call"):
+            return _ReaderRecordInfo(has_tool_call=True, ts=ts)
+        return None
+
+    if agent == "antigravity":
+        t = rec.get("type")
+        if t == "USER_INPUT":
+            txt = str(rec.get("content") or "")
+            m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", txt, re.S)
+            if m:
+                txt = m.group(1)
+            if txt.strip():
+                return _ReaderRecordInfo(has_user=True, ts=ts)
+        elif t == "PLANNER_RESPONSE":
+            txt = str(rec.get("content") or "")
+            tcs = rec.get("tool_calls")
+            has_tc = isinstance(tcs, list) and any(isinstance(tc, dict) for tc in tcs)
+            has_asst = bool(txt.strip())
+            if has_asst or has_tc:
+                return _ReaderRecordInfo(
+                    has_assistant=has_asst,
+                    assistant_text=txt.strip() if has_asst else "",
+                    has_tool_call=has_tc,
+                    has_activity_after_assistant_in_same_record=bool(has_asst and has_tc),
+                    ts=ts,
+                )
+        return None
+
+    if agent == "claude":
+        t = rec.get("type")
+        if t == "user" and not rec.get("isMeta") and not rec.get("isCompactSummary"):
+            msg = rec.get("message")
+            if isinstance(msg, dict):
+                txt = _extract_claude_user_text(msg.get("content"))
+                if txt.strip() and not is_noise_user_text(txt):
+                    return _ReaderRecordInfo(has_user=True, ts=ts)
+            return None
+        if t == "assistant":
+            msg = rec.get("message")
+            if not isinstance(msg, dict):
+                return None
+            content = msg.get("content") or []
+            msg_id = msg.get("id") if isinstance(msg.get("id"), str) else ""
+            txt = _extract_claude_assistant_text(content)
+            has_tc = isinstance(content, list) and any(
+                isinstance(b, dict) and b.get("type") == "tool_use" for b in content
+            )
+            has_asst = bool(txt.strip())
+            return _ReaderRecordInfo(
+                has_assistant=has_asst,
+                assistant_text=txt.strip() if has_asst else "",
+                has_tool_call=has_tc,
+                has_activity_after_assistant_in_same_record=bool(has_asst and has_tc),
+                ts=ts,
+                claude_msg_id=msg_id,
+                is_claude_assistant=True,
+            )
+        return None
+
+    if agent == "pi":
+        if rec.get("type") != "message":
+            return None
+        msg = rec.get("message")
+        if not isinstance(msg, dict):
+            return None
+        role = msg.get("role")
+        content = msg.get("content")
+        if role == "user":
+            txt = extract_text_from_content(content)
+            if txt.strip() and not is_noise_user_text(txt):
+                return _ReaderRecordInfo(has_user=True, ts=ts)
+        elif role == "assistant":
+            txt = _extract_non_thinking_text(content)
+            has_tc = isinstance(content, list) and any(
+                isinstance(b, dict) and b.get("type") == "toolCall" for b in content
+            )
+            has_asst = bool(txt.strip())
+            if has_asst or has_tc:
+                return _ReaderRecordInfo(
+                    has_assistant=has_asst,
+                    assistant_text=txt.strip() if has_asst else "",
+                    has_tool_call=has_tc,
+                    has_activity_after_assistant_in_same_record=bool(has_asst and has_tc),
+                    ts=ts,
+                )
+        return None
+
+    if agent == "dsh":
+        t = rec.get("type")
+        data = rec.get("data")
+        if not isinstance(data, dict):
+            return None
+        if t == "user/message":
+            src = data.get("source")
+            if isinstance(src, dict) and src.get("kind") == "user":
+                txt = extract_text_from_content(data.get("content"))
+                if txt.strip() and not is_noise_user_text(txt):
+                    return _ReaderRecordInfo(has_user=True, ts=ts)
+        elif t == "assistant/message":
+            raw_msg = data.get("message")
+            msg = raw_msg if isinstance(raw_msg, dict) else data
+            content = msg.get("content")
+            txt = _extract_non_thinking_text(content)
+            has_tc = isinstance(content, list) and any(
+                isinstance(b, dict)
+                and b.get("type") in ("tool-call", "tool_call", "toolCall", "tool_use")
+                for b in content
+            )
+            has_asst = bool(txt.strip())
+            if has_asst or has_tc:
+                return _ReaderRecordInfo(
+                    has_assistant=has_asst,
+                    assistant_text=txt.strip() if has_asst else "",
+                    has_tool_call=has_tc,
+                    has_activity_after_assistant_in_same_record=bool(has_asst and has_tc),
+                    ts=ts,
+                )
+        elif t in ("tool/call", "tool/start"):
+            return _ReaderRecordInfo(has_tool_call=True, ts=ts)
+        return None
+
+    if agent == "kimi":
+        t = rec.get("type")
+        if t == "context.append_message":
+            msg = rec.get("message")
+            if isinstance(msg, dict):
+                role = msg.get("role")
+                if role == "user":
+                    origin = (
+                        msg.get("origin")
+                        if msg.get("origin") is not None
+                        else rec.get("origin")
+                    )
+                    if origin is not None and not (
+                        isinstance(origin, dict) and origin.get("kind") == "user"
+                    ):
+                        return None
+                    txt = extract_text_from_content(msg.get("content"))
+                    if txt.strip() and not is_noise_user_text(txt):
+                        return _ReaderRecordInfo(has_user=True, ts=ts)
+                elif role == "assistant":
+                    txt = _extract_non_thinking_text(msg.get("content"))
+                    if txt.strip():
+                        return _ReaderRecordInfo(has_assistant=True, assistant_text=txt.strip(), ts=ts)
+            return None
+        if t == "context.append_loop_event":
+            ev = rec.get("event")
+            if isinstance(ev, dict):
+                et = ev.get("type")
+                if et == "content.part":
+                    part = ev.get("part")
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        txt = str(part.get("text") or "")
+                        if txt.strip():
+                            turn_id = (
+                                str(ev.get("turnId"))
+                                if ev.get("turnId") not in (None, "")
+                                else ""
+                            )
+                            return _ReaderRecordInfo(
+                                has_assistant=True,
+                                assistant_text=txt,
+                                ts=ts,
+                                is_kimi_part=True,
+                                kimi_turn_id=turn_id,
+                            )
+                    return None
+                if et == "tool.call":
+                    return _ReaderRecordInfo(has_tool_call=True, ts=ts)
+            return None
+        if t == "turn.prompt":
+            origin = rec.get("origin")
+            is_user_origin = origin is None or (isinstance(origin, dict) and origin.get("kind") == "user")
+            txt = extract_text_from_content(rec.get("input")) if is_user_origin else ""
+            has_prompt = bool(txt.strip() and not is_noise_user_text(txt))
+            return _ReaderRecordInfo(is_kimi_boundary=True, kimi_prompt_user=has_prompt, ts=ts)
+        if t in ("turn.ended", "agent.turn.ended", "agent.turn.started"):
+            return _ReaderRecordInfo(is_kimi_boundary=True, ts=ts)
+        role = rec.get("role")
+        if role == "user":
+            txt = extract_text_from_content(rec.get("content"))
+            if txt.strip() and not is_noise_user_text(txt):
+                return _ReaderRecordInfo(has_user=True, ts=ts)
+        elif role == "assistant":
+            txt = extract_text_from_content(rec.get("content"))
+            if txt.strip():
+                return _ReaderRecordInfo(has_assistant=True, assistant_text=txt.strip(), ts=ts)
+        return None
+
+    if agent == "mcode":
+        msg = rec.get("message")
+        if not isinstance(msg, dict):
+            return None
+        role = msg.get("role")
+        if role == "user":
+            txt = _extract_mcode_user_text(msg)
+            if txt.strip() and not is_noise_user_text(txt):
+                return _ReaderRecordInfo(has_user=True, ts=ts)
+        elif role == "assistant":
+            content = msg.get("content")
+            txt = _extract_mcode_assistant_text(content)
+            has_tc = isinstance(content, list) and any(
+                isinstance(b, dict) and b.get("type") == "toolCall" for b in content
+            )
+            has_asst = bool(txt.strip())
+            if has_asst or has_tc:
+                return _ReaderRecordInfo(
+                    has_assistant=has_asst,
+                    assistant_text=txt.strip() if has_asst else "",
+                    has_tool_call=has_tc,
+                    has_activity_after_assistant_in_same_record=bool(has_asst and has_tc),
+                    ts=ts,
+                )
+        return None
+
+    return None
+
+
+def _scan_last_assistant_backward(
+    agent: str,
+    path: Path,
+    *,
+    max_ordinal_exclusive: int | None = None,
+    max_byte_offset_exclusive: int | None = None,
+    chunk_bytes: int = 512 * 1024,
+    max_scan_bytes: int = 16 * 1024 * 1024,
+) -> _LastAssistantResult | None:
+    """Fast-path backward scan from EOF for the latest untruncated assistant reply."""
+    if agent == "grok" or _is_zstd_path(path):
+        return None
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return None
+    end_pos = (
+        min(file_size, max_byte_offset_exclusive)
+        if max_byte_offset_exclusive is not None
+        else file_size
+    )
+    if end_pos <= 0:
+        return None
+
+    saw_trailing_activity = False
+    collected_rev: list[str] = []
+    result_ts = ""
+    claude_target_mid: str | None = None
+    kimi_collecting_parts = False
+    kimi_turn_id: str | None = None
+    group_closed = False
+    hit_budget = False
+
+    def _handle_line(raw: bytes) -> bool:
+        nonlocal saw_trailing_activity, result_ts, claude_target_mid
+        nonlocal kimi_collecting_parts, kimi_turn_id, group_closed
+        stripped_b = raw.strip()
+        if not stripped_b:
+            return False
+        try:
+            rec = json.loads(stripped_b.decode("utf-8", errors="replace"))
+        except Exception:
+            return False
+        if not isinstance(rec, dict):
+            return False
+        if (
+            agent == "codex"
+            and max_ordinal_exclusive is not None
+            and isinstance(rec.get("ordinal"), int)
+            and not isinstance(rec.get("ordinal"), bool)
+            and rec["ordinal"] >= max_ordinal_exclusive
+        ):
+            return False
+
+        info = _classify_reader_record(agent, rec)
+        if info is None:
+            return False
+
+        if not collected_rev:
+            if info.has_assistant:
+                collected_rev.append(info.assistant_text)
+                result_ts = info.ts
+                if info.has_activity_after_assistant_in_same_record:
+                    saw_trailing_activity = True
+                if agent == "claude" and info.claude_msg_id:
+                    claude_target_mid = info.claude_msg_id
+                    return False
+                if agent == "kimi" and info.is_kimi_part:
+                    kimi_collecting_parts = True
+                    kimi_turn_id = info.kimi_turn_id or None
+                    return False
+                group_closed = True
+                return True
+            if info.has_user or info.has_tool_call or info.kimi_prompt_user:
+                saw_trailing_activity = True
+            return False
+
+        if claude_target_mid is not None:
+            if info.is_claude_assistant:
+                if info.claude_msg_id == claude_target_mid:
+                    if info.has_tool_call:
+                        group_closed = True
+                        return True
+                    if info.has_assistant:
+                        collected_rev.append(info.assistant_text)
+                        if not result_ts and info.ts:
+                            result_ts = info.ts
+                    return False
+                group_closed = True
+                return True
+            if info.has_user or info.has_tool_call:
+                group_closed = True
+                return True
+            return False
+
+        if kimi_collecting_parts:
+            if info.is_kimi_part:
+                if kimi_turn_id and info.kimi_turn_id and info.kimi_turn_id != kimi_turn_id:
+                    group_closed = True
+                    return True
+                if not kimi_turn_id and info.kimi_turn_id:
+                    kimi_turn_id = info.kimi_turn_id
+                if info.has_assistant:
+                    collected_rev.append(info.assistant_text)
+                    if not result_ts and info.ts:
+                        result_ts = info.ts
+                return False
+            if (
+                info.has_tool_call
+                or info.has_user
+                or info.has_assistant
+                or info.is_kimi_boundary
+                or info.kimi_prompt_user
+            ):
+                group_closed = True
+                return True
+            return False
+
+        group_closed = True
+        return True
+
+    scanned = 0
+    pos = end_pos
+    pending = b""
+    done = False
+    try:
+        with path.open("rb") as fh:
+            while pos > 0 and not done:
+                if scanned >= max_scan_bytes:
+                    hit_budget = True
+                    break
+                step = min(chunk_bytes, pos, max_scan_bytes - scanned)
+                pos -= step
+                scanned += step
+                fh.seek(pos)
+                data = fh.read(step) + pending
+                parts = data.split(b"\n")
+                pending = parts[0]
+                for raw in reversed(parts[1:]):
+                    if _handle_line(raw):
+                        done = True
+                        break
+            if not done and pos == 0 and pending.strip():
+                _handle_line(pending)
+    except OSError:
+        return None
+
+    if not collected_rev:
+        return None
+    if hit_budget and not group_closed and (claude_target_mid is not None or kimi_collecting_parts):
+        # Multi-record Claude/Kimi reply may have earlier parts before the scan budget;
+        # fall back to full parsing to guarantee completeness.
+        return None
+
+    text = _join_text_blocks(list(reversed(collected_rev)))
+    if not text:
+        return None
+    return _LastAssistantResult(
+        text=text,
+        ts=result_ts,
+        running_from_log=saw_trailing_activity,
+        source_path=path,
+    )
+
+
+def _extract_last_assistant_from_events(
+    tagged_events: Sequence[tuple[dict[str, Any], Path]],
+) -> _LastAssistantResult | None:
+    last_idx: int | None = None
+    for i in range(len(tagged_events) - 1, -1, -1):
+        ev, _ = tagged_events[i]
+        if ev.get("kind") == "assistant" and str(ev.get("text") or "").strip():
+            last_idx = i
+            break
+    if last_idx is None:
+        return None
+    ev, src_path = tagged_events[last_idx]
+    running_from_log = any(
+        later_ev.get("kind") in ("user", "tool_call")
+        for later_ev, _ in tagged_events[last_idx + 1 :]
+    )
+    return _LastAssistantResult(
+        text=str(ev.get("text") or "").strip(),
+        ts=str(ev.get("ts") or ""),
+        running_from_log=running_from_log,
+        source_path=src_path,
+    )
+
+
+def _resolve_pane_source_plans(
+    item: Any,
+    *,
+    env: dict[str, str],
+    home: Path | None = None,
+) -> tuple[list[_SourcePlan], list[str]]:
+    session_id = item.session_id
+    agent = item.agent
+    expected_active_path = Path(item.active_path).expanduser() if item.active_path else None
+    pane_codex_home: Path | None = None
+    unknown_pane_codex_home = False
+    local_env = dict(env)
+
+    if agent == "codex":
+        if item.storage_root:
+            pane_codex_home = Path(item.storage_root).expanduser()
+        elif expected_active_path is not None:
+            inferred = codex_sessions.infer_codex_home(expected_active_path)
+            if inferred:
+                pane_codex_home = Path(inferred)
+            else:
+                unknown_pane_codex_home = True
+        else:
+            unknown_pane_codex_home = True
+    elif agent == "mcode" and item.storage_root:
+        local_env["MINIMAX_DATA_DIR"] = item.storage_root
+
+    meta_cache: dict[Any, dict[str, Any] | None] = {}
+    rollout_index: dict[str, Path] = {}
+
+    if unknown_pane_codex_home:
+        sources: list[SessionFile] = []
+        target_agent = "codex"
+    else:
+        try:
+            sources = resolve_session_sources(
+                session_id=session_id,
+                agent=agent,
+                include_children=False,
+                home=home,
+                codex_home=pane_codex_home,
+                environment=local_env,
+                meta_cache=meta_cache,
+                rollout_index=rollout_index,
+                include_superseded=False,
+            )
+            target_agent = sources[0].agent
+        except FileNotFoundError:
+            if expected_active_path is not None and agent:
+                sources = []
+                target_agent = agent
+            elif agent == "codex":
+                chome = _codex_home(home, codex_home=pane_codex_home, environment=local_env)
+                alt, _ = codex_sessions.resolve_committed_head_detailed(
+                    session_id,
+                    chome,
+                    verify_header=True,
+                    rollout_index=rollout_index,
+                    meta_cache=meta_cache,
+                    sqlite_only=True,
+                )
+                if alt is None:
+                    sqlite_rows, _ = codex_sessions.query_sqlite_rollout_paths_detailed(
+                        session_id, chome
+                    )
+                    for _, sqlite_cand in sqlite_rows:
+                        alt = codex_sessions.resolve_alternate_rollout_path(
+                            sqlite_cand, chome, rollout_index=rollout_index, expected_sid=session_id
+                        )
+                        if alt is not None:
+                            break
+                if alt is not None:
+                    sources = []
+                    target_agent = "codex"
+                else:
+                    return [], []
+            else:
+                return [], []
+
+    _, warnings, plans = _plan_session_sources(
+        session_id,
+        target_agent,
+        sources,
+        home=home,
+        codex_home=pane_codex_home,
+        unknown_codex_home=unknown_pane_codex_home,
+        environment=local_env,
+        expected_active_path=expected_active_path,
+        include_superseded=False,
+        meta_cache=meta_cache,
+        rollout_index=rollout_index,
+    )
+    return plans, warnings
+
+
+def _collect_planned_reader_events(
+    plans: Sequence[_SourcePlan],
+) -> tuple[list[tuple[dict[str, Any], Path]], list[str]]:
+    tagged: list[tuple[dict[str, Any], Path]] = []
+    warnings: list[str] = []
+    for plan in plans:
+        sf = plan.sf
+        validation_ranges: list[tuple[int | None, int | None, bool]] = []
+        if plan.end_ordinal_exclusive is not None or plan.end_byte_offset is not None:
+            validation_ranges.append(
+                (plan.end_ordinal_exclusive, plan.end_byte_offset, plan.explicit_history_base)
+            )
+        for ir in plan.inherited_ranges:
+            if ir.get("end_ordinal_exclusive") is not None or ir.get("end_byte_offset") is not None:
+                validation_ranges.append(
+                    (ir.get("end_ordinal_exclusive"), ir.get("end_byte_offset"), True)
+                )
+        try:
+            evs, _, _, _, parse_warnings = _parse_timeline_events_with_stats(
+                sf.agent,
+                sf.path,
+                full=True,
+                max_ordinal_exclusive=plan.end_ordinal_exclusive,
+                max_byte_offset_exclusive=plan.end_byte_offset,
+                extra_ranges=plan.inherited_ranges,
+                validation_ranges=validation_ranges,
+                expected_sid=sf.session_id,
+                require_header=plan.require_header,
+                expected_inode=plan.expected_inode,
+                for_reader=True,
+            )
+        except (OSError, RuntimeError) as exc:
+            warnings.append(f"unreadable_source: {sf.path} ({exc})")
+            continue
+        if parse_warnings:
+            warnings.extend(parse_warnings)
+            if any("source_sid_changed_during_read" in w for w in parse_warnings):
+                continue
+        for ev in evs:
+            tagged.append((ev, sf.path))
+    return tagged, warnings
+
+
+def _short_sid_display(sid: str) -> str:
+    s = sid.strip()
+    if len(s) <= 12:
+        return s
+    if s.startswith("session_") and len(s) > 16:
+        return s[:16]
+    return s[:8]
+
+
+def _short_sid_filename(sid: str) -> str:
+    safe = re.sub(r"[^A-Za-z0-9_]+", "_", sid.strip()).strip("_")
+    if not safe:
+        return "session"
+    if safe.startswith("session_") and len(safe) > 16:
+        return safe[:16].rstrip("_") or "session"
+    return safe[:12].rstrip("_") or "session"
+
+
+def _safe_agent_filename(tag: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_]+", "_", tag.strip().lower()).strip("_") or "agent"
+
+
+def _clean_md_inline(text: str, max_len: int = 80) -> str:
+    cleaned = " ".join((text or "").split()).replace("`", "'")
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 1] + "…"
+    return cleaned
+
+
+def _safe_file_mtime(path: Path | None) -> float | None:
+    if path is None:
+        return None
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _render_last_reply_markdown(
+    item: Any,
+    text: str,
+    *,
+    ts: str,
+    fallback_mtime: float | None,
+    running: bool,
+) -> str:
+    tag = item.agent_alias or item.agent
+    short_sid = _short_sid_display(item.session_id)
+    parts = [f"`{tag}:{short_sid}`", f"`{item.coord}`"]
+    dt_str = _format_local_datetime(ts, fallback_mtime)
+    if dt_str:
+        parts.append(f"`{dt_str}`")
+    title = _clean_md_inline(item.title or "")
+    if title:
+        parts.append(f"`{title}`")
+    if running:
+        parts.append("`running (latest)`")
+    header = "> " + " · ".join(parts)
+    return f"{header}\n\n{text.strip()}\n"
+
+
+def _render_session_markdown(
+    item: Any,
+    events: Sequence[dict[str, Any]],
+    *,
+    fallback_mtime: float | None,
+    running: bool,
+) -> tuple[str, int]:
+    tag = item.agent_alias or item.agent
+    short_sid = _short_sid_display(item.session_id)
+    raw_title = " ".join((item.title or "").split())
+    heading = raw_title if raw_title else f"{tag}:{short_sid}"
+
+    latest_ts = ""
+    for ev in reversed(events):
+        if ev.get("kind") in ("user", "assistant") and ev.get("ts"):
+            if _parse_timestamp_local(ev.get("ts")) is not None:
+                latest_ts = str(ev["ts"])
+                break
+
+    turn_blocks: list[str] = []
+    turn_count = 0
+    in_turn = False
+    has_assistant_in_turn = False
+    pending_tool_calls = 0
+
+    for ev in events:
+        kind = ev.get("kind")
+        if kind == "tool_call":
+            if in_turn and has_assistant_in_turn:
+                pending_tool_calls += 1
+            continue
+        txt = str(ev.get("text") or "").strip()
+        if not txt:
+            continue
+        hhmm = _format_local_hhmm(ev.get("ts"))
+        ts_suffix = f" `{hhmm}`" if hhmm else ""
+        if kind == "user":
+            turn_count += 1
+            in_turn = True
+            has_assistant_in_turn = False
+            pending_tool_calls = 0
+            turn_blocks.append(f"## Turn {turn_count} · User{ts_suffix}\n\n{txt}")
+        elif kind == "assistant":
+            if not in_turn:
+                turn_count += 1
+                in_turn = True
+                has_assistant_in_turn = True
+                pending_tool_calls = 0
+                turn_blocks.append(f"## Turn {turn_count} · Assistant{ts_suffix}\n\n{txt}")
+            else:
+                if has_assistant_in_turn and pending_tool_calls > 0:
+                    tc_word = "tool call" if pending_tool_calls == 1 else "tool calls"
+                    turn_blocks.append(f"*({pending_tool_calls} {tc_word})*")
+                pending_tool_calls = 0
+                has_assistant_in_turn = True
+                turn_blocks.append(f"### Assistant{ts_suffix}\n\n{txt}")
+
+    turn_word = "turn" if turn_count == 1 else "turns"
+    meta_parts = [
+        f"`{tag}:{item.session_id}`",
+        f"`{item.coord}`",
+        f"`{turn_count} {turn_word}`",
+    ]
+    dt_str = _format_local_datetime(latest_ts, fallback_mtime)
+    if dt_str:
+        meta_parts.append(f"`{dt_str}`")
+    if running:
+        meta_parts.append("`running`")
+
+    meta_line = "> " + " · ".join(meta_parts)
+    body = "\n\n".join(turn_blocks)
+    return f"# {heading}\n\n{meta_line}\n\n---\n\n{body}\n", turn_count
+
+
+def _resolve_reader_output_dir(
+    output_dir: str | Path | None,
+    env: Mapping[str, str],
+    home: Path,
+) -> Path:
+    chosen: Path | None = None
+    if output_dir is not None:
+        raw = str(output_dir).strip()
+        if raw:
+            chosen = Path(raw).expanduser()
+    if chosen is None:
+        env_dir = (env.get("AIPANE_READER_DIR") or "").strip()
+        if env_dir:
+            chosen = Path(env_dir).expanduser()
+    if chosen is None:
+        xdg_cache = (env.get("XDG_CACHE_HOME") or "").strip()
+        if xdg_cache:
+            chosen = Path(xdg_cache).expanduser() / "aipane" / "reader"
+    if chosen is None:
+        chosen = home / ".cache" / "aipane" / "reader"
+    try:
+        return chosen.resolve()
+    except OSError:
+        return Path(os.path.abspath(str(chosen)))
+
+
+def _prune_reader_cache(
+    out_dir: Path,
+    *,
+    keep_path: Path | None = None,
+    now: float | None = None,
+    max_age_days: int = 7,
+    max_files: int = 50,
+) -> None:
+    """Best-effort pruning of managed reader Markdown files only."""
+    try:
+        entries = list(out_dir.iterdir())
+    except OSError:
+        return
+
+    now_ts = time.time() if now is None else now
+    cutoff = now_ts - max_age_days * 86400
+    keep_resolved = _path_cache_key(keep_path) if keep_path is not None else None
+
+    managed: list[tuple[float, Path]] = []
+    for entry in entries:
+        name = entry.name
+        if not _READER_MANAGED_FILE_RE.fullmatch(name):
+            continue
+        try:
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            st = entry.stat()
+        except OSError:
+            continue
+        if keep_resolved is not None and _path_cache_key(entry) == keep_resolved:
+            managed.append((st.st_mtime, entry))
+            continue
+        if st.st_mtime < cutoff:
+            try:
+                entry.unlink(missing_ok=True)
+            except OSError:
+                pass
+            continue
+        managed.append((st.st_mtime, entry))
+
+    if len(managed) <= max_files:
+        return
+
+    managed.sort(key=lambda pair: (pair[0], pair[1].name), reverse=True)
+    to_keep: set[Path] = set()
+    if keep_resolved is not None:
+        to_keep.add(keep_resolved)
+    for _, path in managed:
+        if len(to_keep) >= max_files:
+            break
+        to_keep.add(_path_cache_key(path))
+    for _, path in managed:
+        if _path_cache_key(path) not in to_keep:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _write_reader_markdown(
+    out_dir: Path,
+    *,
+    agent_tag: str,
+    session_id: str,
+    mode: str,
+    markdown_text: str,
+    now: float | None = None,
+) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    md_bytes = markdown_text.encode("utf-8")
+    digest8 = hashlib.sha256(md_bytes).hexdigest()[:8]
+    filename = f"{_safe_agent_filename(agent_tag)}-{_short_sid_filename(session_id)}-{mode}-{digest8}.md"
+    md_path = out_dir / filename
+
+    needs_write = True
+    if md_path.is_file():
+        try:
+            if md_path.read_bytes() == md_bytes:
+                needs_write = False
+        except OSError:
+            needs_write = True
+
+    if needs_write:
+        tmp_path = out_dir / f".tmp-{filename}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        try:
+            tmp_path.write_bytes(md_bytes)
+            os.replace(tmp_path, md_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    try:
+        if now is not None:
+            os.utime(md_path, (now, now))
+        elif not needs_write:
+            os.utime(md_path, None)
+    except OSError:
+        pass
+
+    _prune_reader_cache(out_dir, keep_path=md_path, now=now)
+    return md_path
+
+
+def _resolve_markdown_app(
+    app: str | None,
+    env: Mapping[str, str],
+) -> str:
+    raw = (app or "").strip()
+    if raw:
+        return raw
+    return (env.get("AIPANE_MARKDOWN_APP") or "").strip()
+
+
+def _build_opener_command(
+    md_path: Path,
+    app: str,
+    *,
+    platform: str | None = None,
+) -> list[str]:
+    plat = sys.platform if platform is None else platform
+    target = str(md_path)
+    if plat == "darwin":
+        if app:
+            return ["open", "-a", app, target]
+        return ["open", target]
+    if app:
+        return [app, target]
+    return ["xdg-open", target]
+
+
+def _format_open_banner(
+    item: Any,
+    *,
+    mode: str,
+    app: str,
+    opened: bool,
+    running: bool,
+    turns: int,
+) -> str:
+    tag = item.agent_alias or item.agent
+    verb = "Opened" if opened else "Saved"
+    if mode == "session":
+        turn_word = "turn" if turns == 1 else "turns"
+        detail = f"{turns} {turn_word}, running" if running else f"{turns} {turn_word}"
+        what = f"session ({detail})"
+    else:
+        what = "last reply (running)" if running else "last reply"
+    via = f" in {app}" if (opened and app) else ""
+    return f"{verb} [{tag} · {item.coord}] {what}{via}"
+
+
+def open_pane_session(
+    target: str | None = None,
+    *,
+    mode: str = "last",
+    app: str | None = None,
+    output_dir: str | Path | None = None,
+    open_viewer: bool = True,
+    display: bool = True,
+    home: Path | None = None,
+    environment: dict[str, str] | None = None,
+    now: float | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Export a live tmux AI pane's last reply or full session to Markdown and open it."""
+    import live_sessions
+
+    if mode not in ("last", "session"):
+        raise ValueError(f"unsupported mode: {mode!r}")
+
+    env = dict(os.environ if environment is None else environment)
+    resolved_home = (home or Path(env.get("HOME") or str(Path.home()))).expanduser()
+    raw_target = (target or "").strip()
+    if raw_target == ".":
+        lookup_target = env.get("TMUX_PANE") or "."
+    else:
+        lookup_target = raw_target or env.get("TMUX_PANE") or None
+
+    if lookup_target and (lookup_target.startswith("%") or ":" in lookup_target):
+        panes = live_sessions.list_live_panes(target=lookup_target, environment=env, home=home)
+        item = panes[0] if panes else None
+    else:
+        panes = live_sessions.list_live_panes(environment=env, home=home)
+        if lookup_target:
+            try:
+                item = live_sessions.resolve_pane_spec(
+                    lookup_target, panes, current_pane_id=env.get("TMUX_PANE", "")
+                )
+            except (FileNotFoundError, ValueError):
+                item = None
+        else:
+            item = next((p for p in panes if p.window_active and p.pane_active), None)
+
+    def _fail(
+        msg: str,
+        *,
+        pane_obj: Any = None,
+        warnings: list[str] | None = None,
+        extra: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], int]:
+        if display:
+            _tmux_display_message(msg, env)
+        payload: dict[str, Any] = {
+            "command": "open",
+            "ok": False,
+            "mode": mode,
+            "banner": msg,
+            "error": msg,
+        }
+        if pane_obj is not None:
+            payload["pane"] = pane_obj.as_dict()
+        if extra:
+            payload.update(extra)
+        if warnings:
+            payload["warnings"] = warnings
+        return payload, 1
+
+    if item is None:
+        return _fail(f"No live tmux pane found for {target or 'current pane'}")
+
+    if not item.agent:
+        return _fail(f"No AI agent in {item.coord} ({item.current_command})", pane_obj=item)
+
+    tag = item.agent_alias or item.agent
+    if not item.session_id:
+        return _fail(f"{tag} in {item.coord} has no active session yet", pane_obj=item)
+
+    warnings: list[str] = []
+    expected_active_path = Path(item.active_path).expanduser() if item.active_path else None
+    pane_is_active = item.activity in ("busy", "waiting")
+
+    if mode == "last":
+        last_res: _LastAssistantResult | None = None
+        tried_active_path = False
+
+        if expected_active_path is not None and expected_active_path.is_file():
+            id_ok, _ = _validate_anchor_identity(
+                expected_active_path, item.agent, item.session_id
+            )
+            if id_ok:
+                tried_active_path = True
+                if item.agent != "grok" and not _is_zstd_path(expected_active_path):
+                    last_res = _scan_last_assistant_backward(item.agent, expected_active_path)
+                else:
+                    try:
+                        evs, _, _, _, _ = _parse_timeline_events_with_stats(
+                            item.agent,
+                            expected_active_path,
+                            full=True,
+                            expected_sid=item.session_id,
+                            for_reader=True,
+                        )
+                        last_res = _extract_last_assistant_from_events(
+                            [(ev, expected_active_path) for ev in evs]
+                        )
+                    except (OSError, RuntimeError):
+                        last_res = None
+
+        if last_res is None:
+            plans, plan_warnings = _resolve_pane_source_plans(item, env=env, home=home)
+            warnings.extend(plan_warnings)
+            if not plans:
+                return _fail(
+                    f"{tag} in {item.coord} session log not found",
+                    pane_obj=item,
+                    warnings=warnings,
+                )
+
+            if not tried_active_path:
+                tail_plan = plans[-1]
+                if (
+                    tail_plan.sf.agent != "grok"
+                    and not _is_zstd_path(tail_plan.sf.path)
+                    and not tail_plan.inherited_ranges
+                ):
+                    last_res = _scan_last_assistant_backward(
+                        tail_plan.sf.agent,
+                        tail_plan.sf.path,
+                        max_ordinal_exclusive=tail_plan.end_ordinal_exclusive,
+                        max_byte_offset_exclusive=tail_plan.end_byte_offset,
+                    )
+
+            if last_res is None:
+                tagged_events, parse_warnings = _collect_planned_reader_events(plans)
+                warnings.extend(parse_warnings)
+                last_res = _extract_last_assistant_from_events(tagged_events)
+
+        if last_res is None:
+            return _fail(
+                f"{tag} in {item.coord} has no assistant reply yet",
+                pane_obj=item,
+                warnings=warnings,
+            )
+
+        running = pane_is_active or last_res.running_from_log
+        fallback_mtime = _safe_file_mtime(last_res.source_path)
+        markdown_text = _render_last_reply_markdown(
+            item,
+            last_res.text,
+            ts=last_res.ts,
+            fallback_mtime=fallback_mtime,
+            running=running,
+        )
+        turns_count = 1
+    else:
+        plans, plan_warnings = _resolve_pane_source_plans(item, env=env, home=home)
+        warnings.extend(plan_warnings)
+        if not plans:
+            return _fail(
+                f"{tag} in {item.coord} session log not found",
+                pane_obj=item,
+                warnings=warnings,
+            )
+
+        tagged_events, parse_warnings = _collect_planned_reader_events(plans)
+        warnings.extend(parse_warnings)
+        all_events = [ev for ev, _ in tagged_events]
+        has_any_msg = any(
+            ev.get("kind") in ("user", "assistant") and str(ev.get("text") or "").strip()
+            for ev in all_events
+        )
+        if not has_any_msg:
+            return _fail(
+                f"{tag} in {item.coord} has no messages yet",
+                pane_obj=item,
+                warnings=warnings,
+            )
+
+        last_asst_idx: int | None = None
+        for i in range(len(all_events) - 1, -1, -1):
+            if all_events[i].get("kind") == "assistant" and str(all_events[i].get("text") or "").strip():
+                last_asst_idx = i
+                break
+        if last_asst_idx is None:
+            running_from_log = True
+        else:
+            running_from_log = any(
+                ev.get("kind") in ("user", "tool_call")
+                for ev in all_events[last_asst_idx + 1 :]
+            )
+        running = pane_is_active or running_from_log
+
+        mtimes = [m for m in (_safe_file_mtime(p.sf.path) for p in plans) if m is not None]
+        fallback_mtime = max(mtimes) if mtimes else None
+        markdown_text, turns_count = _render_session_markdown(
+            item,
+            all_events,
+            fallback_mtime=fallback_mtime,
+            running=running,
+        )
+
+    resolved_app = _resolve_markdown_app(app, env)
+    out_dir = _resolve_reader_output_dir(output_dir, env, resolved_home)
+    try:
+        md_path = _write_reader_markdown(
+            out_dir,
+            agent_tag=tag,
+            session_id=item.session_id,
+            mode=mode,
+            markdown_text=markdown_text,
+            now=now,
+        )
+    except OSError as exc:
+        err_msg = f"Failed to write Markdown to {out_dir}: {clean_preview(str(exc), 120)}"
+        return _fail(
+            err_msg,
+            pane_obj=item,
+            warnings=warnings,
+            extra={
+                "app": resolved_app,
+                "opened": False,
+                "running": running,
+                "chars": len(markdown_text),
+                "turns": turns_count,
+            },
+        )
+
+    opened = False
+    if open_viewer:
+        cmd = _build_opener_command(md_path, resolved_app)
+        try:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            err_msg = f"Failed to open {resolved_app or cmd[0]}: {clean_preview(str(exc), 120)}"
+            return _fail(
+                err_msg,
+                pane_obj=item,
+                warnings=warnings,
+                extra={
+                    "path": str(md_path),
+                    "app": resolved_app,
+                    "opened": False,
+                    "running": running,
+                    "chars": len(markdown_text),
+                    "turns": turns_count,
+                },
+            )
+        if proc.returncode != 0:
+            err_detail = clean_preview(proc.stderr or proc.stdout or "", 120)
+            if err_detail:
+                err_msg = f"Failed to open {resolved_app or cmd[0]}: {err_detail}"
+            else:
+                err_msg = f"Failed to open {resolved_app or cmd[0]} (exit {proc.returncode})"
+            return _fail(
+                err_msg,
+                pane_obj=item,
+                warnings=warnings,
+                extra={
+                    "path": str(md_path),
+                    "app": resolved_app,
+                    "opened": False,
+                    "running": running,
+                    "chars": len(markdown_text),
+                    "turns": turns_count,
+                },
+            )
+        opened = True
+
+    banner = _format_open_banner(
+        item,
+        mode=mode,
+        app=resolved_app,
+        opened=opened,
+        running=running,
+        turns=turns_count,
+    )
+    if display:
+        _tmux_display_message(banner, env)
+
+    result: dict[str, Any] = {
+        "command": "open",
+        "ok": True,
+        "mode": mode,
+        "path": str(md_path),
+        "app": resolved_app,
+        "opened": opened,
+        "running": running,
+        "chars": len(markdown_text),
+        "turns": turns_count,
+        "banner": banner,
+        "pane": item.as_dict(),
+    }
+    if warnings:
+        result["warnings"] = warnings
+    return result, 0
+
+
 def _extract_turn_from_record(agent: str, rec: dict[str, Any], line_no: int) -> dict[str, Any] | None:
     """Extract a single compact user/assistant preview turn from a decoded JSONL record."""
     if agent == "codex":
@@ -5648,6 +7190,38 @@ def build_parser() -> argparse.ArgumentParser:
     p_yank.add_argument("--format", choices=("ref", "raw"), default="ref", help="Copy '<agent>:<id>' or raw ID (default: ref)")
     p_yank.add_argument("--no-display", action="store_true", help="Suppress tmux status-line confirmation message")
 
+    p_open = sub.add_parser(
+        "open",
+        help="Export a live tmux AI pane's last reply or full session to Markdown and open it",
+    )
+    p_open.add_argument("target", nargs="?", help="Optional pane ID or coordinate (defaults to current pane)")
+    p_open.add_argument(
+        "--mode",
+        choices=("last", "session"),
+        default="last",
+        help="Export last assistant reply or full session conversation (default: last)",
+    )
+    p_open.add_argument(
+        "--app",
+        default=None,
+        help="Markdown viewer app name (defaults to AIPANE_MARKDOWN_APP or OS default opener)",
+    )
+    p_open.add_argument(
+        "--output-dir",
+        default=None,
+        help="Directory for generated Markdown files (defaults to AIPANE_READER_DIR or ~/.cache/aipane/reader)",
+    )
+    p_open.add_argument(
+        "--no-open",
+        action="store_true",
+        help="Write the Markdown file without launching a viewer app",
+    )
+    p_open.add_argument(
+        "--no-display",
+        action="store_true",
+        help="Suppress tmux status-line confirmation message",
+    )
+
     p_preview = sub.add_parser("preview", help=argparse.SUPPRESS)
     p_preview.add_argument("--kind", choices=("live", "disk"), default="live")
     p_preview.add_argument("--pane", default="")
@@ -5690,6 +7264,17 @@ def main(argv: list[str] | None = None) -> int:
             result, code = yank_pane_session(
                 target=args.target,
                 fmt=args.format,
+                display=not args.no_display,
+            )
+            print(json.dumps(result, ensure_ascii=False))
+            return code
+        elif args.subcmd == "open":
+            result, code = open_pane_session(
+                target=args.target,
+                mode=args.mode,
+                app=args.app,
+                output_dir=args.output_dir,
+                open_viewer=not args.no_open,
                 display=not args.no_display,
             )
             print(json.dumps(result, ensure_ascii=False))

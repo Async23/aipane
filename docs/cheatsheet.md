@@ -13,6 +13,8 @@ also send complete prefix+key chords.
 | `Cmd+Opt+P` | interactive session & pane picker popup (`Enter` jump / resume / copy IDE, `Tab`+`Enter` or `^O`/`Alt+Enter` inject, `^Y` copy, `^F` raw `sid`, `Alt+1..4`/`^T` tabs, `^X` 2-step close, `^/` preview, `^R` refresh) |
 | `Cmd+Opt+Y` | copy current pane's AI session ref (`<agent>:<id>`) to clipboard |
 | `Cmd+Opt+Shift+Y` | in-place spatial multi-pane AI session copy pick in current window (`1-9`/click/`Space`, `o` others, `a` all, `c` clear, `f` toggle cyan `agent:sid` / magenta raw `sid`, `Enter` copy) |
+| `Cmd+Opt+O` | open current pane's last AI reply in a Markdown viewer (`aipane-sessions open --mode last`) |
+| `Cmd+Opt+Shift+O` | open current pane's full AI session in a Markdown viewer (`aipane-sessions open --mode session`) |
 | `Cmd+T` | new window |
 | `Cmd+W` | kill pane; centered confirm when the last pane runs an AI Tool |
 | `Cmd+Opt+W` | in-place spatial multi-pane close pick in current window (`1-9`/click/`Space`, `Tab`/`Shift+Tab` cursor, `o` others, `s` shells, `a` all, `i` invert, `c` clear, `Enter` close safe subset / arm confirm for AI, unknown, or full window, `y` confirm, `n` back, `Esc`/`q` cancel; last pane falls back to AI-guarded window close) |
@@ -164,10 +166,14 @@ unchanged; numbers beyond the buffer select its final line.
 | `prefix Q` / `Cmd+Opt+P` | interactive session & pane picker popup (`Live`/`Active`/`History`/`All`; `Enter` jump or resume, `^O` inject, `^Y` copy, `^X` close) |
 | `prefix y` / `Cmd+Opt+Y` | copy current pane's AI session ref (`<agent>:<id>`) to clipboard |
 | `prefix Y` / `Cmd+Opt+Shift+Y` | in-place spatial multi-pane AI session copy pick (`1-9`/click/`Space`, `o` others, `a` all, `c` clear, `f` toggle cyan `agent:sid` / magenta raw `sid`, `Enter` copy, `Esc`/`q` cancel) |
+| `prefix O` / `Cmd+Opt+O` | open current pane's last AI reply in a Markdown viewer |
+| `prefix R` / `Cmd+Opt+Shift+O` | open current pane's full AI session in a Markdown viewer |
 | `prefix X` / `Cmd+Opt+W` | in-place spatial multi-pane close pick (`1-9`/click/`Space`, `Tab`/`Shift+Tab` cursor, `o` others, `s` shells, `a` all, `i` invert, `c` clear, `Enter` close safe / arm confirm for AI, unknown, or full window, `y` confirm, `n` back, `Esc`/`q` cancel) |
 | double-click pane top bar | zoom / unzoom that pane |
 | double-click status window label | zoom / unzoom that window's pane |
-| right-click pane top bar | pane menu (zoom, copy AI session ref / raw ID without changing focus, split, AI-guarded close) |
+| right-click pane top bar | pane menu (zoom, copy AI session ref / raw ID, open last reply / full session in Markdown viewer without changing focus, split, AI-guarded close) |
 | multi-line window list | `tmux-window-wrap` when labels overflow |
 
 Optional statusline auto-hide: set `set -g @aipane-status-auto-hide on` (and optionally `@aipane-status-auto-hide-ms 3000`) to keep the statusline hidden by default, peek on window switch/create/close/rename/reorder, pause countdown while dragging or right-clicking a status tab, and use `Cmd+B` / `prefix T` to pin visible or hide immediately across all sessions (persisted across tmux restarts in `~/.local/state/aipane/statusline-state.json`).
+
+Optional Markdown viewer: by default `prefix O` / `prefix R` (`Cmd+Opt+O` / `Cmd+Opt+Shift+O`) and the pane top bar right-click menu (**Open Last Reply** / **Open Full Session**) open exported `.md` files with the OS default handler (or `AIPANE_MARKDOWN_APP`). Set `set -g @aipane-markdown-app 'Typora'` (or any app name such as `'Visual Studio Code'`) in `~/.tmux.conf` to pin a specific viewer.

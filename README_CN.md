@@ -80,7 +80,7 @@ ai cxp --layout main-left         # 一键切分三窗格：Claude Code + Codex 
 | 命令 / 表面 | 说明 |
 |---|---|
 | `ai [--new\|-n] [--layout\|-l <layout>] <tools_string> [tool_args...]` | 直接启动一个 AI CLI，或在 tmux 窗格中编排多个 CLI |
-| `aipane-sessions <list\|find\|read\|yank>` | 无后台索引查询、检索、导出或复制 8 个 AI CLI 的本地会话 |
+| `aipane-sessions <list\|find\|read\|yank\|open>` | 无后台索引查询、检索、导出、复制或在 Markdown 阅读器中打开 8 个 AI CLI 的本地会话 |
 | `killmcp [options]` | 清理过期、已分离或孤立的 MCP 辅助进程 |
 | `killrod [options]` | 强制清理匹配的 Rod/Leakless 浏览器进程和 Playwright `chrome-headless-shell` 进程 |
 | 可选 Ghostty + tmux 工作台 | Cmd↔tmux 键位桥、pane 级广播、窗口标签多行、`Cmd+Opt+P` 会话拾取器（**不会**被 `init.zsh` 加载） |
@@ -179,7 +179,7 @@ CLI 会话，另外五家打开各自的原生会话列表（`air m` 调用 `mco
 
 | 部分 | 作用 |
 |---|---|
-| Ghostty Cmd 桥 | `Cmd+S` prefix；单次 `Cmd+T/W/D/[]/…`；`Cmd+I` 中央弹窗重命名；`Cmd+Opt+P` 打开交互式会话与窗格拾取器；`Cmd+Opt+Y` 复制当前窗格 AI 会话引用（`<agent>:<id>`）；`Cmd+Opt+Shift+Y` 进入本窗原地多格会话复制选格；`Cmd+Opt+W` 进入本窗原地多格关闭选格 |
+| Ghostty Cmd 桥 | `Cmd+S` prefix；单次 `Cmd+T/W/D/[]/…`；`Cmd+I` 中央弹窗重命名；`Cmd+Opt+P` 打开交互式会话与窗格拾取器；`Cmd+Opt+Y` 复制当前窗格 AI 会话引用（`<agent>:<id>`）；`Cmd+Opt+Shift+Y` 进入本窗原地多格会话复制选格；`Cmd+Opt+O` / `Cmd+Opt+Shift+O` 用 Markdown 阅读器打开最后一条回复 / 完整会话；`Cmd+Opt+W` 进入本窗原地多格关闭选格 |
 | Shift+Enter | tmux 里给 Codex 等稳定换行（→ Ctrl+J） |
 | tmux workstation | 数字连按跳窗、zoom 保持导航、pane 级子集广播与无弹窗数字直选、pane 顶栏、256 色表（`prefix P`）、vi 复制 |
 | window-wrap | 状态栏窗口标签最多 3 行换行，带下标 Agent 计数与活动脉冲 |
@@ -230,7 +230,7 @@ source-file ~/.aipane/conf/tmux-window-wrap.conf
 | `bin/tmux-status-autohide` | 全局持久化的状态栏开关与可选自动隐藏状态机（`@aipane-status-auto-hide`） |
 | `bin/tmux-window-wrap` | 渲染 CLI |
 | `bin/aipane-activity` | Agent Activity CLI |
-| `bin/aipane-sessions` | 零索引跨 Agent 本地会话检索与导出 CLI（`list` / `find` / `read` / `yank`） |
+| `bin/aipane-sessions` | 零索引跨 Agent 本地会话检索、导出与 Markdown 阅读 CLI（`list` / `find` / `read` / `yank` / `open`） |
 | `skills/aipane-sessions/SKILL.md` | 面向 Agent 的 `aipane-sessions` Skill |
 | `bin/ai-restart` | 原地安全重启并续接可恢复的 AI pane |
 | `bin/aipane-restore-executor` | 带验证、重试和持久 pending 意图的恢复执行器 |
