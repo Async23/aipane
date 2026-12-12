@@ -15,9 +15,10 @@ invocation. Avoid `permissionMode: off`, which is incompatible with the TUI stat
 and `/permission` picker in `mcode` 0.8.4.
 
 `mcode --session <id>` requires an already-existing session, so `aipane` does
-not pre-allocate launch-time session IDs for `m`. Manual resume (`air m`) runs
-`mcode --session` to open the native interactive session browser, and exact
-recovery (`ai-restore`) runs `mcode --session <id>` (`^mvs_[0-9a-f]{32}$`).
+not pre-allocate launch-time session IDs for `m`. Manual resume (`ai r m` /
+`ai resume m`, or the optional `air m` alias) runs `mcode --session` to open the
+native interactive session browser, and exact recovery (`ai-restore`) runs
+`mcode --session <id>` (`^mvs_[0-9a-f]{32}$`).
 
 ## Install
 

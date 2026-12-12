@@ -35,19 +35,4 @@ if (( $# )) && [[ -z "${1//[[:space:]]/}" || "$1" == -* || "$1" == *[[:cntrl:]]*
 fi
 
 source "${0:A:h:h}/init.zsh" || exit 1
-case "$tool" in
-  x) option=resume ;;
-  c|d|g) option=--resume ;;
-  p)
-    option=--resume
-    (( $# )) && option=--session
-    ;;
-  k|m) option=--session ;;
-  a) option=--conversation ;;
-esac
-
-if (( $# == 0 )) && [[ "$tool" == [dga] ]]; then
-  selected=$(command python3 "$AIPANE_ROOT/lib/resume_picker.py" "$tool") || exit $?
-  set -- "$selected"
-fi
-ai "$tool" -- "$option" "$@"
+_aipane_resume_launch air 0 "$tool" "$@"

@@ -5,6 +5,7 @@ _aipane_pane_help() {
   cat <<EOH
 Usage:
   ai [--new|-n] [--layout|-l <layout>] <tools_string> [tool_args...]
+  ai [--new|-n] resume|r <tool> [session-id]
 
 Tools:
   c  Claude Code   (${AIPANE_CLAUDE_LAUNCH_CMD})
@@ -20,6 +21,7 @@ Notes:
   Single-tool calls run in the current pane unless --new or --layout is used.
   Tool arguments are supported only for single-tool calls.
   Use -- before tool arguments that look like ai options.
+  resume (alias r) reopens one tool's session; omit the ID to pick one.
 
 Examples:
   ai cxdg
@@ -28,6 +30,9 @@ Examples:
   ai -l columns cxp
   ai x resume 019e680c-d2bd-71a2-9a9a-8cf78a2d8da1
   ai --new x resume 019e680c-d2bd-71a2-9a9a-8cf78a2d8da1
+  ai resume d
+  ai r x 019e680c-d2bd-71a2-9a9a-8cf78a2d8da1
+  ai --new r g
   ai x -- --help
   ai --new cxdg
   ai cc
@@ -35,6 +40,149 @@ Examples:
   ai g
   ai k
 EOH
+}
+
+_aipane_resume_help() {
+  cat <<'EOH'
+Usage:
+  ai [--new|-n] resume|r <tool> [session-id]
+
+Tools:  x Codex  c Claude Code  d dsh-TUI  g Grok
+        p Pi  k Kimi Code  a Antigravity  m MiniMax Code
+
+Omit the ID to choose a session. Supply an ID to resume it directly.
+--new opens the resumed session in a new tmux window.
+EOH
+}
+
+# Resume flag for each tool: the single source of truth shared with
+# bin/aipane-resume. Usage: _aipane_resume_option <tool> <id_count>
+_aipane_resume_option() {
+  case "$1" in
+    x) REPLY=resume ;;
+    c|d|g) REPLY=--resume ;;
+    p)
+      REPLY=--resume
+      (( $2 > 0 )) && REPLY=--session
+      ;;
+    k|m) REPLY=--session ;;
+    a) REPLY=--conversation ;;
+    *) return 1 ;;
+  esac
+  return 0
+}
+
+# Validate, pick a session when needed, then launch through ai's raw
+# passthrough. Usage: _aipane_resume_launch <label> <new_window> <tool> [id]
+# Returns 2 for bad arguments, the picker's status (1 or 130) when no session
+# was chosen, and the launch status otherwise. Nothing is launched and no tmux
+# window is created before validation and selection succeed.
+_aipane_resume_launch() {
+  local label="$1" new_window="$2" tool="$3" option selected
+  shift 3
+
+  if [[ "$tool" != [xcdgpkam] ]]; then
+    print -u2 -r -- "${label}: unknown tool '${tool}' (valid: c/x/d/g/p/k/a/m)"
+    return 2
+  fi
+  if (( $# > 1 )); then
+    print -u2 -r -- "${label}: expected at most one session ID"
+    return 2
+  fi
+  if (( $# )) && [[ -z "${1//[[:space:]]/}" || "$1" == -* || "$1" == *[[:cntrl:]]* ]]; then
+    print -u2 -r -- "${label}: expected a session ID"
+    return 2
+  fi
+
+  _aipane_resume_option "$tool" "$#" || return 2
+  option="$REPLY"
+
+  if (( $# == 0 )) && [[ "$tool" == [dga] ]]; then
+    selected="$(AIPANE_RESUME_CMD="$label" command python3 "$AIPANE_ROOT/lib/resume_picker.py" "$tool")" || return $?
+    set -- "$selected"
+  fi
+
+  if (( new_window )); then
+    ai --new "$tool" -- "$option" "$@"
+  else
+    ai "$tool" -- "$option" "$@"
+  fi
+}
+
+# Succeed when the first non-option argument of ai is exactly `resume` or `r`.
+# Values of --layout/-l are skipped so `ai -l rows x` stays a normal launch.
+_aipane_resume_requested() {
+  while (( $# > 0 )); do
+    case "$1" in
+      --) return 1 ;;
+      --layout|-l) shift ;;
+      -*) ;;
+      resume|r) return 0 ;;
+      *) return 1 ;;
+    esac
+    (( $# > 0 )) && shift
+  done
+  return 1
+}
+
+# Strict parser for `ai [--new|-n] resume|r [--new|-n] <tool> [session-id]`.
+# Every rejection exits 2 with stdout left empty.
+_aipane_resume_cli() {
+  local new_window=0 seen_cmd=0 have_tool=0 tool=""
+  local -a rest
+
+  while (( $# > 0 )); do
+    if (( have_tool )); then
+      rest+=("$1")
+    else
+      case "$1" in
+        --new|-n)
+          new_window=1
+          ;;
+        --help|-h)
+          _aipane_resume_help
+          return 0
+          ;;
+        --layout|-l|--layout=*)
+          print -u2 "ai: --layout cannot be combined with resume"
+          _aipane_resume_help >&2
+          return 2
+          ;;
+        -*)
+          print -u2 -r -- "ai: unknown flag '$1' for resume"
+          _aipane_resume_help >&2
+          return 2
+          ;;
+        *)
+          if (( seen_cmd )); then
+            tool="$1"
+            have_tool=1
+          else
+            seen_cmd=1
+          fi
+          ;;
+      esac
+    fi
+    shift
+  done
+
+  if (( ! have_tool )); then
+    print -u2 "ai: resume requires a tool"
+    _aipane_resume_help >&2
+    return 2
+  fi
+  if [[ "$tool" != [xcdgpkam] ]]; then
+    print -u2 -r -- "ai: unknown resume tool '${tool}' (valid: c/x/d/g/p/k/a/m)"
+    _aipane_resume_help >&2
+    return 2
+  fi
+  if (( ${#rest[@]} > 1 )); then
+    print -u2 "ai: resume accepts at most one session ID"
+    _aipane_resume_help >&2
+    return 2
+  fi
+
+  _aipane_resume_launch ai "$new_window" "$tool" "${rest[@]}"
 }
 
 _aipane_command_with_args() {
@@ -408,6 +556,11 @@ ai() {
   local -a tools commands rows_per_col grid_spec_parts tool_args
   local pane_count cols rows i
   local ch
+
+  if _aipane_resume_requested "$@"; then
+    _aipane_resume_cli "$@"
+    return $?
+  fi
 
   while (( $# > 0 )); do
     case "$1" in

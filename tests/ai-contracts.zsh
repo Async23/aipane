@@ -65,15 +65,33 @@ assert_balanced_columns() {
   done
 }
 
-keys="$(ai --help | awk '/^Tools:/{tools=1;next} /^$/{tools=0} tools{printf "%s", $1}')"
+help_output="$(ai --help)"
+keys="$(print -r -- "$help_output" | awk '/^Tools:/{tools=1;next} /^$/{tools=0} tools{printf "%s", $1}')"
 [[ "$keys" == cxdgpkam ]] || { print -u2 "unexpected launcher keys: $keys"; exit 1; }
-for key in o r q; do
+if ! print -r -- "$help_output" | grep -q 'resume' ||
+   ! print -r -- "$help_output" | grep -Eq '(resume\|r|\(alias r\)|ai r )'; then
+  print -u2 "ai --help did not advertise resume / r"
+  exit 1
+fi
+for sub in resume r; do
+  if ! sub_help="$(ai "$sub" --help 2>"$TEST_DIR/sub-help-err")" ||
+     [[ -z "$sub_help" || -s "$TEST_DIR/sub-help-err" ]]; then
+    print -u2 "ai $sub --help failed"
+    exit 1
+  fi
+done
+for key in o q z; do
   if ai "$key" -- --version >"$TEST_DIR/error" 2>&1 ||
      ! grep -q "unknown tool '$key' (valid: c/x/d/g/p/k/a/m)" "$TEST_DIR/error"; then
     print -u2 "unexpected launcher for '$key'"
     exit 1
   fi
 done
+if ai rx -- --version >"$TEST_DIR/error" 2>&1 ||
+   ! grep -q "unknown tool 'r' (valid: c/x/d/g/p/k/a/m)" "$TEST_DIR/error"; then
+  print -u2 "unexpected launcher for 'rx'"
+  exit 1
+fi
 
 "$ROOT_DIR/bin/aipane-bind" --tool m --sid mvs_0123456789abcdef0123456789abcdef --pane %77 --cmd "mcode"
 "$ROOT_DIR/bin/aipane-bind" --tool mcode --sid mvs_fedcba9876543210fedcba9876543210 --pane %78 --cmd "mcode"
@@ -187,6 +205,81 @@ fi
 if ! grep -q "use --new" "$TEST_DIR/tiny-err" ||
    [[ "$(tmux display-message -t "$win_tiny" -p '#{window_panes}')" != "1" ]]; then
   print -u2 "tiny pane split did not fail atomically"
+  exit 1
+fi
+
+# Built-in resume with --new opens a new tmux window, runs the resumed command,
+# and records a registry entry; combining resume with --layout exits 2 without
+# spawning windows or panes.
+tmux set-option -t contract default-command "zsh -f"
+resume_stub="$TEST_DIR/resume-stub"
+cat >"$resume_stub" <<'SH'
+#!/usr/bin/env sh
+out="$1"
+shift
+printf '%s\n' "$@" >"$out"
+exec sleep 120
+SH
+chmod +x "$resume_stub"
+
+resume_sid="019e680c-d2bd-71a2-9a9a-8cf78a2d8da1"
+saved_codex_cmd="$AIPANE_CODEX_LAUNCH_CMD"
+for mode in before after; do
+  marker="$TEST_DIR/resume-$mode.args"
+  AIPANE_CODEX_LAUNCH_CMD="$resume_stub $marker"
+  win_before="$(tmux list-windows -t contract -F '#{window_id}' | wc -l | tr -d ' ')"
+  if [[ "$mode" == "before" ]]; then
+    ai --new resume x "$resume_sid"
+  else
+    ai r --new x "$resume_sid"
+  fi
+  win_after="$(tmux list-windows -t contract -F '#{window_id}' | wc -l | tr -d ' ')"
+  if (( win_after != win_before + 1 )); then
+    print -u2 "ai resume ($mode) did not open a new tmux window: $win_before -> $win_after"
+    exit 1
+  fi
+  new_win="$(tmux list-windows -t contract -F '#{window_id}' | tail -1)"
+  new_pane="$(tmux display-message -t "$new_win" -p '#{pane_id}')"
+  waited=0
+  while [[ ! -s "$marker" ]] && (( waited < 100 )); do
+    sleep 0.05
+    (( ++waited ))
+  done
+  got_args="$(cat "$marker" 2>/dev/null || true)"
+  if [[ "$got_args" != $'resume\n'"$resume_sid" ]]; then
+    print -u2 "ai resume ($mode) ran unexpected command args: ${got_args:-<empty>}"
+    exit 1
+  fi
+  if ! grep -q "\"pane\":\"$new_pane\",\"tool\":\"x\"" "$AIPANE_REGISTRY" ||
+     ! grep -q "\"pane\":\"$new_pane\".*resume.*$resume_sid" "$AIPANE_REGISTRY"; then
+    print -u2 "ai resume ($mode) did not record registry entry for $new_pane"
+    exit 1
+  fi
+done
+AIPANE_CODEX_LAUNCH_CMD="$saved_codex_cmd"
+
+win_before="$(tmux list-windows -t contract -F '#{window_id}' | wc -l | tr -d ' ')"
+panes_before="$(tmux list-panes -s -t contract -F '#{pane_id}' | wc -l | tr -d ' ')"
+for layout_case in before after; do
+  rc=0
+  if [[ "$layout_case" == "before" ]]; then
+    ai --layout rows resume x "$resume_sid" >"$TEST_DIR/layout-out" 2>"$TEST_DIR/layout-err" || rc=$?
+  else
+    ai resume --layout rows x "$resume_sid" >"$TEST_DIR/layout-out" 2>"$TEST_DIR/layout-err" || rc=$?
+  fi
+  if (( rc != 2 )); then
+    print -u2 "expected exit 2 for resume with --layout ($layout_case), got $rc"
+    exit 1
+  fi
+  if [[ -s "$TEST_DIR/layout-out" ]]; then
+    print -u2 "expected empty stdout for resume with --layout ($layout_case)"
+    exit 1
+  fi
+done
+win_after="$(tmux list-windows -t contract -F '#{window_id}' | wc -l | tr -d ' ')"
+panes_after="$(tmux list-panes -s -t contract -F '#{pane_id}' | wc -l | tr -d ' ')"
+if (( win_after != win_before || panes_after != panes_before )); then
+  print -u2 "rejected resume --layout spawned windows or panes ($win_before->$win_after, $panes_before->$panes_after)"
   exit 1
 fi
 

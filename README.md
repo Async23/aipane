@@ -51,6 +51,7 @@ aipane-sessions list --limit 10   # list recent Claude/Codex/dsh/Grok/Pi/Kimi/An
 killmcp --dry-run                 # preview stale/orphaned MCP helper processes
 killrod --dry-run                 # preview leftover Rod & Playwright headless Chromium processes
 ai cxp --layout main-left         # split 3 panes: Claude Code + Codex + Pi
+ai r x                            # pick a Codex session to resume (any of the 8 tool keys)
 ```
 
 > [!TIP]
@@ -80,6 +81,7 @@ Add `Cmd` key chords, per-pane input broadcast, multi-line wrapped window tabs w
 | Command / surface | Description |
 |---|---|
 | `ai [--new\|-n] [--layout\|-l <layout>] <tools_string> [tool_args...]` | Launch one AI CLI directly or orchestrate multiple CLIs in tmux panes |
+| `ai [--new\|-n] resume\|r <tool> [session-id]` | Resume a session of any of the 8 AI CLIs: pick one from a list, or pass its ID |
 | `aipane-sessions <list\|find\|read\|yank\|open>` | Query, search, export, copy, or open local sessions across 8 AI CLIs with zero background indexers |
 | `killmcp [options]` | Clean up stale detached/orphaned MCP helper processes |
 | `killrod [options]` | Force-clean matching Rod/Leakless browser processes and Playwright `chrome-headless-shell` processes |
@@ -156,6 +158,10 @@ ai x resume <session-id>                  # forward arguments to one tool
 ai x -- --help                            # pass an ai-looking option to the tool
 ai --new x resume <session-id>            # run one tool in a new tmux window/session
 
+ai r x                                    # choose a Codex session to resume (same as ai resume x)
+ai r x <session-id>                       # resume a specific Codex session directly
+ai -n r x <session-id>                    # resume it in a new tmux window/session
+
 ai cxdg                                   # one pane per character
 ai cxp                                    # interactively choose a 3-pane layout
 ai cxp --layout main-right                # skip the 3-pane prompt
@@ -164,11 +170,11 @@ ai --new cxdg
 ai cc                                     # duplicate keys launch duplicate tools
 ```
 
-To enable the optional `air` command, run `ln -s "$AIPANE_ROOT/bin/aipane-resume" ~/.local/bin/air`
-after loading `init.zsh`. Use `air x` to choose a Codex session or `air d <session-id>` to
-resume a specific dsh session. All eight tool keys use the same syntax and launcher settings.
-dsh, Grok and Antigravity list local CLI sessions for the current directory. The other
-five tools open their native session pickers (`air m` opens `mcode --session`).
+`ai resume <tool> [session-id]` (short form `ai r`) works for all eight tool keys and uses the
+same launcher settings. Without an ID, dsh, Grok and Antigravity list local CLI sessions for the
+current directory, and the other five tools open their native session pickers (`ai r m` opens
+`mcode --session`). For an even shorter command, optionally link
+`ln -s "$AIPANE_ROOT/bin/aipane-resume" ~/.local/bin/air` and run `air x` or `air d <session-id>`.
 
 Available layouts:
 

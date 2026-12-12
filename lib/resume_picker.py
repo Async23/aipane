@@ -109,5 +109,6 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         sys.exit(130)
     except (OSError, ValueError) as exc:
-        print(f"air: {exc}", file=sys.stderr)
+        cmd = os.environ.get("AIPANE_RESUME_CMD") or "air"
+        print(f"{cmd}: {exc}", file=sys.stderr)
         sys.exit(1)

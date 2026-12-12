@@ -51,6 +51,7 @@ aipane-sessions list --limit 10   # 列出本机近期 Claude/Codex/dsh/Grok/Pi/
 killmcp --dry-run                 # 预览过期或孤立的 MCP 辅助进程（不实际终止）
 killrod --dry-run                 # 预览残留的 Rod 与 Playwright 无头浏览器进程
 ai cxp --layout main-left         # 一键切分三窗格：Claude Code + Codex + Pi
+ai r x                            # 挑选并恢复 Codex 会话（8 个工具代号通用）
 ```
 
 > [!TIP]
@@ -80,6 +81,7 @@ ai cxp --layout main-left         # 一键切分三窗格：Claude Code + Codex 
 | 命令 / 表面 | 说明 |
 |---|---|
 | `ai [--new\|-n] [--layout\|-l <layout>] <tools_string> [tool_args...]` | 直接启动一个 AI CLI，或在 tmux 窗格中编排多个 CLI |
+| `ai [--new\|-n] resume\|r <tool> [session-id]` | 恢复 8 个 AI CLI 中任一工具的会话：从列表挑选，或直接传入会话 ID |
 | `aipane-sessions <list\|find\|read\|yank\|open>` | 无后台索引查询、检索、导出、复制或在 Markdown 阅读器中打开 8 个 AI CLI 的本地会话 |
 | `killmcp [options]` | 清理过期、已分离或孤立的 MCP 辅助进程 |
 | `killrod [options]` | 强制清理匹配的 Rod/Leakless 浏览器进程和 Playwright `chrome-headless-shell` 进程 |
@@ -149,6 +151,10 @@ ai x resume <session-id>                  # 向单个工具透传参数
 ai x -- --help                            # 把类似 ai 选项的参数传给工具
 ai --new x resume <session-id>            # 在新的 tmux 窗口或会话中运行
 
+ai r x                                    # 挑选要恢复的 Codex 会话（等同 ai resume x）
+ai r x <session-id>                       # 直接恢复指定的 Codex 会话
+ai -n r x <session-id>                    # 在新的 tmux 窗口或会话中恢复
+
 ai cxdg                                   # 每个字符对应一个窗格
 ai cxp                                    # 交互选择三窗格布局
 ai cxp --layout main-right                # 跳过三窗格布局选择
@@ -157,10 +163,10 @@ ai --new cxdg
 ai cc                                     # 重复的键会启动重复的工具
 ```
 
-加载 `init.zsh` 后，运行一次 `ln -s "$AIPANE_ROOT/bin/aipane-resume" ~/.local/bin/air` 即可启用
-可选命令 `air`。用 `air x` 挑选 Codex 会话，用 `air d <会话ID>` 直接恢复指定的 dsh 会话。
-八个工具代号都支持这两种用法，并沿用 `ai` 的启动配置。dsh、Grok 和 Antigravity 列出当前目录的本地
-CLI 会话，另外五家打开各自的原生会话列表（`air m` 调用 `mcode --session`）。
+`ai resume <工具代号> [会话ID]`（简写 `ai r`）适用于全部八个工具代号，并沿用 `ai` 的启动配置。
+不传 ID 时，dsh、Grok 和 Antigravity 列出当前目录的本地 CLI 会话，另外五家打开各自的原生会话列表
+（`ai r m` 调用 `mcode --session`）。想要更短的命令，可运行一次
+`ln -s "$AIPANE_ROOT/bin/aipane-resume" ~/.local/bin/air`，之后用 `air x` 或 `air d <会话ID>`。
 
 可用布局：
 
