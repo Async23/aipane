@@ -3421,6 +3421,7 @@ class AnimationLogTests(unittest.TestCase):
 
 class WindowWrapTmuxIntegrationTests(unittest.TestCase):
     TEST_AGENT_COMMAND = ("/bin/bash", "-c", "exec -a codex sleep 120")
+    SLEEP_COMMAND = ("sleep", "120")
 
     def setUp(self):
         self.attached_clients = []
@@ -3442,10 +3443,10 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
             "24",
             "-n",
             "a",
-            "sleep 120",
+            *self.SLEEP_COMMAND,
         )
-        self.tmux("new-window", "-d", "-t", "wrap", "-n", "手册", "sleep 120")
-        self.tmux("new-window", "-d", "-t", "wrap", "-n", "c", "sleep 120")
+        self.tmux("new-window", "-d", "-t", "wrap", "-n", "手册", *self.SLEEP_COMMAND)
+        self.tmux("new-window", "-d", "-t", "wrap", "-n", "c", *self.SLEEP_COMMAND)
         self.tmux("select-window", "-t", "wrap:1")
         self.session_id = self.tmux(
             "display-message", "-p", "-t", "wrap", "#{session_id}"
@@ -3455,6 +3456,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
                 "display-message", "-p", "-t", "wrap", "#{socket_path}"
             ).stdout.strip()
         )
+        self.wait_for_pane_command("wrap", "sleep")
 
     def tearDown(self):
         for animator in self.animators:
@@ -3550,8 +3552,66 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         refresh = runpy.run_path(str(SCRIPT))["refresh_agent_presence"]
         refresh(self.socket_name)
 
+    def wait_for_pane_command(self, target, expected="sleep", timeout=3.0):
+        deadline = time.monotonic() + timeout
+        commands = []
+        while time.monotonic() < deadline:
+            if target.startswith("%"):
+                commands = [
+                    self.tmux(
+                        "display-message", "-p", "-t", target,
+                        "#{pane_current_command}",
+                    ).stdout.strip()
+                ]
+            elif ":" in target:
+                commands = self.tmux(
+                    "list-panes", "-t", target, "-F", "#{pane_current_command}",
+                ).stdout.splitlines()
+            else:
+                commands = self.tmux(
+                    "list-panes", "-s", "-t", target, "-F", "#{pane_current_command}",
+                ).stdout.splitlines()
+            if commands and all(command == expected for command in commands):
+                return
+            time.sleep(0.01)
+        self.fail(
+            f"panes in {target} did not settle to {expected!r}; got {commands!r}"
+        )
+
+    def _wait_for_sleep_panes_ready(self, target, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        pending = []
+        while time.monotonic() < deadline:
+            if target.startswith("%"):
+                lines = [
+                    self.tmux(
+                        "display-message", "-p", "-t", target,
+                        "#{pane_current_command}|#{pane_start_command}",
+                    ).stdout.strip()
+                ]
+            else:
+                lines = self.tmux(
+                    "list-panes", "-t", target, "-F",
+                    "#{pane_current_command}|#{pane_start_command}",
+                ).stdout.splitlines()
+            pending = []
+            for line in lines:
+                current, _, start = line.partition("|")
+                normalized_start = start.strip().lstrip("\"'")
+                if normalized_start.startswith("sleep ") and current != "sleep":
+                    pending.append((current, start))
+            if not pending:
+                return
+            time.sleep(0.01)
+        self.fail(
+            f"sleep panes in {target} did not finish exec; pending={pending!r}"
+        )
+
     def project_agent_panes(self, target):
         # Style tests consume the same cached presence projection as rendering.
+        # Ensure newly split sleep panes have finished exec before snapshotting
+        # #{pane_current_command}, otherwise the option can freeze a transient shell.
+        self._wait_for_sleep_panes_ready(target)
         rows = self.tmux(
             "list-panes", "-t", target, "-F",
             "#{pane_id}|#{pane_pid}:#{pane_current_command}",
@@ -3597,6 +3657,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         ).stdout.rstrip("\n")
 
     def set_pane_activity(self, pane_id, state):
+        self._wait_for_sleep_panes_ready(pane_id)
         return subprocess.run(
             [
                 SCRIPT,
@@ -3968,7 +4029,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
             "wrap:1",
             *self.TEST_AGENT_COMMAND,
         ).stdout.strip()
-        self.tmux("split-window", "-d", "-t", "wrap:1", "sleep 120")
+        self.tmux("split-window", "-d", "-t", "wrap:1", *self.SLEEP_COMMAND)
         self.refresh_agent_presence()
 
         rendered = self.render_runtime(line=0, width=80)
@@ -3984,7 +4045,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.assertIn("1:手册", rendered)
         self.assertNotIn("1₁:手册", rendered)
 
-        self.tmux("respawn-pane", "-k", "-t", first_pane, "sleep 120")
+        self.tmux("respawn-pane", "-k", "-t", first_pane, *self.SLEEP_COMMAND)
         self.refresh_agent_presence()
         rendered = self.render_runtime(line=0, width=80)
         self.assertIn("1:手册", rendered)
@@ -4055,7 +4116,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
             "#{pane_id}",
             "-t",
             "wrap:1",
-            "sleep 120",
+            *self.SLEEP_COMMAND,
         ).stdout.strip()
         self.set_pane_activity(first_pane, "busy")
         self.set_pane_activity(second_pane, "busy")
@@ -4305,7 +4366,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
             "24",
             "-n",
             "delayed",
-            "sleep 120",
+            *self.SLEEP_COMMAND,
         )
         self.session_id = self.tmux(
             "display-message",
@@ -4361,7 +4422,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
                 if arguments[0] == "list-panes" and not created:
                     # list-panes saw no session, but the next list-sessions
                     # sees the newly created one. The earlier error is stale.
-                    self.tmux("new-session", "-d", "-s", "wrap", "sleep 120")
+                    self.tmux("new-session", "-d", "-s", "wrap", *self.SLEEP_COMMAND)
                     created = True
                 raise
 
@@ -4385,7 +4446,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
             "#{pane_id}",
             "-t",
             "wrap:1",
-            "sleep 120",
+            *self.SLEEP_COMMAND,
         ).stdout.strip()
         self.tmux("select-pane", "-t", first_pane, "-T", "presentation only")
         self.set_pane_activity(second_pane, "busy")
@@ -4729,7 +4790,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.fail(f"badge RGB {colour} was not rendered; tail={output[-1000:]!r}")
 
     def configure_theme_badge(self):
-        self.tmux("split-window", "-d", "-t", "wrap:0", "sleep 120")
+        self.tmux("split-window", "-d", "-t", "wrap:0", *self.SLEEP_COMMAND)
         self.project_agent_panes("wrap:0")
         self.tmux("set-option", "-as", "terminal-features", ",xterm*:RGB")
         self.tmux("set-option", "-g", "@tmux-window-wrap-color-scheme", "dark")
@@ -4802,7 +4863,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         for index in range(3):
             self.tmux("rename-window", "-t", f"wrap:{index}", f"window{index}")
             if index:
-                self.tmux("split-window", "-d", "-t", f"wrap:{index}", "sleep 120")
+                self.tmux("split-window", "-d", "-t", f"wrap:{index}", *self.SLEEP_COMMAND)
                 self.project_agent_panes(f"wrap:{index}")
         _, master_fd = self.attach_client(width=15)
         self.wait_for_client_count(1)
@@ -4853,7 +4914,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
             "#{pane_id}",
         ).stdout.strip()
         self.set_pane_activity(pane_id, "busy")
-        self.tmux("split-window", "-d", "-t", "wrap:1", "sleep 120")
+        self.tmux("split-window", "-d", "-t", "wrap:1", *self.SLEEP_COMMAND)
         self.project_agent_panes("wrap:1")
         count_styles = {
             "light": "fg=#1188bb nobold noitalics nounderscore",
@@ -4971,13 +5032,13 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         # Opening and closing an agent in an existing idle pane also refreshes.
         shell_pane = self.tmux(
             "split-window", "-d", "-P", "-F", "#{pane_id}",
-            "-t", "wrap:1", "sleep 120",
+            "-t", "wrap:1", *self.SLEEP_COMMAND,
         ).stdout.strip()
         self.drain_client_output(master_fd)
         self.tmux("respawn-pane", "-k", "-t", shell_pane, *self.TEST_AGENT_COMMAND)
         self.wait_for_status_text(master_fd, "1₂:手册", timeout=2.5)
         self.drain_client_output(master_fd)
-        self.tmux("respawn-pane", "-k", "-t", shell_pane, "sleep 120")
+        self.tmux("respawn-pane", "-k", "-t", shell_pane, *self.SLEEP_COMMAND)
         self.wait_for_status_text(master_fd, "1:手册", timeout=2.5)
 
     def test_updating_animator_source_refreshes_existing_agent_count(self):
@@ -5316,7 +5377,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
             self.tmux("display-message", "-p", "-t", "wrap:1", "#{window_name}")
             .stdout.strip(), name,
         )
-        self.tmux("split-window", "-d", "-t", "wrap:1", "sleep 120")
+        self.tmux("split-window", "-d", "-t", "wrap:1", *self.SLEEP_COMMAND)
         self.project_agent_panes("wrap:1")
         for option, style in (
             ("light", "fg=#123456,nobold"),
@@ -5375,7 +5436,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
 
     def test_cached_rows_store_large_busy_window_lists(self):
         for index in range(3, 5):
-            self.tmux("new-window", "-d", "-t", "wrap", "-n", f"busy{index}", "sleep 120")
+            self.tmux("new-window", "-d", "-t", "wrap", "-n", f"busy{index}", *self.SLEEP_COMMAND)
         for index in range(5):
             self.tmux(
                 "set-option", "-p", "-t", f"wrap:{index}",
@@ -5424,7 +5485,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.tmux("set-option", "-g", "status-right", "")
         self.tmux("set-option", "-g", "status-style", "bg=default,fg=default")
         for index in range(3, 8):
-            self.tmux("new-window", "-d", "-t", "wrap", "-n", "x", "sleep 120")
+            self.tmux("new-window", "-d", "-t", "wrap", "-n", "x", *self.SLEEP_COMMAND)
         for index in range(8):
             self.tmux("rename-window", "-t", f"wrap:{index}", f"window{index}")
         self.tmux(
@@ -5457,7 +5518,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         # Match a busy workstation's window count and terminal width. Measure
         # multiple isolated presses so scheduler noise cannot decide the test.
         for index in range(3, 22):
-            self.tmux("new-window", "-d", "-t", "wrap", "-n", f"window{index:02}", "sleep 120")
+            self.tmux("new-window", "-d", "-t", "wrap", "-n", f"window{index:02}", *self.SLEEP_COMMAND)
         self.source_window_wrap_config()
         self.tmux("set-option", "-s", "escape-time", "0")
         _, master_fd = self.attach_client(width=158, height=41)
@@ -5488,7 +5549,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
     )
     def test_held_move_key_renders_each_position_across_status_rows(self):
         for index in range(3, 17):
-            self.tmux("new-window", "-d", "-t", "wrap", "-n", "x", "sleep 120")
+            self.tmux("new-window", "-d", "-t", "wrap", "-n", "x", *self.SLEEP_COMMAND)
         for index in range(17):
             self.tmux("rename-window", "-t", f"wrap:{index}", f"window{index:02}")
         # A render takes longer than one repeat interval. Each request must
@@ -5506,7 +5567,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.tmux("set-option", "-s", "escape-time", "0")
         self.tmux("set-option", "-g", "status-left", "")
         self.tmux("set-option", "-g", "status-right", "")
-        self.tmux("new-session", "-d", "-s", "observer", "-x", "100", "-y", "24", "sleep 120")
+        self.tmux("new-session", "-d", "-s", "observer", "-x", "100", "-y", "24", *self.SLEEP_COMMAND)
         self.tmux("set-option", "-t", "observer", "status", "off")
         self.tmux(
             "respawn-pane", "-k", "-t", "observer:",
@@ -5620,7 +5681,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.source_window_wrap_config(animate=False, render_script=delayed_script)
         self.tmux("set-option", "-g", "status-right", "")
         self.tmux("set-option", "-g", "status-style", "bg=default,fg=default")
-        self.tmux("new-session", "-d", "-s", "observer", "-x", "25", "-y", "24", "sleep 120")
+        self.tmux("new-session", "-d", "-s", "observer", "-x", "25", "-y", "24", *self.SLEEP_COMMAND)
         self.tmux("set-option", "-t", "observer", "status", "off")
         self.tmux(
             "respawn-pane", "-k", "-t", "observer:",
@@ -5657,7 +5718,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.source_window_wrap_config()
         self.tmux("move-window", "-r", "-t", "wrap")
         self.tmux("select-window", "-t", "wrap:2")
-        self.tmux("new-window", "-d", "-t", "wrap", "-n", "d", "sleep 120")
+        self.tmux("new-window", "-d", "-t", "wrap", "-n", "d", *self.SLEEP_COMMAND)
         _, master_fd = self.attach_client(width=80, height=24)
         self.wait_for_client_count(1)
         self.wait_for_status_text(master_fd, "4:d", timeout=3)
@@ -5694,7 +5755,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
 
         refresh_limit = 1.5 if os.environ.get("CI") else 0.5
         started = time.monotonic()
-        self.tmux("new-window", "-d", "-t", "wrap", "-n", "d", "sleep 120")
+        self.tmux("new-window", "-d", "-t", "wrap", "-n", "d", *self.SLEEP_COMMAND)
         rendered = self.wait_for_status_text(master_fd, "3:d", timeout=refresh_limit)
         self.assertLess(rendered - started, refresh_limit)
 
@@ -6069,7 +6130,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
 
         # Add enough windows to exceed 3 rows (clipped) and confirm ACTIVE_DEPENDENT=1.
         for idx in range(3, 35):
-            self.tmux("new-window", "-d", "-t", "wrap", "-n", f"longwin{idx:02d}", "sleep 120")
+            self.tmux("new-window", "-d", "-t", "wrap", "-n", f"longwin{idx:02d}", *self.SLEEP_COMMAND)
         deadline = time.monotonic() + 3.0
         dep_clipped = ""
         while time.monotonic() < deadline:
@@ -6099,7 +6160,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         pane_id = self.tmux(
             "display-message", "-p", "-t", "wrap:1", "#{pane_id}",
         ).stdout.strip()
-        self.tmux("split-window", "-d", "-t", "wrap:1", "sleep 120")
+        self.tmux("split-window", "-d", "-t", "wrap:1", *self.SLEEP_COMMAND)
         self.project_agent_panes("wrap:1")
         self.tmux("set-window-option", "-t", "wrap:1", "synchronize-panes", "on")
         self.tmux("set-option", "-p", "-t", pane_id, "@tmux-window-wrap-activity", "sleep")
@@ -6416,8 +6477,9 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
 
         # 5. Adding a second live waiting pane in the same window qualifies it again.
         live_pane = self.tmux(
-            "split-window", "-d", "-P", "-F", "#{pane_id}", "-t", "wrap:1", "sleep 120",
+            "split-window", "-d", "-P", "-F", "#{pane_id}", "-t", "wrap:1", *self.SLEEP_COMMAND,
         ).stdout.strip()
+        self.wait_for_pane_command(live_pane, "sleep")
         self.assertFalse(window_state()["waiting"])
         self.tmux("set-option", "-p", "-t", live_pane, "@tmux-window-wrap-activity", "sleep")
         self.tmux("set-option", "-p", "-t", live_pane, "@tmux-window-wrap-waiting", "sleep")
@@ -6902,8 +6964,9 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
 
         # Adding a second live busy pane alongside the retained dead pane counts only the live one.
         live_pane = self.tmux(
-            "split-window", "-d", "-P", "-F", "#{pane_id}", "-t", "wrap:1", "sleep 120",
+            "split-window", "-d", "-P", "-F", "#{pane_id}", "-t", "wrap:1", *self.SLEEP_COMMAND,
         ).stdout.strip()
+        self.wait_for_pane_command(live_pane, "sleep")
         self.tmux("set-option", "-p", "-t", live_pane, "@tmux-window-wrap-activity", "sleep")
         self.tmux("set-option", "-p", "-t", live_pane, "@aipane-ident-owner", "sleep")
         self.tmux("set-option", "-p", "-t", live_pane, "@aipane-ident-tone", "k")
