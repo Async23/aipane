@@ -72,6 +72,8 @@ jobs:
                   return True
               if path.startswith("skills/aipane-excalidraw/") or path == "tests/test_skills_excalidraw.py":
                   return True
+              if path.startswith("skills/aipane-postmortem/") or path == "tests/test_skills_postmortem.py":
+                  return True
               if (
                   path in {
                       "skills/aipane-image-annotate/scripts/annotate.py",
@@ -286,3 +288,24 @@ jobs:
           python3 -m venv "$VENV_DIR"
           "$VENV_DIR/bin/python" -m pip install --quiet pillow
           "$VENV_DIR/bin/python" -m unittest discover -s skills/aipane-image-annotate/tests -p 'test_*.py' -v --durations=10
+
+  test-postmortem-py39:
+    name: Linux (Python 3.9 Postmortem Compatibility)
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ci-postmortem-py39-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.9"
+
+      - name: Syntax check and run postmortem skill suite on Python 3.9
+        run: |
+          python3 --version
+          python3 -m py_compile skills/aipane-postmortem/scripts/*.py skills/aipane-postmortem/tests/*.py tests/test_skills_postmortem.py
+          python3 tests/test_skills_postmortem.py -v

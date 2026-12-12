@@ -1,6 +1,6 @@
 # aipane Agent Skills
 
-`aipane` 内置的中文 Agent Skills 合集，统一采用 `aipane-*` 命名空间，共 **13 个技能**：包含 **3 个终端工作台配套技能**（`aipane-sessions`、`aipane-agent-upgrade`、`aipane-agent-theme`）与 **10 个可脱离 `aipane` 运行时独立复用的通用工作流技能**（代码与文档治理、零前情对抗评审、第一性原理推演、公开长文改写、Obsidian CLI 操作、Skill 编写规范、精简 ER 图交付、原图无损标注、Excalidraw 增量绘图与校验）。
+`aipane` 内置的中文 Agent Skills 合集，统一采用 `aipane-*` 命名空间，共 **14 个技能**：包含 **3 个终端工作台配套技能**（`aipane-sessions`、`aipane-agent-upgrade`、`aipane-agent-theme`）与 **11 个可脱离 `aipane` 运行时独立复用的通用工作流技能**（代码与文档治理、零前情对抗评审、第一性原理推演、多 Agent 事后复盘与账本、公开长文改写、Obsidian CLI 操作、Skill 编写规范、精简 ER 图交付、原图无损标注、Excalidraw 增量绘图与校验）。
 
 ## 技能目录
 
@@ -21,6 +21,7 @@
 | 11 | 图表与可视化 | `aipane-er-diagram` | 按真实代码/表结构画精简 ER 图：只画实体与基数、省略字段，手写 SVG 布局渲染 PNG 并读回自检，附基数速查表与 Mermaid 文本版 | 无（纯文档）；渲染需 `rsvg-convert` 或等效 SVG→PNG 渲染器 | [SKILL.md](aipane-er-diagram/SKILL.md) |
 | 12 | 图表与可视化 | `aipane-image-annotate` | 在原图上无损叠加高精度标注（线框、荧光高亮、箭头、编号徽章、标签、马赛克打码、聚光灯），内置保真门禁、草图差分定位、明暗底自适应墨迹吸附与逐通道像素零劣化审计 | Python 3.9+（门禁与剪贴板零依赖；渲染需 Pillow） | [SKILL.md](aipane-image-annotate/SKILL.md) |
 | 13 | 图表与可视化 | `aipane-excalidraw` | 绘制、增量修改与分级校验标准 `.excalidraw` 及 Obsidian `.excalidraw.md` 图，内置零依赖辅助脚本支持紧凑摘要、插件 2.30.0+ 原生 CLI 原子补丁、声明式分区排版与手改保护 | Python 3.9+；标准格式可选 `excalidraw-canvas` CLI，Obsidian 格式需官方 `obsidian` CLI 与 Excalidraw 插件（可独立复用） | [SKILL.md](aipane-excalidraw/SKILL.md) |
+| 14 | 复盘与度量 | `aipane-postmortem` | 面向已完成的多 Agent 协作任务做证据驱动的事后复盘：确定性采集跨 CLI/Swarm/子 Agent/Git 时间线与遥测，按角色评估各模型档位表现，幂等落盘可跨次聚合的复盘账本，并渲染精确比例 SVG/PNG 耗时拓扑图与 Markdown 报告 | Python 3.9+（纯标准库，可独立复用）；可选本机 `aipane-sessions` 与 `rsvg-convert` 等 SVG→PNG 光栅化器（缺失时优雅降级） | [SKILL.md](aipane-postmortem/SKILL.md) |
 
 ## 安装方式
 
@@ -48,10 +49,10 @@ ln -sfn ~/.aipane/skills/aipane-cold-critique ~/.agents/skills/aipane-cold-criti
 
 ## 边界说明
 
-- **运行时解耦**：除 3 个工作台配套技能——`aipane-sessions`（依赖本机 `aipane-sessions` CLI）、`aipane-agent-upgrade`（依赖本机已加载 `ai` 的 `aipane` 工作台）与 `aipane-agent-theme`（依赖 `tmux` 与运行中的 `agy` / `codex` CLI）外，其余 10 个技能均不依赖 `aipane` 终端工作台、macOS、zsh 或 tmux，可在任意平台独立安装使用。
+- **运行时解耦**：除 3 个工作台配套技能——`aipane-sessions`（依赖本机 `aipane-sessions` CLI）、`aipane-agent-upgrade`（依赖本机已加载 `ai` 的 `aipane` 工作台）与 `aipane-agent-theme`（依赖 `tmux` 与运行中的 `agy` / `codex` CLI）外，其余 11 个技能均不依赖 `aipane` 终端工作台、macOS、zsh 或 tmux，可在任意平台独立安装使用。
 - **命名空间**：本目录全部技能统一使用 `aipane-*` 前缀，避免与宿主内置技能或社区同名技能冲突。
-- **触发方式**：除 `aipane-cold-critique` 内置零第三方依赖的 Python 脚本且设为点名触发（`disable-model-invocation: true`，防误调外部模型）外，其余 12 个技能均支持自然语言自触发（其中 `aipane-agent-upgrade` 与 `aipane-agent-theme` 均内置零依赖只读检查脚本与意图边界，兼顾斜杠点名与自然语言触发）。
-- **按需配置**：`aipane-obsidian-cli` 需要在个人 `AGENTS.md` 或调用指令中指定实际 Vault 名称；`aipane-cold-critique` 至少需要配置一个可用后端（默认在执行前展示单轮确认菜单供选择数量/模型/effort，也支持通过 `COLD_CRITIQUE_CHANNELS` 设定预设默认通道），详见各自 `SKILL.md`。
+- **触发方式**：除 `aipane-cold-critique` 内置零第三方依赖的 Python 脚本且设为点名触发（`disable-model-invocation: true`，防误调外部模型）外，其余 13 个技能均支持自然语言自触发（其中 `aipane-agent-upgrade`、`aipane-agent-theme` 与 `aipane-postmortem` 均内置零依赖只读检查/采集脚本与意图边界，兼顾斜杠点名与自然语言触发）。
+- **按需配置**：`aipane-obsidian-cli` 需要在个人 `AGENTS.md` 或调用指令中指定实际 Vault 名称；`aipane-cold-critique` 至少需要配置一个可用后端（默认在执行前展示单轮确认菜单供选择数量/模型/effort，也支持通过 `COLD_CRITIQUE_CHANNELS` 设定预设默认通道）；`aipane-postmortem` 可选通过 `AIPANE_POSTMORTEM_DIR` 与 `AIPANE_POSTMORTEM_REPORT_DIR` 自定义账本与报告镜像目录，详见各自 `SKILL.md`。
 
 ## 自测
 
@@ -62,6 +63,7 @@ python3 -m unittest discover -s skills/aipane-agent-upgrade/tests -p 'test_*.py'
 python3 -m unittest discover -s skills/aipane-agent-theme/tests -p 'test_*.py'
 python3 -m unittest discover -s skills/aipane-image-annotate/tests -p 'test_*.py'
 python3 -m unittest discover -s skills/aipane-excalidraw/tests -p 'test_*.py'
+python3 -m unittest discover -s skills/aipane-postmortem/tests -p 'test_*.py'
 
 # 强制运行图片标注技能的 Pillow 像素级与零劣化审计测试（需已安装 Pillow）
 AIPANE_IMAGE_ANNOTATE_REQUIRE_PIL=1 python3 -m unittest discover -s skills/aipane-image-annotate/tests -p 'test_*.py'
@@ -72,4 +74,5 @@ python3 tests/test_skills_agent_upgrade.py
 python3 tests/test_skills_agent_theme.py
 python3 tests/test_skills_image_annotate.py
 python3 tests/test_skills_excalidraw.py
+python3 tests/test_skills_postmortem.py
 ```
