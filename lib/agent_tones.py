@@ -57,7 +57,8 @@ _EMPTY_MODELS = frozenset({"", "unknown", "<synthetic>", "default", "auto"})
 # Known router/proxy and official brand path prefixes (slash or router-dash delimited).
 # Unknown organization prefixes (e.g. `LLM360/`, `IFM/`) are intentionally preserved
 # so third-party models sharing short names like `K2` are never misclassified.
-_PROVIDER_PREFIXES = (
+# Shared as the single source of truth with `lib/agent_identity.py`.
+PROVIDER_PREFIXES: tuple[str, ...] = (
     "openrouter/",
     "gcp/",
     "vertex/",
@@ -67,16 +68,23 @@ _PROVIDER_PREFIXES = (
     "openai/",
     "google/",
     "xai/",
+    "minimax-mplan/",
+    "minimax-cn/",
     "minimax/",
     "minimaxai/",
+    "mplan/",
     "kimi-code/",
     "moonshot/",
     "moonshotai/",
+    "deepseek-official/",
+    "deepseek-api/",
     "deepseek/",
     "deepseek-ai/",
     "qwen/",
     "alibaba/",
     "dashscope/",
+    "bailian-token-plan/",
+    "bailian/",
     "zhipu/",
     "zhipuai/",
     "zai/",
@@ -90,6 +98,7 @@ _PROVIDER_PREFIXES = (
     "router-cursor-",
     "router-",
 )
+_PROVIDER_PREFIXES = PROVIDER_PREFIXES
 
 # AWS Bedrock model ID prefixes: optional cross-region prefix + explicit publisher namespace
 _BEDROCK_PREFIX_RE = re.compile(
@@ -152,7 +161,7 @@ _MODEL_TONE_RULES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
     (
         "m",
         (
-            re.compile(r"^minimax"),
+            re.compile(r"^minimax(?:$|[-\d.]|m\d)"),
             re.compile(r"^abab(?:$|[-\d.])"),
             re.compile(r"^m[234](?:\.\d+)?(?:hs|(?:-(?:pro|hs|highspeed|her|lightning|preview|turbo|chat|text))*)$"),
         ),
@@ -296,7 +305,10 @@ def _normalize_model_token(raw: str) -> tuple[str, str]:
 
 
 def _classify_normalized_token(norm: str, bedrock_pub: str = "") -> str | None:
-    if not norm:
+    # An unstripped `/` indicates an unknown provider/organization namespace (e.g.
+    # `LLM360/K2-Think-V2` or `minimax-us/deepseek-flash`): never match brand rules
+    # against the namespace prefix itself.
+    if not norm or "/" in norm:
         return None
     for code, patterns in _MODEL_TONE_RULES:
         for pat in patterns:

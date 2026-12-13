@@ -234,6 +234,31 @@ class AgentTonesContractAndClassificationTests(unittest.TestCase):
             ("claude", "router-cursor-claude-opus-5.5", "", "c"),
             ("claude", "router-qwen4-max", "", "q"),
             ("claude", "google/gemini-3-flash", "", "a"),
+            # Channel prefixes (MiniMax M Plan, Bailian, DeepSeek API/Official)
+            ("claude", "minimax/deepseek-flash", "", "d"),
+            ("pi", "minimax/deepseek-flash", "", "d"),
+            ("mcode", "minimax/deepseek-flash", "", "d"),
+            ("claude", "minimax/DeepSeek-Flash", "", "d"),
+            ("claude", "minimax/deepseek-v4-pro", "", "d"),
+            ("claude", "minimax-cn/deepseek-flash", "", "d"),
+            ("pi", "minimax-cn/deepseek-flash", "", "d"),
+            ("claude", "minimax-cn/MiniMax-M4", "", "m"),
+            ("claude", "minimax-mplan/deepseek-flash", "", "d"),
+            ("pi", "mplan/deepseek-flash", "", "d"),
+            ("claude", "bailian/qwen4-max", "", "q"),
+            ("pi", "bailian-token-plan/qwen4-max", "", "q"),
+            ("claude", "deepseek-api/deepseek-v3.2", "", "d"),
+            ("pi", "deepseek-official/deepseek-v4-pro", "", "d"),
+            # Unknown slash namespaces starting with a brand word must NEVER match
+            # the brand rule against the namespace prefix itself.
+            ("claude", "minimax-us/deepseek-flash", "DeepSeek V4.1 Flash · MiniMax US", "d"),
+            ("pi", "minimax-us/deepseek-flash", "", "n"),
+            ("mcode", "minimax-us/deepseek-flash", "", "n"),
+            ("claude", "minimax-proxy/claude-opus-4", "", "n"),
+            ("claude", "deepseek-proxy/minimax-m4", "", "n"),
+            ("claude", "qwen-proxy/deepseek-flash", "", "n"),
+            ("claude", "minimaxcorp/other-model", "", "n"),
+            ("claude", "minimaximal-7b", "", "n"),
             # Display name fallback when model_id is opaque or placeholder
             ("claude", "unknown", "Qwen 4 Max", "q"),
             ("claude", "opaque-endpoint-42", "Claude Opus 5.5 · OpenRouter", "c"),
@@ -241,7 +266,7 @@ class AgentTonesContractAndClassificationTests(unittest.TestCase):
             ("claude", "", "DS V4.1 Flash", "d"),
         ]
         for harness, model_id, display, expected in cases:
-            with self.subTest(model_id=model_id, display=display):
+            with self.subTest(harness=harness, model_id=model_id, display=display):
                 self.assertEqual(agent_tones.resolve_agent_tone(harness, model_id, display), expected)
 
 

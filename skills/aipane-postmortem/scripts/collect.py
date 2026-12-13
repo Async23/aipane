@@ -2623,8 +2623,17 @@ def _parse_claude_session(
             if cur is not None and ts is not None and ts > cur.end_ts:
                 cur.end_ts = ts
             msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
-            if msg.get("model"):
-                model_seen = str(msg["model"])
+            raw_req_model = rec.get("requestedModel")
+            req_model = raw_req_model.strip() if isinstance(raw_req_model, str) else ""
+            raw_msg_model = msg.get("model")
+            msg_model = raw_msg_model.strip() if isinstance(raw_msg_model, str) else ""
+            cand_model = (
+                req_model
+                if req_model and req_model not in ("<synthetic>", "unknown")
+                else (msg_model if msg_model and msg_model not in ("<synthetic>", "unknown") else "")
+            )
+            if cand_model:
+                model_seen = cand_model
                 if cur is not None:
                     cur.model = model_seen
             mid = str(msg.get("id") or rec.get("uuid") or f"anon-{len(msg_order)}")

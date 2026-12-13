@@ -1296,6 +1296,58 @@ class TestSecurityBoundariesAndRegressions(unittest.TestCase):
             self.assertEqual(run["spans"][0]["telemetry"]["cost"]["provenance"], "unavailable")
             self.assertIn("claude_session_cost_not_per_turn", {g["code"] for g in run["coverage_gaps"]})
 
+    def test_claude_assistant_prefers_requested_model_over_message_model(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home, env = _make_isolated_env(Path(td), include_system_path=False)
+            claude_home = Path(env["CLAUDE_CONFIG_DIR"])
+            sid = "22242224-1111-4111-8111-111111111111"
+            _write_jsonl(
+                claude_home / "projects" / "proj" / f"{sid}.jsonl",
+                [
+                    {"type": "user", "timestamp": "2026-06-01T00:00:00Z", "cwd": str(home), "message": {"role": "user", "content": "Turn 1"}},
+                    {"type": "api-request", "timestamp": "2026-06-01T00:00:01Z", "params": {"model": "minimax/deepseek-flash", "output_config": {"effort": "high"}}},
+                    # requestedModel preserves the gateway alias even when upstream echoes DeepSeek-Flash
+                    {"type": "assistant", "timestamp": "2026-06-01T00:00:05Z", "requestedModel": "minimax/deepseek-flash", "message": {"id": "msg_1", "model": "DeepSeek-Flash", "content": [{"type": "text", "text": "ok"}], "usage": {"input_tokens": 20, "cache_read_input_tokens": 0, "output_tokens": 5}}},
+                    # Synthetic error/placeholder row must NOT clobber the observed real model
+                    {"type": "assistant", "timestamp": "2026-06-01T00:00:06Z", "requestedModel": "<synthetic>", "message": {"id": "msg_syn", "model": "<synthetic>", "content": [{"type": "text", "text": "interrupted"}]}},
+                    {"type": "system", "subtype": "turn_duration", "durationMs": 6000, "timestamp": "2026-06-01T00:00:06Z"},
+                    # Turn 2: blank/unknown requestedModel falls back cleanly to message.model
+                    {"type": "user", "timestamp": "2026-06-01T00:01:00Z", "cwd": str(home), "message": {"role": "user", "content": "Turn 2"}},
+                    {"type": "assistant", "timestamp": "2026-06-01T00:01:05Z", "requestedModel": "   ", "message": {"id": "msg_2", "model": "deepseek-flash", "content": [{"type": "text", "text": "ok2"}], "usage": {"input_tokens": 10, "cache_read_input_tokens": 0, "output_tokens": 4}}},
+                    {"type": "system", "subtype": "turn_duration", "durationMs": 5000, "timestamp": "2026-06-01T00:01:05Z"},
+                ],
+            )
+            run = collect.collect_run(session=f"claude:{sid}", episode="all", env=env)
+            actors_by_id = {a["actor_id"]: a for a in run["actors"]}
+            self.assertEqual(
+                actors_by_id[run["spans"][0]["actor_id"]]["canonical_key"],
+                "claude:minimax/deepseek-flash@high",
+            )
+            self.assertEqual(
+                actors_by_id[run["spans"][1]["actor_id"]]["canonical_key"],
+                "claude:deepseek-flash@high",
+            )
+            self.assertEqual(run["root_session"]["model"], "deepseek-flash")
+
+            # Single-turn session where upstream echoes DeepSeek-Flash keeps requestedModel on root_session too
+            sid2 = "22252225-1111-4111-8111-111111111111"
+            _write_jsonl(
+                claude_home / "projects" / "proj" / f"{sid2}.jsonl",
+                [
+                    {"type": "user", "timestamp": "2026-06-01T00:00:00Z", "cwd": str(home), "message": {"role": "user", "content": "Only turn"}},
+                    {"type": "assistant", "timestamp": "2026-06-01T00:00:05Z", "requestedModel": "minimax/deepseek-flash", "message": {"id": "msg_a", "model": "DeepSeek-Flash", "content": [{"type": "text", "text": "done"}], "usage": {"input_tokens": 12, "cache_read_input_tokens": 0, "output_tokens": 3}}},
+                    {"type": "system", "subtype": "turn_duration", "durationMs": 5000, "timestamp": "2026-06-01T00:00:05Z"},
+                ],
+            )
+            run2 = collect.collect_run(session=f"claude:{sid2}", episode="all", env=env)
+            actors2 = {a["actor_id"]: a for a in run2["actors"]}
+            self.assertEqual(run2["root_session"]["model"], "minimax/deepseek-flash")
+            self.assertEqual(run2["root_session"]["canonical_key"], "claude:minimax/deepseek-flash")
+            self.assertEqual(
+                actors2[run2["spans"][0]["actor_id"]]["canonical_key"],
+                "claude:minimax/deepseek-flash",
+            )
+
     def test_p2_05_p2_07_p2_10_p2_11_p2_15_p2_16_p2_17_regressions(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmp_root = Path(td)

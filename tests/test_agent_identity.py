@@ -59,6 +59,13 @@ class AgentIdentityFormattingTests(unittest.TestCase):
             ("pi", "qwen4-max", "", "p/qwen4", "Qwen 4 Max"),
             ("kimi", "kimi-code/k3.1-pro", "", "k/k3.1", "Kimi K3.1 Pro"),
             ("mcode", "minimax/MiniMax-M4", "", "m/m4", "MiniMax M4"),
+            ("claude", "minimax/deepseek-flash", "", "c/ds-fl", "DS V4.1 Flash"),
+            ("pi", "minimax/deepseek-flash", "", "p/ds-fl", "DS V4.1 Flash"),
+            ("claude", "minimax-cn/deepseek-flash", "", "c/ds-fl", "DS V4.1 Flash"),
+            ("claude", "mplan/deepseek-flash", "", "c/ds-fl", "DS V4.1 Flash"),
+            ("claude", "bailian/qwen4-max", "", "c/qwen4", "Qwen 4 Max"),
+            ("claude", "deepseek-api/deepseek-v3.2", "", "c/ds-v3.2", "DeepSeek v3.2"),
+            ("claude", "deepseek-official/deepseek-v4-pro", "", "c/ds-v4", "DS V4 Pro"),
             ("claude", "", "", "c", ""),
         ]
         for harness, model_id, display, expected_chip, expected_disp in cases:
@@ -96,6 +103,95 @@ class AgentIdentityFormattingTests(unittest.TestCase):
         # Disambiguation rewrites chip only; brand tone stays untouched
         self.assertEqual(resolved["%1"].tone, "q")
         self.assertEqual(resolved["%2"].tone, "q")
+
+    def test_provider_prefixes_in_sync_with_agent_tones(self) -> None:
+        self.assertEqual(agent_identity._PROVIDER_PREFIXES, agent_tones.PROVIDER_PREFIXES)
+        prefix_keys = {p.rstrip("/-") for p in agent_tones.PROVIDER_PREFIXES}
+        self.assertEqual(set(agent_identity._PROVIDER_SHORT_TAGS.keys()), prefix_keys)
+        self.assertEqual(
+            len(set(agent_identity._PROVIDER_SHORT_TAGS.values())),
+            len(agent_identity._PROVIDER_SHORT_TAGS),
+        )
+
+    def test_window_chip_disambiguation_for_provider_prefix_siblings(self) -> None:
+        # 1. Bare DeepSeek Flash vs MiniMax M Plan DeepSeek Flash in same window
+        p1 = agent_identity.build_pane_identity(
+            harness="claude", owner="2.1.340", model_id="deepseek-flash", pane_id="%1",
+        )
+        p2 = agent_identity.build_pane_identity(
+            harness="claude", owner="2.1.340", model_id="minimax/deepseek-flash", pane_id="%2",
+        )
+        assert p1 is not None and p2 is not None
+        self.assertEqual((p1.chip, p2.chip), ("c/ds-fl", "c/ds-fl"))
+        resolved = agent_identity.disambiguate_chips({"%1": p1, "%2": p2}, {"%1": "@1", "%2": "@1"})
+        self.assertEqual(resolved["%1"].chip, "c/ds-fl")
+        self.assertEqual(resolved["%2"].chip, "c/ds-fl-mm")
+        self.assertEqual((resolved["%1"].tone, resolved["%2"].tone), ("d", "d"))
+
+        # 2. Bare Qwen 4 Max vs OpenRouter Qwen 4 Max in same window
+        q1 = agent_identity.build_pane_identity(
+            harness="claude", owner="2.1.340", model_id="qwen4-max", pane_id="%3",
+        )
+        q2 = agent_identity.build_pane_identity(
+            harness="claude", owner="2.1.340", model_id="openrouter/qwen4-max", pane_id="%4",
+        )
+        assert q1 is not None and q2 is not None
+        q_res = agent_identity.disambiguate_chips({"%3": q1, "%4": q2}, {"%3": "@1", "%4": "@1"})
+        self.assertEqual(q_res["%3"].chip, "c/qwen4")
+        self.assertEqual(q_res["%4"].chip, "c/qwen4-or")
+        self.assertEqual((q_res["%3"].tone, q_res["%4"].tone), ("q", "q"))
+
+        # 3. Two prefixed channels without bare sibling (Pi)
+        m1 = agent_identity.build_pane_identity(
+            harness="pi", owner="pi", model_id="minimax/deepseek-flash", pane_id="%5",
+        )
+        m2 = agent_identity.build_pane_identity(
+            harness="pi", owner="pi", model_id="openrouter/deepseek-flash", pane_id="%6",
+        )
+        assert m1 is not None and m2 is not None
+        m_res = agent_identity.disambiguate_chips({"%5": m1, "%6": m2}, {"%5": "@1", "%6": "@1"})
+        self.assertEqual(m_res["%5"].chip, "p/ds-fl-mm")
+        self.assertEqual(m_res["%6"].chip, "p/ds-fl-or")
+
+        # 4. Duplicate prefixed panes alongside bare keep consistent chips
+        p2b = agent_identity.build_pane_identity(
+            harness="claude", owner="2.1.340", model_id="minimax/deepseek-flash", pane_id="%7",
+        )
+        assert p2b is not None
+        dup_res = agent_identity.disambiguate_chips(
+            {"%1": p1, "%2": p2, "%7": p2b},
+            {"%1": "@1", "%2": "@1", "%7": "@1"},
+        )
+        self.assertEqual(dup_res["%1"].chip, "c/ds-fl")
+        self.assertEqual(dup_res["%2"].chip, "c/ds-fl-mm")
+        self.assertEqual(dup_res["%7"].chip, "c/ds-fl-mm")
+
+        # 5. Different windows do not disambiguate each other
+        diff_win = agent_identity.disambiguate_chips({"%1": p1, "%2": p2}, {"%1": "@1", "%2": "@2"})
+        self.assertEqual((diff_win["%1"].chip, diff_win["%2"].chip), ("c/ds-fl", "c/ds-fl"))
+
+        # 6. Mixed 4-way model-body + prefix collision stays collision-free and within width limit
+        mixed_models = [
+            "deepseek-v4",
+            "minimax/deepseek-v4",
+            "deepseek-v4-pro",
+            "minimax/deepseek-v4-pro",
+        ]
+        mixed_idents = {}
+        mixed_wins = {}
+        for idx, mid in enumerate(mixed_models, 10):
+            ident = agent_identity.build_pane_identity(
+                harness="claude", owner="2.1.340", model_id=mid, pane_id=f"%{idx}",
+            )
+            assert ident is not None
+            mixed_idents[f"%{idx}"] = ident
+            mixed_wins[f"%{idx}"] = "@1"
+        mixed_res = agent_identity.disambiguate_chips(mixed_idents, mixed_wins)
+        mixed_chips = [mixed_res[f"%{idx}"].chip for idx in range(10, 14)]
+        self.assertEqual(len(set(mixed_chips)), 4, f"expected 4 distinct chips, got {mixed_chips}")
+        for chip in mixed_chips:
+            self.assertTrue(chip.isascii())
+            self.assertLessEqual(len(chip.split("/", 1)[1]), 9)
 
     def test_build_pane_identity_and_record_roundtrip_with_legacy_v1_compat(self) -> None:
         ident = agent_identity.build_pane_identity(

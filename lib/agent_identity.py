@@ -25,7 +25,13 @@ from agent_activity_contract import (
     PANE_IDENTITY_RECORD_OPTION,
     PANE_IDENTITY_TONE_OPTION,
 )
-from agent_tones import NEUTRAL_TONE, TONE_CODES, canonical_tone_code, resolve_agent_tone
+from agent_tones import (
+    NEUTRAL_TONE,
+    PROVIDER_PREFIXES,
+    TONE_CODES,
+    canonical_tone_code,
+    resolve_agent_tone,
+)
 
 # Canonical harness registry: canonical_name -> (ai_key, short_alias, display_label)
 HARNESS_META: dict[str, tuple[str, str, str]] = {
@@ -90,25 +96,50 @@ _EFFORT_MAP: dict[str, str] = {
 
 _EFFORT_IGNORE = {"", "none", "null", "default", "unset", "unknown", "standard"}
 
-_PROVIDER_PREFIXES = (
-    "openrouter/",
-    "gcp/",
-    "vertex/",
-    "aiproxy/",
-    "anthropic/",
-    "openai/",
-    "xai/",
-    "minimax/",
-    "kimi-code/",
-    "deepseek/",
-    "ollama/",
-    "cursor-bridge/",
-    "cx/",
-    "cu/",
-    "router-codex-",
-    "router-cursor-",
-    "router-",
-)
+_PROVIDER_PREFIXES = PROVIDER_PREFIXES
+
+# Concise pure-ASCII channel tags used only during same-window chip disambiguation
+# when two panes run the same underlying model through different provider prefixes.
+_PROVIDER_SHORT_TAGS: dict[str, str] = {
+    "openrouter": "or",
+    "gcp": "gcp",
+    "vertex": "vtx",
+    "bedrock": "br",
+    "aiproxy": "ap",
+    "anthropic": "ant",
+    "openai": "oai",
+    "google": "ggl",
+    "xai": "xai",
+    "minimax-mplan": "mmp",
+    "minimax-cn": "mcn",
+    "minimax": "mm",
+    "minimaxai": "mai",
+    "mplan": "mp",
+    "kimi-code": "kc",
+    "moonshot": "ms",
+    "moonshotai": "msa",
+    "deepseek-official": "dso",
+    "deepseek-api": "dsa",
+    "deepseek": "ds",
+    "deepseek-ai": "dai",
+    "qwen": "qw",
+    "alibaba": "ali",
+    "dashscope": "dsc",
+    "bailian-token-plan": "btp",
+    "bailian": "bl",
+    "zhipu": "zp",
+    "zhipuai": "zpa",
+    "zai": "zai",
+    "thudm": "thu",
+    "xiaomi": "xm",
+    "ollama": "ol",
+    "cursor-bridge": "cb",
+    "cx": "cx",
+    "cu": "cu",
+    "router-codex": "rcx",
+    "router-cursor": "rcu",
+    "router": "rt",
+}
 
 _CLAUDE_VER_RE = re.compile(r"^\d+\.\d+(?:\.\d+)*$")
 _GROK_CMD_RE = re.compile(r"^grok(?:-[0-9a-zA-Z._-]+)?$")
@@ -195,18 +226,25 @@ def normalize_effort(raw: Any) -> str:
     return ""
 
 
-def _strip_provider_prefix(raw: str) -> str:
+def _split_provider_prefix(raw: str) -> tuple[tuple[str, ...], str]:
     text = raw.strip()
+    prefixes: list[str] = []
     changed = True
     while changed:
         changed = False
         low = text.lower()
         for prefix in _PROVIDER_PREFIXES:
             if low.startswith(prefix):
+                prefixes.append(prefix.rstrip("/-"))
                 text = text[len(prefix):]
                 changed = True
                 break
-    return text.strip()
+    return tuple(prefixes), text.strip()
+
+
+def _strip_provider_prefix(raw: str) -> str:
+    _, stripped = _split_provider_prefix(raw)
+    return stripped
 
 
 def _clean_ascii_short(text: str, limit: int = 8) -> str:
@@ -1231,40 +1269,168 @@ def extract_mcode_identity(
 # ---------------------------------------------------------------------------
 
 
+def _join_chip_suffix(base_short: str, suffix: str, limit: int = 9) -> str:
+    clean_suf = _clean_ascii_short(suffix, max(1, min(4, limit - 3)))
+    if not clean_suf:
+        return _clean_ascii_short(base_short, limit)
+    base_max = max(2, limit - len(clean_suf) - 1)
+    base = _clean_ascii_short(base_short, base_max)
+    return _clean_ascii_short(f"{base}-{clean_suf}" if base else clean_suf, limit)
+
+
+def _provider_short_tag(prefixes: tuple[str, ...]) -> str:
+    if not prefixes:
+        return ""
+    primary = prefixes[0]
+    return _PROVIDER_SHORT_TAGS.get(primary, _clean_ascii_short(primary, 3))
+
+
 def disambiguate_chips(
     identities: Mapping[str, PaneIdentity],
     pane_windows: Mapping[str, str],
 ) -> dict[str, PaneIdentity]:
     """Ensure two panes in the same window with DIFFERENT model_ids never share one chip."""
     by_win_chip: dict[tuple[str, str], list[str]] = {}
+    win_other_chips: dict[str, dict[str, set[str]]] = {}
     for pid, ident in identities.items():
         if not ident.model_id or not ident.model_short:
             continue
         win = pane_windows.get(pid, "")
         by_win_chip.setdefault((win, ident.chip), []).append(pid)
+        win_other_chips.setdefault(win, {}).setdefault(ident.chip, set()).add(ident.model_id.lower())
 
     result = dict(identities)
-    for (_win, _chip), pids in by_win_chip.items():
+    for (win, orig_chip), pids in by_win_chip.items():
         distinct_models = {result[p].model_id.lower() for p in pids}
         if len(distinct_models) <= 1:
             continue
-        # Disambiguate by preserving the differing trailing token(s) of each model_id
-        cleaned_ids = {
-            p: _DATE_SUFFIX_RE.sub("", _strip_provider_prefix(result[p].model_id)).lower()
+
+        prefixes_by_p: dict[str, tuple[str, ...]] = {}
+        cleaned_ids: dict[str, str] = {}
+        for p in pids:
+            pfx, stripped = _split_provider_prefix(result[p].model_id)
+            prefixes_by_p[p] = pfx
+            cleaned_ids[p] = _DATE_SUFFIX_RE.sub("", stripped).lower()
+
+        proposed: dict[str, str] = {p: _clean_ascii_short(result[p].model_short, 9) for p in pids}
+
+        # Phase 1: Disambiguate distinct underlying model bodies via differing tokens.
+        if len(set(cleaned_ids.values())) > 1:
+            tokens_by_p = {
+                p: [t for t in re.split(r"[^a-z0-9.]+", cid) if t]
+                for p, cid in cleaned_ids.items()
+            }
+            common_tokens = set.intersection(*(set(ts) for ts in tokens_by_p.values())) if tokens_by_p else set()
+            for p in pids:
+                uniq = [t for t in tokens_by_p[p] if t not in common_tokens]
+                if uniq:
+                    suffix = _clean_ascii_short("".join(uniq[-2:]), 4)
+                    if suffix:
+                        proposed[p] = _join_chip_suffix(result[p].model_short, suffix, limit=9)
+            # If two panes with DIFFERENT cleaned_ids still share a proposed short
+            # (e.g. both had empty `uniq` or identical truncated suffixes), fall back
+            # to trailing characters of each cleaned_id.
+            by_short: dict[str, list[str]] = {}
+            for p in pids:
+                by_short.setdefault(proposed[p], []).append(p)
+            for _sh, sub in by_short.items():
+                if len({cleaned_ids[p] for p in sub}) > 1:
+                    for p in sub:
+                        suffix = _clean_ascii_short(cleaned_ids[p][-4:], 4)
+                        if suffix:
+                            proposed[p] = _join_chip_suffix(result[p].model_short, suffix, limit=9)
+
+        # Phase 2: Disambiguate panes that differ only by provider/channel prefix.
+        # Keep the bare/native model on its clean base chip and append a concise
+        # channel tag (e.g. `-mm`, `-or`, `-mcn`) to prefixed siblings.
+        by_short = {}
+        for p in pids:
+            by_short.setdefault(proposed[p], []).append(p)
+        for _sh, sub in by_short.items():
+            if len({result[p].model_id.lower() for p in sub}) <= 1:
+                continue
+            distinct_pfx = {prefixes_by_p[p] for p in sub}
+            if len(distinct_pfx) <= 1:
+                continue
+            non_empty_pfx = sorted(pfx for pfx in distinct_pfx if pfx)
+            tag_by_pfx = {pfx: _provider_short_tag(pfx) for pfx in non_empty_pfx}
+            # Resolve nested/alias prefix tag collisions (e.g. `openrouter/` vs `openrouter/anthropic/`)
+            tag_counts: dict[str, int] = {}
+            for tag in tag_by_pfx.values():
+                tag_counts[tag] = tag_counts.get(tag, 0) + 1
+            for pfx in non_empty_pfx:
+                if tag_counts[tag_by_pfx[pfx]] > 1 and len(pfx) > 1:
+                    alt_tag = _clean_ascii_short(
+                        _provider_short_tag((pfx[0],))[:2] + _provider_short_tag((pfx[-1],))[:2],
+                        4,
+                    )
+                    if alt_tag:
+                        tag_by_pfx[pfx] = alt_tag
+            for p in sub:
+                pfx = prefixes_by_p[p]
+                if not pfx:
+                    continue
+                tag = tag_by_pfx.get(pfx, "")
+                if tag:
+                    proposed[p] = _join_chip_suffix(proposed[p], tag, limit=9)
+
+        # Phase 3: Deterministic safety net for any remaining collisions (e.g. models
+        # differing only in date suffix, cross-subgroup truncation collisions, or a
+        # chip already used by another model in the same window).
+        external_chips = {
+            chip
+            for chip, models in win_other_chips.get(win, {}).items()
+            if chip != orig_chip and not models.issubset(distinct_models)
+        }
+        raw_tokens_by_p = {
+            p: [t for t in re.split(r"[^a-z0-9.]+", result[p].model_id.lower()) if t]
             for p in pids
         }
-        tokens_by_p = {
-            p: [t for t in re.split(r"[^a-z0-9.]+", cid) if t]
-            for p, cid in cleaned_ids.items()
-        }
-        common_tokens = set.intersection(*(set(ts) for ts in tokens_by_p.values())) if tokens_by_p else set()
+        by_chip_final: dict[str, list[str]] = {}
+        for p in pids:
+            by_chip_final.setdefault(format_chip(result[p].harness, proposed[p]), []).append(p)
+        for chip_val, sub in by_chip_final.items():
+            sub_models = sorted({result[p].model_id.lower() for p in sub})
+            if len(sub_models) <= 1 and chip_val not in external_chips:
+                continue
+            common_raw = set.intersection(*(set(raw_tokens_by_p[p]) for p in sub)) if sub else set()
+            for p in sub:
+                uniq_raw = [t for t in raw_tokens_by_p[p] if t not in common_raw]
+                if uniq_raw:
+                    suffix = _clean_ascii_short("".join(uniq_raw[-2:]), 4)
+                    if suffix:
+                        cand = _join_chip_suffix(result[p].model_short, suffix, limit=9)
+                        if format_chip(result[p].harness, cand) not in external_chips:
+                            proposed[p] = cand
+
+        # Re-check after raw-token pass; assign deterministic numeric tie-breakers if still colliding.
+        by_chip_final = {}
+        for p in pids:
+            by_chip_final.setdefault(format_chip(result[p].harness, proposed[p]), []).append(p)
+        claimed_chips = set(external_chips) | set(by_chip_final.keys())
+        for chip_val, sub in by_chip_final.items():
+            sub_models = sorted({result[p].model_id.lower() for p in sub})
+            if len(sub_models) <= 1 and chip_val not in external_chips:
+                continue
+            for idx, mid_low in enumerate(sub_models, 1):
+                if idx == 1 and chip_val not in external_chips:
+                    continue
+                target_pids = [p for p in sub if result[p].model_id.lower() == mid_low]
+                base_p = target_pids[0]
+                n = idx
+                while True:
+                    cand_short = _join_chip_suffix(proposed[base_p], str(n), limit=9)
+                    cand_chip = format_chip(result[base_p].harness, cand_short)
+                    if cand_chip not in claimed_chips:
+                        claimed_chips.add(cand_chip)
+                        for p in target_pids:
+                            proposed[p] = cand_short
+                        break
+                    n += 1
+
         for p in pids:
             ident = result[p]
-            uniq = [t for t in tokens_by_p[p] if t not in common_tokens]
-            suffix = _clean_ascii_short("".join(uniq[-2:]), 4) if uniq else _clean_ascii_short(cleaned_ids[p][-4:], 4)
-            base_max = max(2, 8 - len(suffix) - (1 if suffix else 0))
-            base = _clean_ascii_short(ident.model_short, base_max)
-            alt_short = f"{base}-{suffix}" if (base and suffix) else _clean_ascii_short(cleaned_ids[p], 9)
+            alt_short = proposed[p]
             if alt_short and alt_short != ident.model_short:
                 new_chip = format_chip(ident.harness, alt_short)
                 result[p] = PaneIdentity(
@@ -1288,6 +1454,7 @@ def disambiguate_chips(
                     updated_at=ident.updated_at,
                     tone=ident.tone,
                 )
+            win_other_chips.setdefault(win, {}).setdefault(result[p].chip, set()).add(result[p].model_id.lower())
     return result
 
 
