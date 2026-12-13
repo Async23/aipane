@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -21,6 +21,7 @@ _LIB_DIR = str(Path(__file__).resolve().parents[2] / "lib")
 if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
+import compaction_sync
 import tui_picker
 from tui_picker import cell, cell_width, display_text
 
@@ -84,13 +85,13 @@ BORDER_LABEL_MODEL = " Claude Code · 选择模型 "
 BORDER_LABEL_FLAT = " Claude Code · 全部档位 "
 GHOST_TEXT = "模型名，或模型名加档位"
 
-EMPTY_HINT_WIDE = "↑/↓ 选 · ←/→ 调档 · Ctrl+T 展开 · Enter 启动 · Esc 取消"
-EMPTY_HINT_NARROW = "↑/↓ 选 · ←/→ 调档 · Enter · Esc"
-ACTIVE_HINT_WIDE = "↑/↓ 选 · ←/→ 调档 · Enter 启动 · Esc 清空 · Ctrl+C 取消"
+EMPTY_HINT_WIDE = "↑/↓ 选 · ←/→ 调档 · Ctrl+O 压缩 · Ctrl+T 展开 · Enter 启动 · Esc"
+EMPTY_HINT_NARROW = "←/→ 调档 · Ctrl+O 压缩 · Enter · Esc"
+ACTIVE_HINT_WIDE = "↑/↓ 选 · ←/→ 调档 · Ctrl+O 压缩 · Enter 启动 · Esc 清空 · Ctrl+C 取消"
 ACTIVE_HINT_NARROW = "↑/↓ 选 · ←/→ 调档 · Esc 清空 · Enter"
-FLAT_EMPTY_HINT_WIDE = "↑/↓ 选 · Ctrl+T 返回 · Enter 启动 · Esc 返回"
-FLAT_EMPTY_HINT_NARROW = "↑/↓ 选 · Enter 启动 · Esc 返回"
-FLAT_ACTIVE_HINT_WIDE = "↑/↓ 选 · Enter 启动 · Esc 清空 · Ctrl+C 取消"
+FLAT_EMPTY_HINT_WIDE = "↑/↓ 选 · Ctrl+O 压缩 · Ctrl+T 返回 · Enter 启动 · Esc 返回"
+FLAT_EMPTY_HINT_NARROW = "Ctrl+O 压缩 · Enter · Esc 返回"
+FLAT_ACTIVE_HINT_WIDE = "↑/↓ 选 · Ctrl+O 压缩 · Enter 启动 · Esc 清空 · Ctrl+C 取消"
 FLAT_ACTIVE_HINT_NARROW = "↑/↓ 选 · Esc 清空 · Enter 启动"
 
 
@@ -118,6 +119,25 @@ class ModelEntry:
     initial_effort: str
     initial_source: str
     base_effort: str
+    compaction_override_note: str = ""
+
+
+def _entry_from_dict(item: Mapping[str, Any]) -> ModelEntry:
+    return ModelEntry(
+        index=int(item["index"]),
+        model=str(item["model"]),
+        label=str(item["label"]),
+        description=str(item["description"]),
+        context_tokens=int(item["context_tokens"]),
+        auto_compact_window=item["auto_compact_window"],
+        billing_source=str(item["billing_source"]),
+        provider=str(item["provider"]),
+        levels=tuple(item["levels"]),
+        initial_effort=str(item["initial_effort"]),
+        initial_source=str(item["initial_source"]),
+        base_effort=str(item["base_effort"]),
+        compaction_override_note=str(item.get("compaction_override_note") or ""),
+    )
 
 
 def compact_tokens(value: int) -> str:
@@ -232,6 +252,35 @@ def resolve_model_effort(
     return levels, initial, source, base_effort
 
 
+def _compaction_override_note(
+    model: str,
+    *,
+    settings: Mapping[str, Any] | None,
+    extra: Mapping[str, Any] | None,
+    cli_autocompact: str | None = None,
+) -> str:
+    """Return a concise note if env / CLI / --settings overrides persisted compaction."""
+    env_val = os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "").strip()
+    for data in (extra, settings):
+        env_map = data.get("env") if isinstance(data, Mapping) else None
+        if isinstance(env_map, Mapping) and str(env_map.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW") or "").strip():
+            env_val = str(env_map["CLAUDE_CODE_AUTO_COMPACT_WINDOW"]).strip()
+            break
+    if env_val:
+        return f"本次由 env={env_val} 覆盖"
+    if cli_autocompact and cli_autocompact.strip():
+        return f"本次由 --autocompact {cli_autocompact.strip()} 覆盖"
+    if isinstance(extra, Mapping):
+        ms = extra.get("modelSettings")
+        m_val = ms.get(model, {}).get("autoCompactWindow") if isinstance(ms, Mapping) and isinstance(ms.get(model), Mapping) else None
+        val = m_val if m_val is not None else extra.get("autoCompactWindow")
+        if val == "auto":
+            return "本次由 --settings auto 覆盖"
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return f"本次由 --settings {compact_tokens(val)} 覆盖"
+    return ""
+
+
 def _build_entries(
     choices: list[dict],
     models: Mapping[str, Mapping[str, Any]],
@@ -239,6 +288,7 @@ def _build_entries(
     settings: Mapping[str, Any] | None = None,
     extra: Mapping[str, Any] | None = None,
     cli_effort: str | None = None,
+    cli_autocompact: str | None = None,
     remembered_efforts: Mapping[str, str] | None = None,
     remembered_base_efforts: Mapping[str, str] | None = None,
     is_resume: bool = False,
@@ -257,8 +307,17 @@ def _build_entries(
             remembered_base_efforts=remembered_base_efforts,
             is_resume=is_resume,
         )
-        raw_compact = route.get("auto_compact_window")
+        c_kind, c_val = compaction_sync.resolve_claude_compaction_state(model, settings)
+        if c_kind == "auto":
+            raw_compact = None
+        elif c_kind == "fixed":
+            raw_compact = c_val
+        else:
+            raw_compact = route.get("auto_compact_window")
         auto_compact = int(raw_compact) if isinstance(raw_compact, int) and raw_compact > 0 else None
+        override_note = _compaction_override_note(
+            model, settings=settings, extra=extra, cli_autocompact=cli_autocompact,
+        )
         entries.append(
             ModelEntry(
                 index=idx,
@@ -273,6 +332,7 @@ def _build_entries(
                 initial_effort=initial,
                 initial_source=source,
                 base_effort=base_effort,
+                compaction_override_note=override_note,
             )
         )
     return tuple(entries)
@@ -316,6 +376,7 @@ class ClaudePickerSession:
         self.manual_flat_flag = workdir / "manual_flat.flag" if workdir else None
         self.family_label_file = workdir / "label_model.txt" if workdir else None
         self.flat_label_file = workdir / "label_flat.txt" if workdir else None
+        self.edit_result_file = workdir / "edit-compaction.json" if workdir else None
         self.active_efforts: dict[str, str] = (
             dict(active_efforts)
             if active_efforts is not None
@@ -352,6 +413,7 @@ class ClaudePickerSession:
                     "initial_effort": e.initial_effort,
                     "initial_source": e.initial_source,
                     "base_effort": e.base_effort,
+                    "compaction_override_note": e.compaction_override_note,
                 }
                 for e in self.entries
             ],
@@ -374,27 +436,17 @@ class ClaudePickerSession:
         data = json.loads(self.state_file.read_text(encoding="utf-8"))
         self.active_efforts = dict(data.get("active_efforts", self.active_efforts))
         self.stepped_models = set(data.get("stepped_models", ()))
+        raw_entries = data.get("entries")
+        if isinstance(raw_entries, list) and len(raw_entries) == len(self.entries):
+            updated = tuple(_entry_from_dict(item) for item in raw_entries)
+            self.entries = updated
+            self.by_index = {e.index: e for e in updated}
+            self.by_model = {e.model: e for e in updated}
 
     @classmethod
     def load_state(cls, state_file: Path) -> ClaudePickerSession:
         data = json.loads(state_file.read_text(encoding="utf-8"))
-        entries = tuple(
-            ModelEntry(
-                index=int(item["index"]),
-                model=str(item["model"]),
-                label=str(item["label"]),
-                description=str(item["description"]),
-                context_tokens=int(item["context_tokens"]),
-                auto_compact_window=item["auto_compact_window"],
-                billing_source=str(item["billing_source"]),
-                provider=str(item["provider"]),
-                levels=tuple(item["levels"]),
-                initial_effort=str(item["initial_effort"]),
-                initial_source=str(item["initial_source"]),
-                base_effort=str(item["base_effort"]),
-            )
-            for item in data["entries"]
-        )
+        entries = tuple(_entry_from_dict(item) for item in data["entries"])
         return cls(
             entries,
             str(data["default_model"]),
@@ -439,7 +491,12 @@ class ClaudePickerSession:
         use_color = self.color
         meta_parts = [f"{entry.context_tokens:,} tokens"]
         if entry.auto_compact_window:
-            meta_parts.append(f"压缩 {compact_tokens(entry.auto_compact_window)}")
+            cmp_lbl = f"压缩 {compaction_sync.format_window_label(entry.auto_compact_window)} (Ctrl+O)"
+            if entry.compaction_override_note:
+                cmp_lbl += f" · {entry.compaction_override_note}"
+            meta_parts.append(cmp_lbl)
+        elif entry.compaction_override_note:
+            meta_parts.append(entry.compaction_override_note)
         if entry.provider == "vertex":
             meta_parts.append("Vertex")
         elif entry.provider:
@@ -803,6 +860,144 @@ class ClaudePickerSession:
         pad_width = max(tui_picker.SEARCH_PAD_WIDTH, self.columns + 40)
         return tui_picker.format_records(page, search_pad_width=pad_width, color=self.color)
 
+    def _entry_from_key(self, key: str) -> ModelEntry | None:
+        parts = key.split(":", 2)
+        if len(parts) >= 2 and parts[0] in ("m", "v") and parts[1].isdecimal():
+            return self.by_index.get(int(parts[1]))
+        return None
+
+    def _write_edit_result(self, payload: Mapping[str, Any]) -> None:
+        if self.edit_result_file is None:
+            return
+        tmp = self.edit_result_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.edit_result_file)
+
+    def _consume_edit_result(self) -> dict[str, Any] | None:
+        if self.edit_result_file is None or not self.edit_result_file.exists():
+            return None
+        try:
+            data = json.loads(self.edit_result_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        finally:
+            self.edit_result_file.unlink(missing_ok=True)
+        return data if isinstance(data, dict) else None
+
+    def edit_compaction(self, key: str) -> bool:
+        entry = self._entry_from_key(key)
+        if entry is None:
+            self._write_edit_result({"status": "cancelled"})
+            return False
+        paths = compaction_sync.resolve_paths()
+        claude_settings = compaction_sync._read_json_dict(paths.claude_settings_path)
+        claude_routing = compaction_sync._read_json_dict(paths.claude_routing_path)
+        c_kind, live_window = compaction_sync.resolve_claude_compaction_state(
+            entry.model, claude_settings, claude_routing,
+        )
+        cur_note = ""
+        if c_kind == "auto":
+            cur_note = "auto（Claude 自动默认）"
+        elif entry.compaction_override_note and live_window is not None:
+            cur_note = f"{compaction_sync.format_window_label(live_window)}（{entry.compaction_override_note}）"
+        report = compaction_sync.edit_compaction_interactive(
+            model_id=entry.model,
+            display_label=entry.label,
+            context_tokens=entry.context_tokens,
+            current_window=live_window if c_kind == "fixed" else entry.auto_compact_window,
+            current_note=cur_note,
+            paths=paths,
+            require_target="claude",
+            color=self.color,
+        )
+        if report is None:
+            self._write_edit_result({"status": "cancelled"})
+            return False
+        self._write_edit_result({"status": "saved", "key": key, "model": entry.model, "window": report.window})
+        return True
+
+    def sync_compaction(self, key: str, pos: str, query: str = "", *, persist: bool = False) -> str:
+        del persist
+        if self._entry_from_key(key) is None:
+            return ""
+        edit_result = self._consume_edit_result()
+        if edit_result is not None and edit_result.get("status") != "saved":
+            return ""
+        paths = compaction_sync.resolve_paths()
+        claude_settings = compaction_sync._read_json_dict(paths.claude_settings_path)
+        claude_routing = compaction_sync._read_json_dict(paths.claude_routing_path)
+        store = compaction_sync.load_store(paths.store_path)
+
+        picker_desc: dict[str, str] = {}
+        if isinstance(claude_settings, Mapping):
+            opts = (claude_settings.get("modelPicker") or {}).get("options")
+            if isinstance(opts, list):
+                for item in opts:
+                    if isinstance(item, Mapping) and isinstance(item.get("model"), str):
+                        desc = item.get("description")
+                        if isinstance(desc, str):
+                            picker_desc[item["model"]] = display_text(desc)
+
+        updated_entries: list[ModelEntry] = []
+        changed = False
+        for entry in self.entries:
+            c_kind, c_val = compaction_sync.resolve_claude_compaction_state(
+                entry.model, claude_settings, claude_routing,
+            )
+            if c_kind == "auto":
+                new_win = None
+            elif c_kind == "fixed":
+                new_win = c_val
+            elif entry.model in store:
+                new_win = store[entry.model]
+            else:
+                new_win = entry.auto_compact_window
+            new_desc = picker_desc.get(entry.model, entry.description)
+            if new_win != entry.auto_compact_window or new_desc != entry.description:
+                changed = True
+                updated_entries.append(
+                    replace(entry, auto_compact_window=new_win, description=new_desc)
+                )
+            else:
+                updated_entries.append(entry)
+
+        if changed:
+            self.entries = tuple(updated_entries)
+            self.by_index = {e.index: e for e in self.entries}
+            self.by_model = {e.model: e for e in self.entries}
+            if self.state_file is not None:
+                self.save_state()
+        view = "flat" if self._is_flat_active() else "model"
+        page = self.current_page(view)
+        pad_width = max(tui_picker.SEARCH_PAD_WIDTH, self.columns + 40)
+        recs = tui_picker.format_records(page, search_pad_width=pad_width, color=self.color)
+        assert self.records_file is not None
+        tui_picker.write_records_atomic(self.records_file, recs)
+
+        # Locate the edited row by exact key; if the active filter query no longer matches
+        # the updated row (e.g. searching "950K" then changing to 450K), clear the query so
+        # Enter never silently launches a different model.
+        target_pos: int | str = pos
+        need_clear_query = False
+        query_tokens = [tok for tok in query.strip().casefold().split() if tok]
+        for idx, row in enumerate(page.rows, 1):
+            if row.key == key:
+                if query_tokens:
+                    haystack = (
+                        f"{tui_picker.strip_ansi(row.wide_summary)} {row.search_text}"
+                    ).casefold()
+                    if not all(tok in haystack for tok in query_tokens):
+                        need_clear_query = True
+                        target_pos = idx
+                else:
+                    target_pos = idx
+                break
+        return tui_picker.reload_action(
+            self.records_file,
+            pos=target_pos,
+            clear_query=need_clear_query,
+        )
+
     def dispatch(self, raw: str) -> str:
         parts = raw.rstrip("\r\n").split("\x1f")
         action = parts[0] if parts else ""
@@ -821,6 +1016,11 @@ class ClaudePickerSession:
             pos = parts[2] if len(parts) > 2 else "1"
             query = parts[3] if len(parts) > 3 else ""
             return self.toggle_view(key, pos, query)
+        if action == "sync-compaction":
+            key = parts[1] if len(parts) > 1 else ""
+            pos = parts[2] if len(parts) > 2 else "1"
+            query = parts[3] if len(parts) > 3 else ""
+            return self.sync_compaction(key, pos, query, persist=False)
         if action == "render":
             view = parts[1] if len(parts) > 1 else None
             return self.render(view)
@@ -950,6 +1150,7 @@ def select_model_and_effort(
     settings: Mapping[str, Any] | None = None,
     extra: Mapping[str, Any] | None = None,
     cli_effort: str | None = None,
+    cli_autocompact: str | None = None,
     remembered_efforts: Mapping[str, str] | None = None,
     remembered_base_efforts: Mapping[str, str] | None = None,
     is_resume: bool = False,
@@ -967,6 +1168,7 @@ def select_model_and_effort(
         settings=settings,
         extra=extra,
         cli_effort=cli_effort,
+        cli_autocompact=cli_autocompact,
         remembered_efforts=remembered_efforts,
         remembered_base_efforts=remembered_base_efforts,
         is_resume=is_resume,
@@ -998,6 +1200,7 @@ def select_model_and_effort(
                 allow_view_toggle=True,
                 allow_route_toggle=False,
                 allow_refresh=False,
+                allow_compaction_edit=True,
                 render_on_resize=True,
                 auto_flat_tokens=AUTO_FLAT_TOKENS,
                 use_query_view_sync=True,
@@ -1060,6 +1263,16 @@ def _run_picker_helper(argv: list[str]) -> int:
     p_render.add_argument("--state", required=True)
     p_render.add_argument("--view")
 
+    p_edit_cmp = sub.add_parser("edit-compaction")
+    p_edit_cmp.add_argument("--state", required=True)
+    p_edit_cmp.add_argument("--key", default="")
+
+    p_sync_cmp = sub.add_parser("sync-compaction")
+    p_sync_cmp.add_argument("--state", required=True)
+    p_sync_cmp.add_argument("--key", default="")
+    p_sync_cmp.add_argument("--pos", default="1")
+    p_sync_cmp.add_argument("--query", default="")
+
     ns = parser.parse_args(argv)
     session = ClaudePickerSession.load_state(Path(ns.state))
     if ns.cmd == "step":
@@ -1070,6 +1283,11 @@ def _run_picker_helper(argv: list[str]) -> int:
         out = session.toggle_view(ns.key, ns.pos, ns.query)
     elif ns.cmd == "render":
         out = session.render(ns.view)
+    elif ns.cmd == "edit-compaction":
+        session.edit_compaction(ns.key)
+        out = ""
+    elif ns.cmd == "sync-compaction":
+        out = session.sync_compaction(ns.key, ns.pos, ns.query, persist=True)
     else:
         out = ""
     if out:

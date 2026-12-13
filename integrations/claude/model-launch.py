@@ -22,7 +22,7 @@ from cliproxy_efforts import picker_routes
 
 
 HOME = Path.home()
-CONFIG = Path(os.environ.get("CLAUDE_CONFIG_DIR", HOME / ".claude")).expanduser()
+CONFIG = Path(os.environ.get("CLAUDE_CONFIG_DIR", "").strip() or (HOME / ".claude")).expanduser()
 NATIVE_CLAUDE = HOME / ".local/bin/claude"
 MODEL_METADATA = CONFIG / "model-routing.json"
 MANAGEMENT_COMMANDS = {
@@ -502,6 +502,7 @@ def main() -> int:
     args, requested = take_option(args, "--model")
     args, extra_arg = take_option(args, "--settings")
     args_without_effort, cli_effort = take_option(args, "--effort")
+    _, cli_autocompact = take_option(args, "--autocompact")
     extra = load_extra_settings(extra_arg)
     explicit_default = (extra.get("env", {}).get("ANTHROPIC_MODEL")
                         if isinstance(extra.get("env", {}), dict) else None)
@@ -542,12 +543,23 @@ def main() -> int:
             settings=settings,
             extra=extra,
             cli_effort=cli_effort,
+            cli_autocompact=cli_autocompact,
             remembered_efforts=rem_efforts,
             remembered_base_efforts=rem_bases,
             is_resume=is_resume,
             default_badge=default_badge,
         )
         model = selection.model
+        # Atomically reload settings + metadata together in case compaction windows were edited via Ctrl+O.
+        try:
+            reloaded_settings = read_json(CONFIG / "settings.json")
+            reloaded_metadata = read_json(MODEL_METADATA)
+        except ValueError as err:
+            print(f"claude-window: 重新读取配置失败（{err}）；沿用启动前配置", file=sys.stderr)
+        else:
+            if isinstance(reloaded_metadata.get("models"), dict) and model in reloaded_metadata["models"]:
+                settings = reloaded_settings
+                metadata = reloaded_metadata
     if model not in metadata.get("models", {}):
         raise ValueError(f"模型 {model!r} 没有配置窗口，请先在 {MODEL_METADATA} 中配置")
     route = metadata["models"][model]

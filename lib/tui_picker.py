@@ -85,6 +85,9 @@ _ACTION_DELIMITERS: tuple[tuple[str, str], ...] = (
     ("~", "~"),
     ("|", "|"),
     ("!", "!"),
+    ("^", "^"),
+    ("@", "@"),
+    ("%", "%"),
 )
 
 
@@ -130,6 +133,7 @@ class DynamicBindings:
     allow_view_toggle: bool = True
     allow_route_toggle: bool = False
     allow_refresh: bool = True
+    allow_compaction_edit: bool = False
     auto_flat_tokens: tuple[str, ...] | Callable[[], tuple[str, ...]] | None = None
     use_query_view_sync: bool = False
     empty_query_hint_wide: str = DEFAULT_STEP_EMPTY_WIDE
@@ -502,9 +506,13 @@ def reload_action(
     border_label: str | None = None,
     header: str | None = None,
     footer: str | None = None,
+    clear_query: bool = False,
 ) -> str:
     """Build a synchronized reload action chain with optional cursor position and chrome updates."""
-    parts = [fzf_action("reload-sync", f"cat {_sh_quote(records_file)}")]
+    parts: list[str] = []
+    if clear_query:
+        parts.append("clear-query")
+    parts.append(fzf_action("reload-sync", f"cat {_sh_quote(records_file)}"))
     if pos is not None and str(pos).strip():
         parts.append(f"pos({str(pos).strip()})")
     if border_label is not None:
@@ -792,6 +800,17 @@ def _build_dynamic_binds(
             return f"printf 'refresh\\n' | {nc} -U {sock}"
         return f"{helper} refresh --state {state}"
 
+    def sync_compaction_cmd() -> str:
+        if use_socket:
+            return (
+                "printf 'sync-compaction\\037%s\\037%s\\037%s\\n' "
+                f"{{1}} \"$FZF_POS\" \"$FZF_QUERY\" | {nc} -U {sock}"
+            )
+        return (
+            f'{helper} sync-compaction --state {state} '
+            '--key {1} --pos "$FZF_POS" --query "$FZF_QUERY"'
+        )
+
     if resize_header_flag:
         render = f"{render_cmd()} && : > {resize_header_flag}"
         reload_view = _sh_quote(fzf_action("reload-sync", render))
@@ -931,6 +950,18 @@ def _build_dynamic_binds(
             "else "
             f'printf "%s+%s" {reload_ref_q} "$hdr"; '
             "fi"
+        )
+
+    if bindings.allow_compaction_edit:
+        edit_exec = fzf_action(
+            "execute",
+            f'if test -n {{1}} && test "${{FZF_POS:-0}}" -gt 0; then '
+            f"{helper} edit-compaction --state {state} --key {{1}}; fi",
+        )
+        binds.append(
+            f"--bind=ctrl-o:{edit_exec}+transform:"
+            'if test -n {1} && test "${FZF_POS:-0}" -gt 0; then '
+            f"{sync_compaction_cmd()}; fi"
         )
 
     return binds

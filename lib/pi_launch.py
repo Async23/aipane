@@ -17,6 +17,7 @@ import tempfile
 import time
 from typing import Any
 
+import compaction_sync
 from tui_picker import (
     DynamicBindings,
     PickerPage,
@@ -25,6 +26,7 @@ from tui_picker import (
     SEARCH_PAD_WIDTH,
     WIDE_THRESHOLD,
     cell,
+    cell_width,
     color_enabled,
     display_text,
     fit_columns,
@@ -90,13 +92,13 @@ THINKING_SEARCH_ALIASES: dict[str, tuple[str, ...]] = {
 AUTO_FLAT_TOKENS = (*THINKING_ALIASES, "on")
 _WORD_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 
-FOOTER_MODEL_EMPTY_WIDE = "↑/↓ 选 · ←/→ 调档 · Ctrl+T 展开 · Ctrl+R 刷新 · Enter 启动 · Esc 取消"
-FOOTER_MODEL_EMPTY_NARROW = "↑/↓ 选 · ←/→ 调档 · Enter · Esc 取消"
-FOOTER_MODEL_ACTIVE_WIDE = "↑/↓ 选 · ←/→ 调档 · Enter 启动 · Esc 清空 · Ctrl+C 取消"
+FOOTER_MODEL_EMPTY_WIDE = "↑/↓ 选 · ←/→ 调档 · Ctrl+O 压缩 · Ctrl+T 展开 · Ctrl+R 刷新 · Enter"
+FOOTER_MODEL_EMPTY_NARROW = "←/→ 调档 · Ctrl+O 压缩 · Enter · Esc"
+FOOTER_MODEL_ACTIVE_WIDE = "↑/↓ 选 · ←/→ 调档 · Ctrl+O 压缩 · Enter 启动 · Esc 清空 · Ctrl+C 取消"
 FOOTER_MODEL_ACTIVE_NARROW = "↑/↓ 选 · ←/→ 调档 · Esc 清空 · Enter"
-FOOTER_FLAT_EMPTY_WIDE = "↑/↓ 选 · Ctrl+T 按模型 · Ctrl+R 刷新 · Enter 启动 · Esc 返回"
-FOOTER_FLAT_EMPTY_NARROW = "↑/↓ 选 · Enter 启动 · Esc 返回"
-FOOTER_FLAT_ACTIVE_WIDE = "↑/↓ 选 · Enter 启动 · Esc 清空 · Ctrl+C 取消"
+FOOTER_FLAT_EMPTY_WIDE = "↑/↓ 选 · Ctrl+O 压缩 · Ctrl+T 按模型 · Ctrl+R 刷新 · Enter · Esc 返回"
+FOOTER_FLAT_EMPTY_NARROW = "Ctrl+O 压缩 · Enter · Esc 返回"
+FOOTER_FLAT_ACTIVE_WIDE = "↑/↓ 选 · Ctrl+O 压缩 · Enter 启动 · Esc 清空 · Ctrl+C 取消"
 FOOTER_FLAT_ACTIVE_NARROW = "↑/↓ 选 · Esc 清空 · Enter 启动"
 
 # Environment variables stripped so Pi launched from inside Claude Code does not
@@ -162,6 +164,8 @@ class PiModel:
     billing_source: str
     provider_label: str
     thinking_aliases: dict[str, str] = field(default_factory=dict)
+    compaction_window: int | None = None
+    compaction_disabled: bool = False
 
     @property
     def key(self) -> str:
@@ -191,7 +195,7 @@ class PiCatalog:
     settings: dict[str, Any]
 
     def picker_snapshot(self) -> dict[str, Any]:
-        defaults = ("defaultProvider", "defaultModel", "defaultThinkingLevel", "modelThinkingLevels")
+        defaults = ("defaultProvider", "defaultModel", "defaultThinkingLevel", "modelThinkingLevels", "compaction")
         return {
             "models": [asdict(model) for model in self.models],
             "settings": {key: self.settings[key] for key in defaults if key in self.settings},
@@ -709,14 +713,25 @@ def load_pi_catalog(
                 if isinstance(x, str) and x.strip()
             ) or ("text",)
             source = billing.get(key) or billing.get(model_id) or provider_label
-            try:
-                ctx_window = int(item.get("contextWindow") or 0)
-            except (TypeError, ValueError):
-                ctx_window = 0
+            raw_ctx = item.get("contextWindow")
+            if raw_ctx is None:
+                ctx_window = compaction_sync.PI_DEFAULT_CONTEXT_WINDOW
+            else:
+                try:
+                    ctx_window = int(raw_ctx)
+                except (TypeError, ValueError):
+                    ctx_window = compaction_sync.PI_DEFAULT_CONTEXT_WINDOW
+                if ctx_window <= 0:
+                    ctx_window = compaction_sync.PI_DEFAULT_CONTEXT_WINDOW
             try:
                 max_tokens = int(item.get("maxTokens") or 0)
             except (TypeError, ValueError):
                 max_tokens = 0
+            effective_settings = compaction_sync.merge_pi_effective_settings(settings, cwd=Path.cwd())
+            cmp_disabled = not compaction_sync.pi_compaction_enabled(effective_settings)
+            compaction_window = compaction_sync.effective_pi_compaction_window(
+                provider_name, model_id, ctx_window, effective_settings,
+            )
             all_models.append(
                 PiModel(
                     provider=provider_name,
@@ -731,6 +746,8 @@ def load_pi_catalog(
                     billing_source=source,
                     provider_label=provider_label,
                     thinking_aliases=aliases,
+                    compaction_window=compaction_window,
+                    compaction_disabled=cmp_disabled,
                 )
             )
 
@@ -1424,20 +1441,31 @@ def build_picker_page(
                 + (f"  {style_badge(badge, color=use_color)}" if badge else "")
             ).rstrip()
             out_detail = compact_tokens(entry.max_tokens) if entry.max_tokens else "未知"
-            if level:
-                level_note = f"思考档位：{style_accent(label, color=use_color)} · 来源：{entry.billing_source}"
-            elif entry.reasoning:
-                level_note = f"使用 Pi 原生默认 · 来源：{entry.billing_source}"
+            if entry.compaction_disabled:
+                cmp_part = " · 压缩 关"
+            elif isinstance(entry.compaction_window, int) and entry.compaction_window > 0:
+                cmp_part = f" · 压缩 {compaction_sync.format_window_label(entry.compaction_window)}"
             else:
-                level_note = f"非思考模型 · 来源：{entry.billing_source}"
+                cmp_part = ""
+            if level:
+                level_note = f"思考档位：{style_accent(label, color=use_color)}{cmp_part} · 来源：{entry.billing_source}"
+            elif entry.reasoning:
+                level_note = f"使用 Pi 原生默认{cmp_part} · 来源：{entry.billing_source}"
+            else:
+                level_note = f"非思考模型{cmp_part} · 来源：{entry.billing_source}"
+            if cell_width(level_note) > 72:
+                level_note = cell(level_note, 72).rstrip()
             title_line = (
                 f"{style_bold(entry.key, color=use_color)}  "
                 f"{style_dim(f'({entry.display_name})', color=use_color)}"
             )
+            meta_line = f"上下文 {ctx_short} · 输出 {out_detail} · {'/'.join(entry.inputs)}"
+            if cell_width(meta_line) > 72:
+                meta_line = cell(meta_line, 72).rstrip()
             details = "\n".join([
                 title_line,
                 level_note,
-                f"上下文 {ctx_short} · 输出 {out_detail} · {'/'.join(entry.inputs)}",
+                meta_line,
             ])
             level_aliases = entry.thinking_search_terms(level)
             search_tokens = " ".join(filter(None, [
@@ -1512,23 +1540,36 @@ def build_picker_page(
                 + (f"  {style_badge(badge, color=use_color)}" if badge else "")
             ).rstrip()
             out_detail = compact_tokens(entry.max_tokens) if entry.max_tokens else "未知"
+            if entry.compaction_disabled:
+                cmp_part = " · 压缩 关"
+            elif isinstance(entry.compaction_window, int) and entry.compaction_window > 0:
+                cmp_part = f" · 压缩 {compaction_sync.format_window_label(entry.compaction_window)}"
+            else:
+                cmp_part = ""
             if entry.adjustable:
                 avail = " / ".join(entry.thinking_label(level) for level in entry.thinking_levels)
-                lvl_line = f"思考档位：{avail}  {style_dim('←/→ 调节', color=use_color)}"
+                lvl_line = f"思考档位：{avail}{cmp_part}  {style_dim('←/→ 调节', color=use_color)}"
+                if cell_width(lvl_line) > 72:
+                    lvl_line = f"思考：{avail}{cmp_part}"
             elif entry.thinking_levels:
-                lvl_line = f"固定思考档位：{entry.thinking_label(entry.thinking_levels[0])}"
+                lvl_line = f"固定思考档位：{entry.thinking_label(entry.thinking_levels[0])}{cmp_part}"
             elif entry.reasoning:
-                lvl_line = "使用 Pi 原生默认"
+                lvl_line = f"使用 Pi 原生默认{cmp_part}"
             else:
-                lvl_line = "非思考模型（不传递 --thinking）"
+                lvl_line = f"非思考模型（不传递 --thinking）{cmp_part}"
+            if cell_width(lvl_line) > 72:
+                lvl_line = cell(lvl_line, 72).rstrip()
             title_line = (
                 f"{style_bold(entry.key, color=use_color)}  "
                 f"{style_dim(f'({entry.display_name})', color=use_color)}"
             )
+            meta_line = f"上下文 {ctx_short} · 输出 {out_detail} · {'/'.join(entry.inputs)} · {entry.billing_source}"
+            if cell_width(meta_line) > 72:
+                meta_line = cell(meta_line, 72).rstrip()
             details = "\n".join([
                 title_line,
                 lvl_line,
-                f"上下文 {ctx_short} · 输出 {out_detail} · {'/'.join(entry.inputs)} · {entry.billing_source}",
+                meta_line,
             ])
             level_tokens: list[str] = []
             for lvl in entry.thinking_levels:
@@ -1685,6 +1726,12 @@ class _PiPickerSession:
                     subtitle_narrow=flat_page.subtitle_narrow,
                     ghost=flat_page.ghost,
                 )
+            # Shortlist became empty: cleanly collapse state back to model view.
+            self.ui_state["shortlist"] = []
+            self.ui_state["view"] = "model"
+            Path(self.ui_state["manual_flat_flag"]).unlink(missing_ok=True)
+            Path(self.ui_state["auto_flat_flag"]).unlink(missing_ok=True)
+            target_view = "model"
         return build_picker_page(
             active_catalog,
             view="flat" if target_view == "flat" else "model",
@@ -1928,6 +1975,121 @@ class _PiPickerSession:
             border_label=label,
         )
 
+    def _entry_from_key(self, key: str) -> PiModel | None:
+        if key.startswith("model:"):
+            model_key = key.removeprefix("model:")
+        elif key.startswith("variant:"):
+            model_key, _, _ = key.removeprefix("variant:").rpartition(":")
+        else:
+            return None
+        return self._get_catalog(force_reload=False).by_key().get(model_key)
+
+    def _edit_result_path(self) -> Path | None:
+        raw = self.ui_state.get("edit_result_file")
+        return Path(raw) if isinstance(raw, str) and raw else None
+
+    def _write_edit_result(self, payload: dict[str, Any]) -> None:
+        target = self._edit_result_path()
+        if target is not None:
+            atomic_write_json(target, payload)
+
+    def _consume_edit_result(self) -> dict[str, Any] | None:
+        target = self._edit_result_path()
+        if target is None or not target.exists():
+            return None
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        finally:
+            target.unlink(missing_ok=True)
+        return data if isinstance(data, dict) else None
+
+    def edit_compaction(self, key: str) -> bool:
+        entry = self._entry_from_key(key)
+        if entry is None:
+            self._write_edit_result({"status": "cancelled"})
+            return False
+        agent_dir = Path(self.ui_state["agent_dir"])
+        paths = compaction_sync.resolve_paths(env=self.env, pi_agent_dir=agent_dir)
+        global_pi = compaction_sync._read_json_dict(paths.pi_settings_path)
+        effective_pi = compaction_sync.merge_pi_effective_settings(global_pi, cwd=Path.cwd())
+        cmp_disabled = not compaction_sync.pi_compaction_enabled(effective_pi)
+        live_window = compaction_sync.effective_pi_compaction_window(
+            entry.provider, entry.model_id, entry.context_window, effective_pi,
+        )
+        cur_note = "已关闭 (compaction.enabled=false)" if cmp_disabled else ""
+        report = compaction_sync.edit_compaction_interactive(
+            model_id=entry.model_id,
+            display_label=entry.display_name,
+            context_tokens=entry.context_window,
+            current_window=live_window,
+            current_note=cur_note,
+            paths=paths,
+            pi_provider=entry.provider,
+            require_target="pi",
+            color=bool(self.ui_state.get("color", color_enabled(self.env))),
+        )
+        if report is None:
+            self._write_edit_result({"status": "cancelled"})
+            return False
+        self._write_edit_result({"status": "saved", "key": key, "window": report.window})
+        return True
+
+    def sync_compaction(self, key: str, pos: str, query: str = "") -> str:
+        if self._entry_from_key(key) is None:
+            return ""
+        edit_result = self._consume_edit_result()
+        if edit_result is not None and edit_result.get("status") != "saved":
+            return ""
+        # Preserve the existing catalog snapshot (Ctrl+R remains the sole catalog refresher);
+        # only refresh compaction_window in-place from settings.json (+ trusted project settings).
+        catalog = self._get_catalog(force_reload=False)
+        if not catalog.models:
+            return ""
+        agent_dir = Path(self.ui_state["agent_dir"])
+        fresh_global = _read_json_object(agent_dir / "settings.json")
+        effective_pi = compaction_sync.merge_pi_effective_settings(fresh_global, cwd=Path.cwd())
+        cmp_disabled = not compaction_sync.pi_compaction_enabled(effective_pi)
+        updated_models = tuple(
+            replace(
+                entry,
+                compaction_window=compaction_sync.effective_pi_compaction_window(
+                    entry.provider, entry.model_id, entry.context_window, effective_pi,
+                ),
+                compaction_disabled=cmp_disabled,
+            )
+            for entry in catalog.models
+        )
+        merged_settings = dict(catalog.settings)
+        if "compaction" in fresh_global:
+            merged_settings["compaction"] = fresh_global["compaction"]
+        updated_catalog = PiCatalog(models=updated_models, settings=merged_settings)
+        self._catalog = updated_catalog
+        if "catalog" in self.ui_state:
+            self.ui_state["catalog"] = updated_catalog.picker_snapshot()
+
+        if self.ui_state.get("view") == "shortlist" and self.ui_state.get("shortlist"):
+            view = "shortlist"
+        elif (
+            Path(self.ui_state["manual_flat_flag"]).exists()
+            or Path(self.ui_state["auto_flat_flag"]).exists()
+        ):
+            view = "flat"
+        else:
+            view = "model"
+        self.ui_state["view"] = view
+        page, records = self._build_records(catalog=updated_catalog, view=view)
+        _save_ui_state(self.state_file, self.ui_state)
+
+        target_pos: int | str = pos
+        if not query.strip():
+            for idx, row in enumerate(page.rows, 1):
+                if row.key == key:
+                    target_pos = idx
+                    break
+        return self._reload_action(view=self.ui_state["view"], records=records, pos=target_pos)
+
     def dispatch(self, raw_line: str) -> str:
         parts = raw_line.rstrip("\r\n").split("\x1f")
         if not parts or not parts[0]:
@@ -1953,6 +2115,11 @@ class _PiPickerSession:
             return self.toggle_view(key, pos, query)
         if action == "refresh":
             return self.refresh()
+        if action == "sync-compaction":
+            key = parts[1] if len(parts) > 1 else ""
+            pos = parts[2] if len(parts) > 2 and parts[2] else "1"
+            query = parts[3] if len(parts) > 3 else ""
+            return self.sync_compaction(key, pos, query)
         return ""
 
 
@@ -1988,6 +2155,16 @@ def handle_helper_command(argv: list[str]) -> int:
         pos = argv[argv.index("--pos") + 1] if "--pos" in argv else "1"
         query = argv[argv.index("--query") + 1] if "--query" in argv else ""
         sys.stdout.write(session.toggle_view(key, pos, query))
+        return 0
+    if action == "edit-compaction":
+        key = argv[argv.index("--key") + 1] if "--key" in argv else ""
+        session.edit_compaction(key)
+        return 0
+    if action == "sync-compaction":
+        key = argv[argv.index("--key") + 1] if "--key" in argv else ""
+        pos = argv[argv.index("--pos") + 1] if "--pos" in argv else "1"
+        query = argv[argv.index("--query") + 1] if "--query" in argv else ""
+        sys.stdout.write(session.sync_compaction(key, pos, query))
         return 0
     raise ValueError(f"未知选择器动作: {action}")
 
@@ -2026,6 +2203,7 @@ def run_interactive_picker(
         family_label_file = tmp_dir / "label_model.txt"
         flat_label_file = tmp_dir / "label_flat.txt"
         records_file = tmp_dir / "r.dat"
+        edit_result_file = tmp_dir / "edit-compaction.json"
         sock_path = tmp_dir / "s"
         helper_command = (sys.executable, str(launcher_script), "--_picker-helper")
         ui_state: dict[str, Any] = {
@@ -2049,6 +2227,7 @@ def run_interactive_picker(
             "family_label_file": str(family_label_file),
             "flat_label_file": str(flat_label_file),
             "records_file": str(records_file),
+            "edit_result_file": str(edit_result_file),
         }
         _write_label_files(ui_state)
         write_records_atomic(
@@ -2130,6 +2309,7 @@ def run_interactive_picker(
                 allow_view_toggle=True,
                 allow_route_toggle=False,
                 allow_refresh=True,
+                allow_compaction_edit=True,
                 render_on_resize=True,
                 auto_flat_tokens=AUTO_FLAT_TOKENS,
                 use_query_view_sync=True,
