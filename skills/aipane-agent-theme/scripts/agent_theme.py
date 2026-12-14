@@ -924,7 +924,7 @@ def classify_agy_readiness(
 
 
 def _clean_agy_config_value(raw_val: str) -> str:
-    val = re.sub(r"\s*\(overr.*$", "", raw_val.strip(), flags=re.IGNORECASE)
+    val = re.sub(r"\s*\(.*$", "", raw_val.strip())
     return re.sub(r"\s+", " ", val.strip().lower())
 
 
@@ -942,21 +942,32 @@ def agy_config_value_matches_target(
     ansi_detection: ThemeDetection,
 ) -> bool:
     if not displayed_value:
-        return False
+        return (
+            target_scheme in AGY_UNIQUE_ANSI_SCHEMES
+            and ansi_detection.exact == target_scheme
+        )
     if displayed_value == target_scheme:
         return True
-    if displayed_value.endswith("...") or displayed_value.endswith("…"):
-        prefix = displayed_value.rstrip(".…").strip()
-        if prefix and target_scheme.startswith(prefix):
-            prefix_matches = [s for s in AGY_CANONICAL_SCHEMES if s.startswith(prefix)]
-            if len(prefix_matches) == 1:
+    # Narrow panes may truncate or wrap the value either with an ellipsis
+    # ("solarized ...") or hard-clipped at the pane edge without one
+    # ("solarized dar", "colorblind-fr", "solarized").
+    prefix = displayed_value.rstrip(".…").strip()
+    if prefix and target_scheme.startswith(prefix):
+        prefix_matches = [s for s in AGY_CANONICAL_SCHEMES if s.startswith(prefix)]
+        if len(prefix_matches) == 1:
+            if (
+                target_scheme in AGY_UNIQUE_ANSI_SCHEMES
+                and ansi_detection.candidates
+                and ansi_detection.exact != target_scheme
+            ):
+                return False
+            return True
+        if ansi_detection.exact == target_scheme:
+            return True
+        if ansi_detection.candidates:
+            narrowed = [s for s in prefix_matches if s in ansi_detection.candidates]
+            if narrowed == [target_scheme]:
                 return True
-            if ansi_detection.exact == target_scheme:
-                return True
-            if ansi_detection.candidates:
-                narrowed = [s for s in prefix_matches if s in ansi_detection.candidates]
-                if narrowed == [target_scheme]:
-                    return True
     return False
 
 
@@ -1169,7 +1180,7 @@ def switch_agy_pane(
 
     matched = False
     steps_taken = 0
-    seen_values: list[str] = []
+    seen_states: list[tuple[str, tuple[str, ...]]] = []
     last_val: str | None = None
     last_det = before_det
 
@@ -1185,10 +1196,11 @@ def switch_agy_pane(
                 steps_taken = step
                 break
             if last_val:
-                if last_val in seen_values and len(seen_values) >= 2:
+                state_key = (last_val, last_det.candidates)
+                if state_key in seen_states[:-1]:
                     break
-                if last_val not in seen_values:
-                    seen_values.append(last_val)
+                if not seen_states or seen_states[-1] != state_key:
+                    seen_states.append(state_key)
         else:
             if last_det.exact == target_scheme:
                 matched = True

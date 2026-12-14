@@ -51,6 +51,7 @@ def render_fake_agy_screen(
     search_text: str = "",
     override_note: str = "",
     use_256: bool = False,
+    hard_wrap: bool = False,
 ) -> str:
     palettes_256 = {
         "terminal": ("90", "94"),
@@ -82,8 +83,13 @@ def render_fake_agy_screen(
                 val_text = f"{scheme} {override_note}".strip()
                 row = f"> Color Scheme {val_text}"
                 if len(row) > width:
-                    row = row[: width - 3] + "..."
-                overlay.append(row)
+                    if hard_wrap:
+                        overlay.append(row[:width])
+                        overlay.append(row[width:])
+                    else:
+                        overlay.append(row[: width - 3] + "...")
+                else:
+                    overlay.append(row)
         else:
             overlay.append("  Search:")
             overlay.append("          " + "─" * 20)
@@ -281,6 +287,7 @@ class FakeTmux:
                 search_text=str(st.get("search_text", "")),
                 override_note=str(st.get("override_note", "")),
                 use_256=bool(st.get("use_256", False)),
+                hard_wrap=bool(st.get("hard_wrap", False)),
             )
         else:
             rendered = render_fake_codex_screen(
@@ -664,6 +671,58 @@ class AgyTests(unittest.TestCase):
         self.assertEqual(res_amb["status"], "skipped")
         self.assertIn("pane_too_short_ambiguous", str(res_amb["reason"]))
         self.assertFalse(tmux3.panes["%36"]["settings_open"])
+
+    def test_agy_narrow_hard_wrap_matching_and_no_seen_collision(self) -> None:
+        # Exhaustive check: every scheme truncated at every width >= 1 (with or without ellipsis)
+        # must match only itself when paired with its ANSI palette detection.
+        for actual in mod.AGY_CANONICAL_SCHEMES:
+            det = mod.detect_agy_ansi_theme(render_fake_agy_screen(actual))
+            for k in range(1, len(actual) + 1):
+                for suffix in ("", "...", "…"):
+                    val = actual[:k].strip() + suffix
+                    if not val.rstrip(".…"):
+                        continue
+                    for target in mod.AGY_CANONICAL_SCHEMES:
+                        matched = mod.agy_config_value_matches_target(val, target, det)
+                        self.assertEqual(
+                            matched,
+                            actual == target,
+                            f"actual={actual!r}, val={val!r}, target={target!r}",
+                        )
+            # Missing text value falls back to unique ANSI schemes only
+            for target in mod.AGY_CANONICAL_SCHEMES:
+                expected = actual == target and target in mod.AGY_UNIQUE_ANSI_SCHEMES
+                self.assertEqual(
+                    mod.agy_config_value_matches_target(None, target, det),
+                    expected,
+                )
+
+        # Truncated "(overridden ...)" marker is stripped cleanly
+        self.assertEqual(mod._clean_agy_config_value("dark (ov"), "dark")
+        self.assertEqual(mod._clean_agy_config_value("solarized dark ("), "solarized dark")
+
+        # 28-col narrow pane wraps "> Color Scheme colorblind-friendly ..." to "colorblind-fr"
+        # without ellipsis; switching across both colorblind schemes must succeed without
+        # premature seen-state collision.
+        for start, target in (
+            ("solarized light", "solarized dark"),
+            ("colorblind-friendly dark", "solarized dark"),
+            ("solarized light", "tokyo night"),
+            ("dark", "colorblind-friendly dark"),
+            ("light", "colorblind-friendly light"),
+        ):
+            pane = _make_pane("%362", agent="agy", width=28, height=30)
+            tmux = FakeTmux(
+                {"%362": {"info": pane, "scheme": start, "hard_wrap": True}}
+            )
+            res = mod.switch_agy_pane(tmux, pane, target, sleep_fn=lambda _: None)
+            self.assertEqual(
+                res["status"],
+                "switched",
+                f"narrow switch {start!r} -> {target!r} failed: {res}",
+            )
+            self.assertEqual(tmux.panes["%362"]["scheme"], target)
+            self.assertFalse(tmux.panes["%362"]["settings_open"])
 
 
 # ---------------------------------------------------------------------------
