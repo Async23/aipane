@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import pty
@@ -28,6 +29,7 @@ RESTART = ROOT / "bin" / "ai-restart"
 class AiRestartTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
         self.tmp = Path(self.temp_dir.name)
         self.socket = f"ai-restart-test-{uuid.uuid4().hex}"
         self.tmux(
@@ -39,8 +41,10 @@ class AiRestartTests(unittest.TestCase):
             "restart",
             "-c",
             str(self.tmp),
-            "sleep 120",
+            "sleep",
+            "120",
         )
+        self.addCleanup(self.tmux, "kill-server", check=False)
         self.tmux("set-option", "-g", "default-shell", "/bin/sh")
         self.target = self.tmux(
             "display-message",
@@ -56,16 +60,17 @@ class AiRestartTests(unittest.TestCase):
             self.target,
             "#{pane_id}",
         ).stdout.strip()
+        deadline = time.monotonic() + 3
+        while (command := self.current_command()) != "sleep":
+            if time.monotonic() >= deadline:
+                self.fail(f"{self.pane_id} did not start sleep: {command!r}")
+            time.sleep(0.01)
         self.restore_log = self.tmp / "restore.log"
         self.plan_log = self.tmp / "plan.log"
         self.save_log = self.tmp / "save.log"
         self.snapshot_log = self.tmp / "snapshot.log"
         self.resurrect_dir = self.tmp / "tmux" / "resurrect"
         self.make_fixtures()
-
-    def tearDown(self):
-        self.tmux("kill-server", check=False)
-        self.temp_dir.cleanup()
 
     def tmux(self, *arguments, check=True):
         return subprocess.run(
@@ -225,59 +230,96 @@ class AiRestartTests(unittest.TestCase):
         }]}))
         return pending
 
-    def run_restart_at_prompt(self, key, *arguments):
+    def reap_restart(self, pid, deadline):
+        # Closing the PTY slave can precede a waitable exit on macOS.
+        deadline = min(deadline, time.monotonic() + 0.5)
+        while True:
+            exited, status = os.waitpid(pid, os.WNOHANG)
+            if exited:
+                return status, False
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed = True
+        except ProcessLookupError:
+            killed = False
+        return os.waitpid(pid, 0)[1], killed
+
+    def run_restart_at_prompt(self, key, *arguments, mode):
         environment = self.environment()
         pid, master = pty.fork()
         if pid == 0:
             os.execve(str(RESTART), [str(RESTART), *arguments], environment)
         output = b""
         sent = False
-        status = None
+        started = time.monotonic()
+        deadline = started + 10
+        read_end = "timeout"
         try:
-            deadline = time.monotonic() + 10
-            while time.monotonic() < deadline:
-                if select.select([master], [], [], 0.1)[0]:
-                    try:
-                        chunk = os.read(master, 65536)
-                    except OSError:
-                        break
-                    if not chunk:
-                        break
-                    output += chunk
-                    if b"[y/N]" in output and not sent:
-                        os.write(master, key)
-                        sent = True
-                if status is None:
-                    exited, child_status = os.waitpid(pid, os.WNOHANG)
-                    if exited:
-                        status = child_status
+            while (remaining := deadline - time.monotonic()) > 0:
+                if not select.select([master], [], [], remaining)[0]:
+                    break
+                try:
+                    chunk = os.read(master, 65536)
+                except OSError as error:
+                    if error.errno != errno.EIO:
+                        raise
+                    read_end = "EIO"
+                    break
+                if not chunk:
+                    read_end = "EOF"
+                    break
+                output += chunk
+                if not sent and b"[y/N]" in output:
+                    written = os.write(master, key)
+                    self.assertEqual(written, len(key), f"short PTY write: {mode=} {key=!r}")
+                    sent = True
         finally:
-            if status is None:
-                exited, child_status = os.waitpid(pid, os.WNOHANG)
-                if exited:
-                    status = child_status
-                else:
-                    os.kill(pid, signal.SIGKILL)
-                    _, status = os.waitpid(pid, 0)
-            os.close(master)
-        self.assertTrue(sent, output.decode(errors="replace"))
-        return os.waitstatus_to_exitcode(status), output.decode(errors="replace")
+            try:
+                status, killed = self.reap_restart(pid, deadline)
+            finally:
+                os.close(master)
+        code = os.waitstatus_to_exitcode(status)
+        details = (
+            f"{mode=} {key=!r} {sent=} elapsed={time.monotonic() - started:.3f}s "
+            f"read_end={read_end} exit_code={code} {killed=} tail={output[-512:]!r}"
+        )
+        if read_end == "timeout":
+            self.fail(f"Timed out reading ai-restart PTY: {details}")
+        if killed:
+            self.fail(f"Timed out waiting for ai-restart to exit after PTY close: {details}")
+        self.assertTrue(sent, details)
+        return code, output.decode(errors="replace")
 
     def test_cancel_confirmation_without_traceback_or_replacing_panes(self):
-        for mode in ("restart", "unknown", "retry"):
+        panes = self.tmux("list-panes", "-a", "-F", "#{pane_id}:#{pane_pid}").stdout
+        for mode in ("restart", "unknown", "retry", "discard"):
             for key, expected_status in ((b"\x03", 130), (b"\x04", 0)):
                 with self.subTest(mode=mode, key=key):
                     arguments = ("--force",) if mode == "restart" else ()
                     pending = None
-                    if mode == "retry":
-                        arguments = ("--retry",)
+                    if mode in ("retry", "discard"):
                         pending = self.write_pending()
                         before = pending.read_bytes()
-                    code, output = self.run_restart_at_prompt(key, *arguments)
-                    self.assertIn("ai-restart: cancelled", output)
+                        if mode == "retry":
+                            arguments = ("--retry",)
+                        else:
+                            preview = self.run_restart("--dry-run")
+                            self.assertEqual(preview.returncode, 0, preview.stderr)
+                            self.assertIn("ID=", preview.stdout)
+                            identifier = preview.stdout.split("ID=", 1)[1].split()[0]
+                            arguments = ("--discard-pending", identifier)
+                    code, output = self.run_restart_at_prompt(key, *arguments, mode=mode)
+                    self.assertEqual(code, expected_status, output)
+                    self.assertIn("ai-restart: cancelled", output.splitlines(), output)
                     self.assertNotIn("Traceback", output)
                     self.assertNotIn("KeyboardInterrupt", output)
-                    self.assertEqual(code, expected_status, output)
+                    self.assertEqual(
+                        self.tmux("list-panes", "-a", "-F", "#{pane_id}:#{pane_pid}").stdout,
+                        panes,
+                    )
                     self.assertEqual(self.current_command(), "sleep")
                     self.assertFalse(self.restore_log.exists())
                     if pending:

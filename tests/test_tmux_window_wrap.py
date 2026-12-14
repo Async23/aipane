@@ -3548,6 +3548,31 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
             check=check,
         )
 
+    def start_test_agents(self):
+        first = self.tmux("display-message", "-p", "-t", "wrap:1", "#{pane_id}").stdout.strip()
+        self.tmux("respawn-pane", "-k", "-t", first, *self.TEST_AGENT_COMMAND)
+        second = self.tmux(
+            "split-window", "-d", "-P", "-F", "#{pane_id}", "-t", "wrap:1",
+            *self.TEST_AGENT_COMMAND,
+        ).stdout.strip()
+
+        # The first presence snapshot needs both the post-exec name and argv[0].
+        deadline = time.monotonic() + 3
+        for pane in (first, second):
+            while True:
+                pid, command = self.tmux(
+                    "display-message", "-p", "-t", pane, "#{pane_pid}|#{pane_current_command}",
+                ).stdout.strip().split("|", 1)
+                argv = subprocess.run(
+                    ["ps", "-p", pid, "-o", "command="], text=True, capture_output=True,
+                ).stdout.strip()
+                if command == "sleep" and argv.startswith("codex "):
+                    break
+                if time.monotonic() >= deadline:
+                    self.fail(f"test agent did not finish exec: {pane=} {pid=} {command=} {argv=}")
+                time.sleep(0.01)
+        return first, second
+
     def refresh_agent_presence(self):
         refresh = runpy.run_path(str(SCRIPT))["refresh_agent_presence"]
         refresh(self.socket_name)
@@ -4011,25 +4036,9 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.assertIn("1:F6", first_line)
 
     def test_runtime_agent_count_excludes_other_panes_and_survives_zoom(self):
-        first_pane = self.tmux(
-            "display-message",
-            "-p",
-            "-t",
-            "wrap:1",
-            "#{pane_id}",
-        ).stdout.strip()
-        self.tmux("respawn-pane", "-k", "-t", first_pane, *self.TEST_AGENT_COMMAND)
-        second_pane = self.tmux(
-            "split-window",
-            "-d",
-            "-P",
-            "-F",
-            "#{pane_id}",
-            "-t",
-            "wrap:1",
-            *self.TEST_AGENT_COMMAND,
-        ).stdout.strip()
+        first_pane, second_pane = self.start_test_agents()
         self.tmux("split-window", "-d", "-t", "wrap:1", *self.SLEEP_COMMAND)
+        self.wait_for_pane_command("wrap:1")
         self.refresh_agent_presence()
 
         rendered = self.render_runtime(line=0, width=80)
@@ -4046,20 +4055,14 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         self.assertNotIn("1₁:手册", rendered)
 
         self.tmux("respawn-pane", "-k", "-t", first_pane, *self.SLEEP_COMMAND)
+        self.wait_for_pane_command(first_pane)
         self.refresh_agent_presence()
         rendered = self.render_runtime(line=0, width=80)
         self.assertIn("1:手册", rendered)
         self.assertNotIn("1₁:手册", rendered)
 
     def test_runtime_supports_plain_and_off_pane_count_styles(self):
-        self.tmux("respawn-pane", "-k", "-t", "wrap:1", *self.TEST_AGENT_COMMAND)
-        self.tmux(
-            "split-window",
-            "-d",
-            "-t",
-            "wrap:1",
-            *self.TEST_AGENT_COMMAND,
-        )
+        self.start_test_agents()
         self.refresh_agent_presence()
 
         plain = self.render_runtime(
@@ -4079,8 +4082,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
 
     def test_runtime_does_not_count_exited_agent_in_retained_pane(self):
         self.tmux("set-option", "-w", "-t", "wrap:1", "remain-on-exit", "on")
-        self.tmux("respawn-pane", "-k", "-t", "wrap:1", *self.TEST_AGENT_COMMAND)
-        self.tmux("split-window", "-d", "-t", "wrap:1", *self.TEST_AGENT_COMMAND)
+        self.start_test_agents()
         self.refresh_agent_presence()
         self.assertIn("1₂:手册", self.render_runtime(line=0, width=80))
         pid = int(self.tmux(

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import select
 import shlex
 import shutil
 import subprocess
@@ -269,11 +270,21 @@ def print_invalid_plan(plan: list[dict[str, object]]) -> None:
         )
 
 
+def read_confirmation(prompt: str) -> str:
+    sys.stdout.flush()
+    stream = sys.stderr if sys.stdout.isatty() else sys.stdout
+    print(prompt, end="", file=stream, flush=True)
+    # Let Python handle a SIGINT that arrived after the prompt but before the read.
+    while not select.select([sys.stdin], [], [], 0.1)[0]:
+        pass
+    return input()
+
+
 def confirm_restart(count: int, *, retry: bool = False) -> bool:
     if not sys.stdin.isatty():
         raise RestartError("confirmation needs a terminal; rerun with --yes")
     action = "Retry recovery of" if retry else "Restart and resume"
-    answer = input(f"\n{action} {count} AI pane(s)? [y/N] ").strip().lower()
+    answer = read_confirmation(f"\n{action} {count} AI pane(s)? [y/N] ").strip().lower()
     return answer in {"y", "yes"}
 
 
@@ -286,7 +297,7 @@ def confirm_unknown(count: int, targets: list[str]) -> bool:
         "\nAgent Activity could not be verified for these pane(s): "
         + ", ".join(targets)
     )
-    answer = input(
+    answer = read_confirmation(
         f"Only continue if all tasks are idle. Restart all {count} AI pane(s)? [y/N] "
     ).strip().lower()
     return answer in {"y", "yes"}
@@ -473,7 +484,10 @@ def retry_pending(arguments: argparse.Namespace, environment: dict[str, str], sc
         if not arguments.yes:
             if not sys.stdin.isatty():
                 raise RestartError("confirmation needs a terminal; rerun with --yes")
-            if input("Archive this recovery record without changing its pane? [y/N] ").strip().lower() not in {"y", "yes"}:
+            answer = read_confirmation(
+                "Archive this recovery record without changing its pane? [y/N] "
+            ).strip().lower()
+            if answer not in {"y", "yes"}:
                 print("ai-restart: cancelled")
                 return True
         completed = subprocess.run([*command, "--discard-pending", arguments.discard_pending], env=environment)

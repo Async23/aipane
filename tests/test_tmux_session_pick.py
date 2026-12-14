@@ -197,7 +197,24 @@ class TmuxSessionPickTests(unittest.TestCase):
         return tables[0] if tables else ""
 
     def window_opt(self, wid: str, name: str) -> str:
-        return self.tmux("show-options", "-wqv", "-t", wid, name).stdout.strip()
+        # An active pick with an empty draft stores a single space.
+        return self.tmux("show-options", "-wqv", "-t", wid, name).stdout.rstrip("\n")
+
+    def wait_for_pick_exit(self, wid: str, *, zoomed: bool | None = None) -> None:
+        self.assertTrue(self.clients)
+        expected_tables = ["root"] * len(self.clients)
+        options = ("draft", "valid-count", "draft-count", "origin", "fmt")
+        self.assertTrue(
+            self.wait_until(
+                lambda: self.key_tables() == expected_tables
+                and all(self.window_opt(wid, f"@aipane-session-{name}") == "" for name in options)
+                and (zoomed is None or self.is_zoomed(wid) == zoomed)
+            ),
+            f"session-pick did not finish cleanup in {wid}",
+        )
+
+    def pane_ids(self, wid: str) -> set[str]:
+        return set(self.tmux("list-panes", "-t", wid, "-F", "#{pane_id}").stdout.splitlines())
 
     def pane_opt(self, pid: str, name: str) -> str:
         return self.tmux("show-options", "-pqv", "-t", pid, name).stdout.strip()
@@ -220,6 +237,7 @@ class TmuxSessionPickTests(unittest.TestCase):
         self.send(fd, b"\x00Y")
         self.assertTrue(self.wait_until(lambda: self.key_table() == "session-pick" and self.window_opt(wid, "@aipane-session-valid-count") == "3"))
         self.assertEqual(self.window_opt(wid, "@aipane-session-draft-count"), "0")
+        self.assertEqual(self.window_opt(wid, "@aipane-session-draft"), " ")
 
         # Cyan read-only chrome; sync-picking stays strictly false.
         self.assertEqual(self.tmux("display-message", "-p", "-t", p3, "#{E:@aipane-sync-picking}").stdout.strip(), "0")
@@ -261,7 +279,7 @@ class TmuxSessionPickTests(unittest.TestCase):
         self.send(fd, b"4")
         self.assertTrue(self.wait_until(lambda: self.window_opt(wid, "@aipane-session-draft-count") == "2"))
         self.send(fd, b"\r")
-        self.assertTrue(self.wait_until(lambda: self.key_table() == "root" and self.window_opt(wid, "@aipane-session-draft") == ""))
+        self.wait_for_pick_exit(wid)
         self.assertEqual(self.paste_buffer(), f"dsh:{sids[p1]}\ndsh:{sids[p4]}")
         for pid in panes:
             self.assertEqual(self.pane_opt(pid, "@aipane-session-tag"), "")
@@ -280,7 +298,7 @@ class TmuxSessionPickTests(unittest.TestCase):
         time.sleep(0.1)
         self.assertEqual(self.key_table(), "session-pick")
         self.send(fd, b"\r")
-        self.assertTrue(self.wait_until(lambda: self.key_table() == "root" and self.is_zoomed(wid)))
+        self.wait_for_pick_exit(wid, zoomed=True)
         self.assertEqual(self.paste_buffer(), "PRESERVED_CLIP")
         self.assertEqual(self.active_pane(wid), p3)
         for pid in panes:
@@ -292,7 +310,7 @@ class TmuxSessionPickTests(unittest.TestCase):
         self.send(fd, b"1")
         self.assertTrue(self.wait_until(lambda: self.window_opt(wid, "@aipane-session-draft-count") == "1"))
         self.send(fd, b"\x00Y")
-        self.assertTrue(self.wait_until(lambda: self.key_table() == "root" and self.is_zoomed(wid)))
+        self.wait_for_pick_exit(wid, zoomed=True)
         self.assertEqual(self.paste_buffer(), "PRESERVED_CLIP")
         for pid in panes:
             self.assertEqual(self.pane_opt(pid, "@aipane-session-tag"), "")
@@ -317,15 +335,7 @@ class TmuxSessionPickTests(unittest.TestCase):
         self.send(fd, b"\r")
         self.assertTrue(self.wait_until(lambda: self.paste_buffer() == f"dsh:{sids[panes[0]]}"))
 
-        # Wait for commit teardown to finish before re-entering so the next wait
-        # cannot observe stale @aipane-session-valid-count from the prior pick.
-        self.assertTrue(
-            self.wait_until(
-                lambda: self.key_table() == "root"
-                and self.window_opt(wid, "@aipane-session-draft") == ""
-                and self.window_opt(wid, "@aipane-session-valid-count") == ""
-            )
-        )
+        self.wait_for_pick_exit(wid)
         # The same panes in a deliberately different layout must still end a pick.
         self.send(fd, b"\x00Y")
         self.assertTrue(
@@ -335,7 +345,7 @@ class TmuxSessionPickTests(unittest.TestCase):
             )
         )
         self.tmux("select-layout", "-t", wid, "even-horizontal")
-        self.assertTrue(self.wait_until(lambda: self.key_table() == "root" and not self.window_opt(wid, "@aipane-session-draft-count")))
+        self.wait_for_pick_exit(wid)
 
     def test_commit_aborts_without_clobbering_clipboard_when_selected_session_changes(self) -> None:
         wid, panes, _, fd = self.start_mixed_window()
@@ -350,7 +360,7 @@ class TmuxSessionPickTests(unittest.TestCase):
         # Simulate pane 1 switching to a brand-new session before Enter commit.
         self.write_dsh_session(p1, "dsh-99999999-9999-4999-8999")
         self.send(fd, b"\r")
-        self.assertTrue(self.wait_until(lambda: self.key_table() == "root" and self.window_opt(wid, "@aipane-session-draft") == ""))
+        self.wait_for_pick_exit(wid)
         self.assertEqual(self.paste_buffer(), "KEEP_ME")
         for pid in panes:
             self.assertEqual(self.pane_opt(pid, "@aipane-session-tag"), "")
@@ -396,12 +406,7 @@ class TmuxSessionPickTests(unittest.TestCase):
 
         # Cancel with q -> live synchronize-panes broadcast remains untouched.
         self.send(fd, b"q")
-        self.assertTrue(
-            self.wait_until(
-                lambda: self.key_table() == "root"
-                and self.window_opt(wid, "@aipane-session-draft") == ""
-            )
-        )
+        self.wait_for_pick_exit(wid)
         sync_out = self.tmux("list-panes", "-t", wid, "-F", "#{pane_id} #{pane_synchronized}").stdout
         sync_map = {line.split()[0]: int(line.split()[1]) for line in sync_out.splitlines() if line.strip()}
         self.assertEqual(sync_map[p1], 1)
@@ -418,7 +423,7 @@ class TmuxSessionPickTests(unittest.TestCase):
         self.assertTrue(self.wait_until(lambda: self.window_opt(wid, "@aipane-session-draft-count") == "1"))
 
         self.send(fd2, b"\x00Y")
-        time.sleep(0.2)
+        self.assertTrue(self.wait_until(lambda: b"Session pick already active in this window" in self.output))
         tables = self.key_tables()
         self.assertEqual(tables.count("session-pick"), 1)
         self.assertEqual(tables.count("root"), 1)
@@ -427,40 +432,29 @@ class TmuxSessionPickTests(unittest.TestCase):
 
         # Cancel client 1, zoom, enter again, then split-window -> must clean up WITHOUT re-zooming over the new split.
         self.send(fd1, b"q")
-        self.assertTrue(
-            self.wait_until(
-                lambda: all(t == "root" for t in self.key_tables())
-                and self.window_opt(wid, "@aipane-session-draft") == ""
-                and self.window_opt(wid, "@aipane-session-valid-count") == ""
-            )
-        )
+        self.wait_for_pick_exit(wid)
         self.tmux("resize-pane", "-Z", "-t", wid)
         self.assertTrue(self.is_zoomed(wid))
         self.send(fd1, b"\x00Y")
         self.assertTrue(self.wait_until(lambda: "session-pick" in self.key_tables() and self.window_opt(wid, "@aipane-session-valid-count") == "3" and not self.is_zoomed(wid)))
         self.send(fd1, b"\x00|")
-        self.assertTrue(
-            self.wait_until(
-                lambda: all(t == "root" for t in self.key_tables()) and self.window_opt(wid, "@aipane-session-draft") == ""
-            )
-        )
-        self.assertFalse(self.is_zoomed(wid))
+        self.assertTrue(self.wait_until(lambda: len(self.pane_ids(wid)) == len(panes) + 1))
+        split_panes = self.pane_ids(wid)
+        self.assertLess(set(panes), split_panes)
+        self.wait_for_pick_exit(wid, zoomed=False)
 
         # Kill a pane mid-pick -> pane-exited / after-kill-pane cleans up draft and returns client to root.
         self.send(fd1, b"\x00Y")
         self.assertTrue(self.wait_until(lambda: "session-pick" in self.key_tables() and self.window_opt(wid, "@aipane-session-valid-count") == "3"))
         self.tmux("kill-pane", "-t", panes[1])
-        self.assertTrue(
-            self.wait_until(
-                lambda: all(t == "root" for t in self.key_tables()) and self.window_opt(wid, "@aipane-session-draft") == ""
-            )
-        )
+        self.assertTrue(self.wait_until(lambda: self.pane_ids(wid) == split_panes - {panes[1]}))
+        self.wait_for_pick_exit(wid)
 
         # Window with zero AI panes exits immediately back to root.
         shell_win = self.tmux("new-window", "-P", "-F", "#{window_id}", "-t", "pick", "cat").stdout.strip()
         self.send(fd1, b"\x00Y")
-        self.assertTrue(self.wait_until(lambda: all(t == "root" for t in self.key_tables())))
-        self.assertEqual(self.window_opt(shell_win, "@aipane-session-draft"), "")
+        self.assertTrue(self.wait_until(lambda: b"No active AI sessions in this window" in self.output))
+        self.wait_for_pick_exit(shell_win)
 
     def test_format_toggle_magenta_raw_status_off_space_origin_and_stale_reset(self) -> None:
         wid, panes, sids, fd = self.start_mixed_window()
@@ -502,7 +496,7 @@ class TmuxSessionPickTests(unittest.TestCase):
         self.send(fd, b"1")
         self.assertTrue(self.wait_until(lambda: self.window_opt(wid, "@aipane-session-draft-count") == "2"))
         self.send(fd, b"\r")
-        self.assertTrue(self.wait_until(lambda: self.key_table() == "root" and self.window_opt(wid, "@aipane-session-draft") == ""))
+        self.wait_for_pick_exit(wid)
         self.assertEqual(self.paste_buffer(), f"{sids[p1]}\n{sids[p3]}")
         self.assertEqual(self.window_opt(wid, "@aipane-session-fmt"), "")
         self.assertEqual(self.window_opt(wid, "@aipane-session-origin"), "")
@@ -519,12 +513,7 @@ class TmuxSessionPickTests(unittest.TestCase):
         time.sleep(0.15)
         self.assertEqual(self.window_opt(wid, "@aipane-session-draft-count"), "0")
         self.send(fd, b"q")
-        self.assertTrue(
-            self.wait_until(
-                lambda: self.key_table() == "root"
-                and self.window_opt(wid, "@aipane-session-draft") == ""
-            )
-        )
+        self.wait_for_pick_exit(wid)
 
 
 if __name__ == "__main__":
