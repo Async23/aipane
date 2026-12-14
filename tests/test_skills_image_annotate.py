@@ -6,6 +6,11 @@ from pathlib import Path
 import re
 import unittest
 
+try:
+    from skill_test_bridge import run_skill_unittest_suite
+except ImportError:
+    from tests.skill_test_bridge import run_skill_unittest_suite
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = REPO_ROOT / "skills"
@@ -52,23 +57,8 @@ class ImageAnnotateSkillContractTests(unittest.TestCase):
         self.assertIn(f"`{SKILL_NAME}`", index_readme)
         self.assertIn(f"({SKILL_NAME}/SKILL.md)", index_readme)
 
-
-def load_tests(
-    loader: unittest.TestLoader,
-    standard_tests: unittest.TestSuite,
-    pattern: str | None,
-) -> unittest.TestSuite:
-    suite = unittest.TestSuite()
-    suite.addTests(standard_tests)
-    skill_suite = loader.discover(
-        start_dir=str(IMAGE_ANNOTATE_TESTS_DIR),
-        pattern="test_*.py",
-        top_level_dir=str(IMAGE_ANNOTATE_TESTS_DIR),
-    )
-    if skill_suite.countTestCases() == 0:
-        raise AssertionError(f"no tests discovered under {IMAGE_ANNOTATE_TESTS_DIR}")
-    suite.addTests(skill_suite)
-    return suite
+    def test_skill_unittest_suite(self) -> None:
+        run_skill_unittest_suite(self, IMAGE_ANNOTATE_TESTS_DIR)
 
 
 if __name__ == "__main__":

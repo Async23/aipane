@@ -272,10 +272,7 @@ jobs:
           shopt -s nullglob
           skill_tests=(tests/test_skills_*.py)
           (( ${#skill_tests[@]} > 0 ))
-          for f in "${skill_tests[@]}"; do
-            echo "==> $f"
-            python3 -m unittest discover -s tests -p "${f##*/}" -v --durations=10
-          done
+          python3 -m unittest discover -s tests -p 'test_skills_*.py' -v --durations=10
           node --experimental-strip-types --test tests/pi-session-binding.test.mjs
           node --experimental-strip-types --test tests/test_claude_stop_response_patch.mjs
 
@@ -291,7 +288,8 @@ jobs:
 
   test-postmortem-py39:
     name: Linux (Python 3.9 Postmortem Compatibility)
-    runs-on: ubuntu-latest
+    # Pin to ubuntu-24.04: ubuntu-latest (26.04) has no EOL Python 3.9 build in actions/python-versions.
+    runs-on: ubuntu-24.04
     concurrency:
       group: ci-postmortem-py39-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -307,5 +305,5 @@ jobs:
       - name: Syntax check and run postmortem skill suite on Python 3.9
         run: |
           python3 --version
-          python3 -m py_compile skills/aipane-postmortem/scripts/*.py skills/aipane-postmortem/tests/*.py tests/test_skills_postmortem.py
+          python3 -m py_compile skills/aipane-postmortem/scripts/*.py skills/aipane-postmortem/tests/*.py tests/skill_test_bridge.py tests/test_skills_postmortem.py
           python3 tests/test_skills_postmortem.py -v

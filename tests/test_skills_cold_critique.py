@@ -2,9 +2,15 @@
 """Bridge skills/aipane-cold-critique tests and basic skill metadata checks into top-level unittest discovery."""
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 import re
 import unittest
+
+try:
+    from skill_test_bridge import run_skill_unittest_suite
+except ImportError:
+    from tests.skill_test_bridge import run_skill_unittest_suite
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -32,19 +38,29 @@ class SkillsContractTests(unittest.TestCase):
             self.assertIn(f"`{skill_dir.name}`", index_readme)
             self.assertIn(f"({skill_dir.name}/SKILL.md)", index_readme)
 
+    def test_skill_bridges_do_not_use_in_process_loader_discover(self) -> None:
+        bridge_files = sorted((REPO_ROOT / "tests").glob("test_skills_*.py"))
+        self.assertTrue(bridge_files, "no tests/test_skills_*.py bridge files found")
 
-def load_tests(loader: unittest.TestLoader, standard_tests: unittest.TestSuite, pattern: str | None) -> unittest.TestSuite:
-    suite = unittest.TestSuite()
-    suite.addTests(standard_tests)
-    skill_suite = loader.discover(
-        start_dir=str(COLD_CRITIQUE_TESTS_DIR),
-        pattern="test_*.py",
-        top_level_dir=str(COLD_CRITIQUE_TESTS_DIR),
-    )
-    if skill_suite.countTestCases() == 0:
-        raise AssertionError(f"no tests discovered under {COLD_CRITIQUE_TESTS_DIR}")
-    suite.addTests(skill_suite)
-    return suite
+        for bridge_path in bridge_files:
+            rel = bridge_path.relative_to(REPO_ROOT)
+            tree = ast.parse(bridge_path.read_text(encoding="utf-8"), filename=str(rel))
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "load_tests":
+                    self.fail(
+                        f"{rel}:{node.lineno} defines load_tests(); use skill_test_bridge.run_skill_unittest_suite() instead"
+                    )
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "discover"
+                ):
+                    self.fail(
+                        f"{rel}:{node.lineno} calls .discover() in-process; use skill_test_bridge.run_skill_unittest_suite() instead"
+                    )
+
+    def test_skill_unittest_suite(self) -> None:
+        run_skill_unittest_suite(self, COLD_CRITIQUE_TESTS_DIR)
 
 
 if __name__ == "__main__":

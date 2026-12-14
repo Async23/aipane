@@ -12,6 +12,11 @@ import sys
 import tempfile
 import unittest
 
+try:
+    from skill_test_bridge import run_skill_unittest_suite
+except ImportError:
+    from tests.skill_test_bridge import run_skill_unittest_suite
+
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = REPO_ROOT / "skills"
@@ -292,7 +297,11 @@ class PostmortemSkillContractTests(unittest.TestCase):
                 )
 
     def test_python_39_syntax_compatibility(self) -> None:
-        py_files = sorted(SKILL_DIR.rglob("*.py")) + [Path(__file__).resolve()]
+        bridge_helper = Path(__file__).resolve().parent / "skill_test_bridge.py"
+        py_files = sorted(SKILL_DIR.rglob("*.py")) + [
+            Path(__file__).resolve(),
+            bridge_helper,
+        ]
         self.assertTrue(py_files)
 
         py310_plus_nodes = tuple(
@@ -558,23 +567,8 @@ class PostmortemSkillContractTests(unittest.TestCase):
             )
             self.assertEqual(res_no_png.returncode, 4, res_no_png.stdout or res_no_png.stderr)
 
-
-def load_tests(
-    loader: unittest.TestLoader,
-    standard_tests: unittest.TestSuite,
-    pattern: str | None,
-) -> unittest.TestSuite:
-    suite = unittest.TestSuite()
-    suite.addTests(standard_tests)
-    skill_suite = loader.discover(
-        start_dir=str(POSTMORTEM_TESTS_DIR),
-        pattern="test_*.py",
-        top_level_dir=str(POSTMORTEM_TESTS_DIR),
-    )
-    if skill_suite.countTestCases() == 0:
-        raise AssertionError(f"no tests discovered under {POSTMORTEM_TESTS_DIR}")
-    suite.addTests(skill_suite)
-    return suite
+    def test_skill_unittest_suite(self) -> None:
+        run_skill_unittest_suite(self, POSTMORTEM_TESTS_DIR)
 
 
 if __name__ == "__main__":
