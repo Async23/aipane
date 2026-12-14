@@ -1833,6 +1833,362 @@ class SessionReaderTest(unittest.TestCase):
         toast_spy.assert_called_once()
         self.assertIn("Failed to write Markdown", toast_spy.call_args.args[0])
 
+    def test_live_slot_reuse_readonly_and_pin_isolation(self) -> None:
+        sid_a = "aaaa1111-1111-4aaa-8aaa-aaaaaaaa1111"
+        path_a = self.home / ".claude" / "projects" / "-tmp-proj" / f"{sid_a}.jsonl"
+        write_jsonl(
+            path_a,
+            [
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-14T01:00:00Z",
+                    "message": {"id": "m1", "role": "assistant", "content": "First reply A."},
+                }
+            ],
+        )
+        pane_a = make_pane(
+            agent="claude",
+            current_command="claude",
+            session_id=sid_a,
+            active_path=str(path_a),
+        )
+
+        # 1. Default open writes fixed read-only live slot aipane-last.md (0o444)
+        res_a1, code = self._run_open(pane_a, mode="last")
+        self.assertEqual(code, 0)
+        self.assertFalse(res_a1["pinned"])
+        slot_last = Path(res_a1["path"])
+        self.assertEqual(slot_last, self.out_dir.resolve() / "aipane-last.md")
+        self.assertEqual(slot_last.stat().st_mode & 0o222, 0)
+        self.assertIn("First reply A.", slot_last.read_text(encoding="utf-8"))
+
+        # Re-enforcing read-only mode even if content is identical
+        os.chmod(slot_last, 0o644)
+        res_a1_again, code = self._run_open(pane_a, mode="last")
+        self.assertEqual(code, 0)
+        self.assertEqual(Path(res_a1_again["path"]), slot_last)
+        self.assertEqual(slot_last.stat().st_mode & 0o222, 0)
+
+        # 2. Same session new turn + completely different session reuse exact same aipane-last.md
+        write_jsonl(
+            path_a,
+            [
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-14T01:00:00Z",
+                    "message": {"id": "m1", "role": "assistant", "content": "First reply A."},
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-14T01:01:00Z",
+                    "message": {"id": "m2", "role": "assistant", "content": "Second reply A."},
+                },
+            ],
+        )
+        res_a2, code = self._run_open(pane_a, mode="last")
+        self.assertEqual(code, 0)
+        self.assertEqual(Path(res_a2["path"]), slot_last)
+        self.assertEqual(slot_last.stat().st_mode & 0o222, 0)
+        self.assertIn("Second reply A.", slot_last.read_text(encoding="utf-8"))
+
+        sid_b = "bbbb2222-2222-4bbb-8bbb-bbbbbbbb2222"
+        path_b = self.home / ".claude" / "projects" / "-tmp-proj" / f"{sid_b}.jsonl"
+        write_jsonl(
+            path_b,
+            [
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-14T01:02:00Z",
+                    "message": {"id": "m1", "role": "assistant", "content": "Reply from session B."},
+                }
+            ],
+        )
+        pane_b = make_pane(
+            agent="claude",
+            current_command="claude",
+            session_id=sid_b,
+            active_path=str(path_b),
+        )
+        res_b, code = self._run_open(pane_b, mode="last")
+        self.assertEqual(code, 0)
+        self.assertEqual(Path(res_b["path"]), slot_last)
+        self.assertIn("Reply from session B.", slot_last.read_text(encoding="utf-8"))
+        self.assertEqual([p.name for p in self.out_dir.glob("*.md")], ["aipane-last.md"])
+
+        # 3. Full session uses separate fixed read-only live slot aipane-session.md
+        res_sess, code = self._run_open(pane_b, mode="session")
+        self.assertEqual(code, 0)
+        slot_sess = Path(res_sess["path"])
+        self.assertEqual(slot_sess, self.out_dir.resolve() / "aipane-session.md")
+        self.assertEqual(slot_sess.stat().st_mode & 0o222, 0)
+
+        # 4. --pin writes a writable (0o644) hashed snapshot under pins/ with dedup & prune immunity
+        with (
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[pane_b]),
+            mock.patch.object(mod, "_tmux_display_message"),
+            mock.patch.dict(os.environ, {"HOME": str(self.home), "TMUX_PANE": "%329"}),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mod.main(
+                    [
+                        "open",
+                        "--mode",
+                        "last",
+                        "--pin",
+                        "--output-dir",
+                        str(self.out_dir),
+                        "--no-open",
+                        "--no-display",
+                        "--",
+                        "%329",
+                    ]
+                )
+        self.assertEqual(rc, 0)
+        pin_res = json.loads(buf.getvalue())
+        self.assertTrue(pin_res["ok"])
+        self.assertTrue(pin_res["pinned"])
+        self.assertTrue(pin_res["banner"].startswith("Saved pinned "))
+        pin_path = Path(pin_res["path"])
+        self.assertEqual(pin_path.parent, self.out_dir.resolve() / "pins")
+        self.assertRegex(pin_path.name, mod._READER_MANAGED_FILE_RE)
+        self.assertNotEqual(pin_path.stat().st_mode & 0o200, 0)
+
+        # Pinning identical content reuses same pinned path
+        with (
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[pane_b]),
+            mock.patch.object(mod, "_tmux_display_message"),
+        ):
+            pin_res2, code2 = mod.open_pane_session(
+                target="%329",
+                mode="last",
+                pinned=True,
+                output_dir=self.out_dir,
+                open_viewer=False,
+                display=False,
+                home=self.home,
+                environment=self._base_env(),
+                now=self.now + 30 * 86400,
+            )
+        self.assertEqual(code2, 0)
+        self.assertEqual(Path(pin_res2["path"]), pin_path)
+
+        # Pruning even 30 days later never deletes live slots or pins/
+        old_ts = self.now - 30 * 86400
+        os.utime(slot_last, (old_ts, old_ts))
+        os.utime(slot_sess, (old_ts, old_ts))
+        os.utime(pin_path, (old_ts, old_ts))
+        mod._prune_reader_cache(self.out_dir, now=self.now)
+        self.assertTrue(slot_last.is_file())
+        self.assertTrue(slot_sess.is_file())
+        self.assertTrue(pin_path.is_file())
+
+    def test_clean_reader_windows_safety_boundaries_and_cli(self) -> None:
+        out_dir = self.out_dir.resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        pins_dir = out_dir / "pins"
+        pins_dir.mkdir(parents=True, exist_ok=True)
+
+        # Build test files inside and outside out_dir
+        live_last = out_dir / "aipane-last.md"
+        live_last.write_text("live", encoding="utf-8")
+        os.chmod(live_last, 0o444)
+
+        legacy_clean = out_dir / "agy-11111111-last-aaaaaaaa.md"
+        legacy_clean.write_text("legacy clean", encoding="utf-8")
+        legacy_edited = out_dir / "agy-22222222-last-bbbbbbbb.md"
+        legacy_edited.write_text("legacy edited", encoding="utf-8")
+        legacy_unverified = out_dir / "agy-33333333-last-cccccccc.md"
+        legacy_unverified.write_text("legacy unverified", encoding="utf-8")
+        legacy_orphan = out_dir / "codex-44444444-last-dddddddd.md"
+        legacy_orphan.write_text("legacy orphan", encoding="utf-8")
+
+        pin_file = pins_dir / "claude-55555555-last-eeeeeeee.md"
+        pin_file.write_text("pinned", encoding="utf-8")
+
+        unrelated_in_dir = out_dir / "my-notes.md"
+        unrelated_in_dir.write_text("keep me", encoding="utf-8")
+        outside_file = self.home / "AGENTS.md"
+        outside_file.write_text("personal", encoding="utf-8")
+        symlink_escape = out_dir / "agy-99999999-last-ffffffff.md"
+        symlink_escape.symlink_to(outside_file)
+
+        # Classification unit checks
+        self.assertEqual(mod._classify_reader_path(live_last, out_dir), "live")
+        self.assertEqual(mod._classify_reader_path(legacy_clean, out_dir), "legacy")
+        self.assertEqual(mod._classify_reader_path(pin_file, out_dir), "pin")
+        self.assertIsNone(mod._classify_reader_path(unrelated_in_dir, out_dir))
+        self.assertIsNone(mod._classify_reader_path(outside_file, out_dir))
+        self.assertIsNone(mod._classify_reader_path(symlink_escape, out_dir))
+        self.assertIsNone(mod._parse_file_uri_to_path(""))
+        self.assertIsNone(mod._parse_file_uri_to_path("https://example.com/a.md"))
+        self.assertEqual(mod._parse_file_uri_to_path(legacy_clean.as_uri()), legacy_clean)
+
+        mock_windows = [
+            {"subrole": "AXStandardWindow", "doc_uri": live_last.as_uri(), "title": "aipane-last.md", "edited": False, "has_close": True},
+            {"subrole": "AXStandardWindow", "doc_uri": legacy_clean.as_uri(), "title": legacy_clean.name, "edited": False, "has_close": True},
+            {"subrole": "AXStandardWindow", "doc_uri": legacy_edited.as_uri(), "title": legacy_edited.name, "edited": True, "has_close": True},
+            {"subrole": "AXStandardWindow", "doc_uri": legacy_unverified.as_uri(), "title": legacy_unverified.name, "edited": None, "has_close": True},
+            {"subrole": "AXStandardWindow", "doc_uri": pin_file.as_uri(), "title": pin_file.name, "edited": False, "has_close": True},
+            {"subrole": "AXStandardWindow", "doc_uri": "", "title": "未命名7", "edited": False, "has_close": True},
+            {"subrole": "AXStandardWindow", "doc_uri": outside_file.as_uri(), "title": "AGENTS.md", "edited": False, "has_close": True},
+            {"subrole": "AXStandardWindow", "doc_uri": unrelated_in_dir.as_uri(), "title": "my-notes.md", "edited": False, "has_close": True},
+            {"subrole": "AXStandardWindow", "doc_uri": symlink_escape.as_uri(), "title": symlink_escape.name, "edited": False, "has_close": True},
+            {"subrole": "AXFloatingWindow", "doc_uri": legacy_clean.as_uri(), "title": "aux", "edited": False, "has_close": True},
+        ]
+
+        # 1. Dry-run reports exact window + disk counts without closing or deleting anything
+        with (
+            mock.patch.object(mod, "_list_macos_app_windows", return_value=(True, mock_windows)),
+            mock.patch.object(mod, "_close_macos_app_windows") as close_spy,
+            mock.patch.object(mod, "_tmux_display_message"),
+        ):
+            dry_res, code = mod.clean_reader_windows(
+                app="Typora",
+                output_dir=out_dir,
+                dry_run=True,
+                display=False,
+                home=self.home,
+                environment=self._base_env(),
+                platform="darwin",
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(dry_res["ok"])
+        self.assertEqual(dry_res["windows_matched"], 2)  # live_last + legacy_clean
+        self.assertEqual(dry_res["windows_closed"], 0)
+        self.assertEqual(dry_res["skipped_edited"], 1)
+        self.assertEqual(dry_res["skipped_unverified"], 1)
+        self.assertEqual(dry_res["skipped_pins"], 1)
+        self.assertEqual(dry_res["files_matched"], 2)  # legacy_clean + legacy_orphan
+        self.assertEqual(dry_res["files_removed"], 0)
+        close_spy.assert_not_called()
+        self.assertTrue(legacy_clean.is_file())
+        self.assertTrue(legacy_orphan.is_file())
+
+        # 2. AX failure fails safely and deletes ZERO disk files (never orphans open windows)
+        with (
+            mock.patch.object(mod, "_list_macos_app_windows", side_effect=RuntimeError("TCC denied")),
+            mock.patch.object(mod, "_tmux_display_message"),
+        ):
+            err_res, err_code = mod.clean_reader_windows(
+                app="Typora",
+                output_dir=out_dir,
+                display=False,
+                home=self.home,
+                environment=self._base_env(),
+                platform="darwin",
+            )
+        self.assertEqual(err_code, 1)
+        self.assertFalse(err_res["ok"])
+        self.assertTrue(legacy_clean.is_file())
+        self.assertTrue(legacy_orphan.is_file())
+
+        # 3. Missing --app on macOS fails cleanly
+        with mock.patch.object(mod, "_tmux_display_message"):
+            no_app_res, no_app_code = mod.clean_reader_windows(
+                app="",
+                output_dir=out_dir,
+                display=False,
+                home=self.home,
+                environment=self._base_env(),
+                platform="darwin",
+            )
+        self.assertEqual(no_app_code, 1)
+        self.assertFalse(no_app_res["ok"])
+
+        # 4. Real clean (default include_pins=False): closes ONLY live_last & legacy_clean,
+        #    deletes ONLY legacy_clean & legacy_orphan; protects edited, unverified, pin, user docs
+        expected_targets = [live_last.as_uri(), legacy_clean.as_uri()]
+        with (
+            mock.patch.object(mod, "_list_macos_app_windows", return_value=(True, mock_windows)),
+            mock.patch.object(mod, "_close_macos_app_windows", return_value=(expected_targets, [])) as close_spy,
+            mock.patch.object(mod, "_tmux_display_message") as toast_spy,
+        ):
+            res, code = mod.clean_reader_windows(
+                app="Typora",
+                output_dir=out_dir,
+                display=True,
+                home=self.home,
+                environment=self._base_env(),
+                platform="darwin",
+            )
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        close_spy.assert_called_once()
+        self.assertEqual(close_spy.call_args.args[1], expected_targets)
+        self.assertEqual(res["windows_closed"], 2)
+        self.assertEqual(res["files_removed"], 2)
+        self.assertFalse(legacy_clean.exists())
+        self.assertFalse(legacy_orphan.exists())
+        self.assertTrue(live_last.is_file())
+        self.assertTrue(legacy_edited.is_file())
+        self.assertTrue(legacy_unverified.is_file())
+        self.assertTrue(pin_file.is_file())
+        self.assertTrue(unrelated_in_dir.is_file())
+        self.assertTrue(outside_file.is_file())
+        self.assertTrue(symlink_escape.is_symlink())
+        toast_spy.assert_called_once()
+        self.assertIn("Cleaned 2 reader windows in Typora", toast_spy.call_args.args[0])
+
+        # 5. include_pins=True also closes & removes clean pinned snapshot while still protecting edited/unverified
+        pin_plus_guarded_windows = [
+            {"subrole": "AXStandardWindow", "doc_uri": legacy_edited.as_uri(), "title": legacy_edited.name, "edited": True, "has_close": True},
+            {"subrole": "AXStandardWindow", "doc_uri": legacy_unverified.as_uri(), "title": legacy_unverified.name, "edited": None, "has_close": True},
+            {"subrole": "AXStandardWindow", "doc_uri": pin_file.as_uri(), "title": pin_file.name, "edited": False, "has_close": True},
+        ]
+        with (
+            mock.patch.object(mod, "_list_macos_app_windows", return_value=(True, pin_plus_guarded_windows)),
+            mock.patch.object(mod, "_close_macos_app_windows", return_value=([pin_file.as_uri()], [])),
+            mock.patch.object(mod, "_tmux_display_message"),
+        ):
+            pin_clean_res, pin_clean_code = mod.clean_reader_windows(
+                app="Typora",
+                output_dir=out_dir,
+                include_pins=True,
+                display=False,
+                home=self.home,
+                environment=self._base_env(),
+                platform="darwin",
+            )
+        self.assertEqual(pin_clean_code, 0)
+        self.assertEqual(pin_clean_res["windows_closed"], 1)
+        self.assertEqual(pin_clean_res["files_removed"], 1)
+        self.assertFalse(pin_file.exists())
+        self.assertTrue(legacy_edited.is_file())
+        self.assertTrue(legacy_unverified.is_file())
+
+        # 6. Linux platform cleans legacy files without calling macOS Accessibility
+        linux_legacy = out_dir / "codex-77777777-last-12345678.md"
+        linux_legacy.write_text("linux legacy", encoding="utf-8")
+        with (
+            mock.patch.object(mod, "_list_macos_app_windows") as list_spy,
+            mock.patch.object(mod, "_tmux_display_message"),
+        ):
+            lin_res, lin_code = mod.clean_reader_windows(
+                app="",
+                output_dir=out_dir,
+                display=False,
+                home=self.home,
+                environment=self._base_env(),
+                platform="linux",
+            )
+        self.assertEqual(lin_code, 0)
+        list_spy.assert_not_called()
+        self.assertFalse(linux_legacy.exists())
+
+        # 7. CLI flag validation for --clean / --pin / --dry-run / --include-pins
+        for bad_argv in (
+            ["open", "--clean", "--pin"],
+            ["open", "--clean", "%329"],
+            ["open", "--dry-run"],
+            ["open", "--include-pins"],
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mod.main(bad_argv)
+            self.assertEqual(rc, 1, f"expected error for {bad_argv}")
+            self.assertIn("error", json.loads(buf.getvalue()))
+
 
 if __name__ == "__main__":
     unittest.main()

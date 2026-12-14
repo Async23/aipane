@@ -2681,6 +2681,14 @@ _NON_TEXT_BLOCK_TYPES = frozenset(
 _READER_MANAGED_FILE_RE = re.compile(
     r"^[a-z0-9_]+-[A-Za-z0-9_]+-(?:last|session)-[0-9a-f]{8}\.md$"
 )
+_READER_LIVE_SLOT_NAMES: dict[str, str] = {
+    "last": "aipane-last.md",
+    "session": "aipane-session.md",
+}
+_READER_LIVE_SLOT_SET = frozenset(_READER_LIVE_SLOT_NAMES.values())
+_READER_PINS_SUBDIR = "pins"
+_READER_LIVE_FILE_MODE = 0o444
+_READER_PIN_FILE_MODE = 0o644
 
 
 def _join_text_blocks(parts: Sequence[str], *, strip: bool = True) -> str:
@@ -5616,6 +5624,45 @@ def _prune_reader_cache(
                 pass
 
 
+def _parse_file_uri_to_path(uri: str) -> Path | None:
+    """Decode a local file:// URI into a filesystem Path, or return None."""
+    raw = (uri or "").strip()
+    if not raw:
+        return None
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme != "file" or parsed.netloc not in ("", "localhost"):
+        return None
+    decoded = urllib.parse.unquote(parsed.path)
+    if not decoded or not decoded.startswith("/"):
+        return None
+    return Path(decoded)
+
+
+def _classify_reader_path(path: Path, out_dir: Path) -> str | None:
+    """Classify a path strictly inside out_dir as 'live', 'legacy', 'pin', or None."""
+    try:
+        if path.is_symlink():
+            return None
+    except OSError:
+        return None
+    base = _path_cache_key(out_dir)
+    parent = _path_cache_key(path.parent)
+    name = path.name
+    if not name or name in (".", ".."):
+        return None
+    if parent == base:
+        if name in _READER_LIVE_SLOT_SET:
+            return "live"
+        if _READER_MANAGED_FILE_RE.fullmatch(name):
+            return "legacy"
+        return None
+    if parent == base / _READER_PINS_SUBDIR:
+        if _READER_MANAGED_FILE_RE.fullmatch(name):
+            return "pin"
+        return None
+    return None
+
+
 def _write_reader_markdown(
     out_dir: Path,
     *,
@@ -5623,26 +5670,42 @@ def _write_reader_markdown(
     session_id: str,
     mode: str,
     markdown_text: str,
+    pinned: bool = False,
     now: float | None = None,
 ) -> Path:
-    out_dir.mkdir(parents=True, exist_ok=True)
     md_bytes = markdown_text.encode("utf-8")
-    digest8 = hashlib.sha256(md_bytes).hexdigest()[:8]
-    filename = f"{_safe_agent_filename(agent_tag)}-{_short_sid_filename(session_id)}-{mode}-{digest8}.md"
-    md_path = out_dir / filename
+    if pinned:
+        target_dir = out_dir / _READER_PINS_SUBDIR
+        digest8 = hashlib.sha256(md_bytes).hexdigest()[:8]
+        filename = f"{_safe_agent_filename(agent_tag)}-{_short_sid_filename(session_id)}-{mode}-{digest8}.md"
+        file_mode = _READER_PIN_FILE_MODE
+    else:
+        target_dir = out_dir
+        filename = _READER_LIVE_SLOT_NAMES[mode]
+        file_mode = _READER_LIVE_FILE_MODE
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    md_path = target_dir / filename
 
     needs_write = True
-    if md_path.is_file():
+    if md_path.is_file() and not md_path.is_symlink():
         try:
-            if md_path.read_bytes() == md_bytes:
+            st = md_path.stat()
+            mode_matches = (
+                (st.st_mode & 0o222) == 0
+                if not pinned
+                else (st.st_mode & 0o200) != 0
+            )
+            if mode_matches and md_path.read_bytes() == md_bytes:
                 needs_write = False
         except OSError:
             needs_write = True
 
     if needs_write:
-        tmp_path = out_dir / f".tmp-{filename}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        tmp_path = target_dir / f".tmp-{filename}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
         try:
             tmp_path.write_bytes(md_bytes)
+            os.chmod(tmp_path, file_mode)
             os.replace(tmp_path, md_path)
         except Exception:
             tmp_path.unlink(missing_ok=True)
@@ -5695,9 +5758,13 @@ def _format_open_banner(
     opened: bool,
     running: bool,
     turns: int,
+    pinned: bool = False,
 ) -> str:
     tag = item.agent_alias or item.agent
-    verb = "Opened" if opened else "Saved"
+    if pinned:
+        verb = "Pinned" if opened else "Saved pinned"
+    else:
+        verb = "Opened" if opened else "Saved"
     if mode == "session":
         turn_word = "turn" if turns == 1 else "turns"
         detail = f"{turns} {turn_word}, running" if running else f"{turns} {turn_word}"
@@ -5712,6 +5779,7 @@ def open_pane_session(
     target: str | None = None,
     *,
     mode: str = "last",
+    pinned: bool = False,
     app: str | None = None,
     output_dir: str | Path | None = None,
     open_viewer: bool = True,
@@ -5916,6 +5984,7 @@ def open_pane_session(
             session_id=item.session_id,
             mode=mode,
             markdown_text=markdown_text,
+            pinned=pinned,
             now=now,
         )
     except OSError as exc:
@@ -5926,6 +5995,7 @@ def open_pane_session(
             warnings=warnings,
             extra={
                 "app": resolved_app,
+                "pinned": pinned,
                 "opened": False,
                 "running": running,
                 "chars": len(markdown_text),
@@ -5955,6 +6025,7 @@ def open_pane_session(
                 extra={
                     "path": str(md_path),
                     "app": resolved_app,
+                    "pinned": pinned,
                     "opened": False,
                     "running": running,
                     "chars": len(markdown_text),
@@ -5974,6 +6045,7 @@ def open_pane_session(
                 extra={
                     "path": str(md_path),
                     "app": resolved_app,
+                    "pinned": pinned,
                     "opened": False,
                     "running": running,
                     "chars": len(markdown_text),
@@ -5989,6 +6061,7 @@ def open_pane_session(
         opened=opened,
         running=running,
         turns=turns_count,
+        pinned=pinned,
     )
     if display:
         _tmux_display_message(banner, env)
@@ -5997,6 +6070,7 @@ def open_pane_session(
         "command": "open",
         "ok": True,
         "mode": mode,
+        "pinned": pinned,
         "path": str(md_path),
         "app": resolved_app,
         "opened": opened,
@@ -6008,6 +6082,339 @@ def open_pane_session(
     }
     if warnings:
         result["warnings"] = warnings
+    return result, 0
+
+
+_JXA_LIST_APP_WINDOWS = r"""
+function run(argv) {
+  const appName = argv[0];
+  const se = Application("System Events");
+  const procs = se.processes.whose({name: appName});
+  if (procs.length === 0) {
+    return JSON.stringify({running: false, windows: []});
+  }
+  const proc = procs[0];
+  const wins = proc.windows();
+  const rows = [];
+  for (let i = 0; i < wins.length; i++) {
+    const w = wins[i];
+    let subrole = "";
+    let docUri = "";
+    let title = "";
+    let edited = null;
+    let hasClose = false;
+    try { subrole = String(w.attributes.byName("AXSubrole").value() || ""); } catch (e) {}
+    try { docUri = String(w.attributes.byName("AXDocument").value() || ""); } catch (e) {}
+    try { title = String(w.name() || ""); } catch (e) {}
+    try {
+      const cb = w.attributes.byName("AXCloseButton").value();
+      if (cb !== null && cb !== undefined) {
+        hasClose = true;
+        try {
+          const ev = cb.attributes.byName("AXEdited").value();
+          if (typeof ev === "boolean") edited = ev;
+        } catch (e) {}
+      }
+    } catch (e) {}
+    rows.push({subrole, doc_uri: docUri, title, edited, has_close: hasClose});
+  }
+  return JSON.stringify({running: true, windows: rows});
+}
+"""
+
+_JXA_CLOSE_APP_WINDOWS = r"""
+function run(argv) {
+  const appName = argv[0];
+  const targetList = JSON.parse(argv[1]);
+  const targets = new Set(targetList);
+  const se = Application("System Events");
+  const procs = se.processes.whose({name: appName});
+  if (procs.length === 0) {
+    return JSON.stringify({running: false, closed_uris: [], failed_uris: []});
+  }
+  const proc = procs[0];
+  const wins = proc.windows();
+  const closed = [];
+  const failed = [];
+  for (let i = wins.length - 1; i >= 0; i--) {
+    const w = wins[i];
+    let subrole = "";
+    let docUri = "";
+    try { subrole = String(w.attributes.byName("AXSubrole").value() || ""); } catch (e) {}
+    if (subrole !== "AXStandardWindow") continue;
+    try { docUri = String(w.attributes.byName("AXDocument").value() || ""); } catch (e) {}
+    if (!targets.has(docUri)) continue;
+    try {
+      const cb = w.attributes.byName("AXCloseButton").value();
+      const edited = cb.attributes.byName("AXEdited").value();
+      if (edited !== false) {
+        failed.push(docUri);
+        continue;
+      }
+      cb.actions.byName("AXPress").perform();
+      closed.push(docUri);
+    } catch (e) {
+      failed.push(docUri);
+    }
+  }
+  return JSON.stringify({running: true, closed_uris: closed, failed_uris: failed});
+}
+"""
+
+
+def _run_jxa_json(script: str, args: Sequence[str], env: Mapping[str, str]) -> dict[str, Any]:
+    proc = subprocess.run(
+        ["osascript", "-l", "JavaScript", "-e", script, *args],
+        env=dict(env),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    if proc.returncode != 0:
+        detail = clean_preview(proc.stderr or proc.stdout or f"exit {proc.returncode}", 160)
+        raise RuntimeError(f"Accessibility query failed: {detail}")
+    raw = (proc.stdout or "").strip()
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid Accessibility response: {clean_preview(raw, 120)}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError("Unexpected Accessibility response format")
+    return data
+
+
+def _list_macos_app_windows(app_name: str, env: Mapping[str, str]) -> tuple[bool, list[dict[str, Any]]]:
+    data = _run_jxa_json(_JXA_LIST_APP_WINDOWS, [app_name], env)
+    running = bool(data.get("running"))
+    windows = data.get("windows")
+    if not isinstance(windows, list):
+        windows = []
+    return running, [w for w in windows if isinstance(w, dict)]
+
+
+def _close_macos_app_windows(
+    app_name: str, target_uris: Sequence[str], env: Mapping[str, str]
+) -> tuple[list[str], list[str]]:
+    if not target_uris:
+        return [], []
+    data = _run_jxa_json(
+        _JXA_CLOSE_APP_WINDOWS,
+        [app_name, json.dumps(list(target_uris), ensure_ascii=False)],
+        env,
+    )
+    closed = [str(u) for u in (data.get("closed_uris") or []) if isinstance(u, str)]
+    failed = [str(u) for u in (data.get("failed_uris") or []) if isinstance(u, str)]
+    return closed, failed
+
+
+def clean_reader_windows(
+    *,
+    app: str | None = None,
+    output_dir: str | Path | None = None,
+    include_pins: bool = False,
+    dry_run: bool = False,
+    display: bool = True,
+    home: Path | None = None,
+    environment: dict[str, str] | None = None,
+    platform: str | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Close managed reader windows in the viewer app (macOS) and remove orphaned legacy snapshots."""
+    env = dict(os.environ if environment is None else environment)
+    resolved_home = (home or Path(env.get("HOME") or str(Path.home()))).expanduser()
+    resolved_app = _resolve_markdown_app(app, env)
+    out_dir = _resolve_reader_output_dir(output_dir, env, resolved_home)
+    plat = sys.platform if platform is None else platform
+
+    def _fail(msg: str, *, extra: dict[str, Any] | None = None) -> tuple[dict[str, Any], int]:
+        if display:
+            _tmux_display_message(msg, env)
+        payload: dict[str, Any] = {
+            "command": "open",
+            "action": "clean",
+            "ok": False,
+            "app": resolved_app,
+            "output_dir": str(out_dir),
+            "include_pins": include_pins,
+            "dry_run": dry_run,
+            "banner": msg,
+            "error": msg,
+        }
+        if extra:
+            payload.update(extra)
+        return payload, 1
+
+    app_running = False
+    matched_uris: list[str] = []
+    matched_paths: list[str] = []
+    closed_uris: list[str] = []
+    failed_uris: list[str] = []
+    still_open_keys: set[Path] = set()
+    skipped_edited = 0
+    skipped_unverified = 0
+    skipped_pins = 0
+
+    if plat == "darwin":
+        if not resolved_app:
+            return _fail(
+                "No Markdown viewer app configured for --clean (set --app or AIPANE_MARKDOWN_APP)"
+            )
+        try:
+            app_running, raw_windows = _list_macos_app_windows(resolved_app, env)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            return _fail(
+                f"Cannot inspect {resolved_app} windows: {clean_preview(str(exc), 120)}"
+            )
+
+        uri_to_key: dict[str, Path] = {}
+        seen_target_uris: set[str] = set()
+        for win in raw_windows:
+            if win.get("subrole") != "AXStandardWindow":
+                continue
+            doc_uri = str(win.get("doc_uri") or "")
+            parsed_path = _parse_file_uri_to_path(doc_uri)
+            if parsed_path is None:
+                continue
+            kind = _classify_reader_path(parsed_path, out_dir)
+            if kind is None:
+                continue
+            key = _path_cache_key(parsed_path.parent) / parsed_path.name
+            if kind == "pin" and not include_pins:
+                skipped_pins += 1
+                still_open_keys.add(key)
+                continue
+            edited = win.get("edited")
+            has_close = bool(win.get("has_close"))
+            if edited is True:
+                skipped_edited += 1
+                still_open_keys.add(key)
+                continue
+            if edited is not False or not has_close:
+                skipped_unverified += 1
+                still_open_keys.add(key)
+                continue
+            uri_to_key[doc_uri] = key
+            if doc_uri not in seen_target_uris:
+                seen_target_uris.add(doc_uri)
+                matched_uris.append(doc_uri)
+                matched_paths.append(str(key))
+
+        if not dry_run and matched_uris:
+            try:
+                closed_uris, failed_uris = _close_macos_app_windows(
+                    resolved_app, matched_uris, env
+                )
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                return _fail(
+                    f"Cannot close {resolved_app} windows: {clean_preview(str(exc), 120)}",
+                    extra={"matched_windows": len(matched_uris)},
+                )
+            closed_set = set(closed_uris)
+            for uri in matched_uris:
+                if uri not in closed_set:
+                    still_open_keys.add(uri_to_key[uri])
+
+    # Identify and remove orphaned legacy hashed snapshots (and pins only if include_pins).
+    # Never delete files that still have an open/skipped window behind them.
+    files_to_remove: list[Path] = []
+    if out_dir.is_dir():
+        try:
+            for entry in out_dir.iterdir():
+                if not entry.is_file() or entry.is_symlink():
+                    continue
+                if _classify_reader_path(entry, out_dir) != "legacy":
+                    continue
+                key = _path_cache_key(entry.parent) / entry.name
+                if key in still_open_keys:
+                    continue
+                files_to_remove.append(entry)
+        except OSError:
+            pass
+        if include_pins:
+            pins_dir = out_dir / _READER_PINS_SUBDIR
+            if pins_dir.is_dir() and not pins_dir.is_symlink():
+                try:
+                    for entry in pins_dir.iterdir():
+                        if not entry.is_file() or entry.is_symlink():
+                            continue
+                        if _classify_reader_path(entry, out_dir) != "pin":
+                            continue
+                        key = _path_cache_key(entry.parent) / entry.name
+                        if key in still_open_keys:
+                            continue
+                        files_to_remove.append(entry)
+                except OSError:
+                    pass
+
+    removed_files: list[str] = []
+    if not dry_run:
+        for path in files_to_remove:
+            try:
+                path.unlink(missing_ok=True)
+                removed_files.append(str(path))
+            except OSError:
+                pass
+
+    win_count = len(matched_uris) if dry_run else len(closed_uris)
+    file_count = len(files_to_remove) if dry_run else len(removed_files)
+    win_word = "window" if win_count == 1 else "windows"
+    file_word = "cached file" if file_count == 1 else "cached files"
+
+    notes: list[str] = []
+    if skipped_edited:
+        notes.append(f"skipped {skipped_edited} edited")
+    if skipped_unverified:
+        notes.append(f"skipped {skipped_unverified} unverified")
+    if failed_uris:
+        notes.append(f"{len(failed_uris)} close failed")
+    note_suffix = f" ({', '.join(notes)})" if notes else ""
+
+    if dry_run:
+        if win_count == 0 and file_count == 0:
+            banner = f"Nothing to clean for {resolved_app or 'reader'}{note_suffix}"
+        else:
+            parts: list[str] = []
+            if win_count:
+                parts.append(f"{win_count} reader {win_word} in {resolved_app}")
+            if file_count:
+                parts.append(f"{file_count} {file_word}")
+            banner = f"Would clean {' and '.join(parts)}{note_suffix}"
+    else:
+        if win_count == 0 and file_count == 0:
+            banner = f"No reader windows or legacy files to clean{note_suffix}"
+        else:
+            parts = []
+            if win_count:
+                parts.append(f"{win_count} reader {win_word} in {resolved_app}")
+            if file_count:
+                parts.append(f"{file_count} {file_word}")
+            banner = f"Cleaned {' and '.join(parts)}{note_suffix}"
+
+    if display:
+        _tmux_display_message(banner, env)
+
+    result: dict[str, Any] = {
+        "command": "open",
+        "action": "clean",
+        "ok": True,
+        "app": resolved_app,
+        "app_running": app_running,
+        "output_dir": str(out_dir),
+        "include_pins": include_pins,
+        "dry_run": dry_run,
+        "windows_matched": len(matched_uris),
+        "windows_closed": len(closed_uris),
+        "windows_failed": len(failed_uris),
+        "skipped_edited": skipped_edited,
+        "skipped_unverified": skipped_unverified,
+        "skipped_pins": skipped_pins,
+        "files_matched": len(files_to_remove),
+        "files_removed": len(removed_files),
+        "matched_paths": matched_paths,
+        "removed_files": removed_files,
+        "banner": banner,
+    }
     return result, 0
 
 
@@ -7202,6 +7609,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Export last assistant reply or full session conversation (default: last)",
     )
     p_open.add_argument(
+        "--pin",
+        action="store_true",
+        help="Write to a separate writable pinned snapshot in pins/ instead of reusing the live slot",
+    )
+    p_open.add_argument(
+        "--clean",
+        action="store_true",
+        help="Close managed reader windows in the viewer app (macOS) and remove orphaned legacy snapshots",
+    )
+    p_open.add_argument(
+        "--include-pins",
+        action="store_true",
+        help="With --clean, also close pinned snapshot windows and delete clean pinned files",
+    )
+    p_open.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="With --clean, report what would be closed/removed without making changes",
+    )
+    p_open.add_argument(
         "--app",
         default=None,
         help="Markdown viewer app name (defaults to AIPANE_MARKDOWN_APP or OS default opener)",
@@ -7269,14 +7696,30 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, ensure_ascii=False))
             return code
         elif args.subcmd == "open":
-            result, code = open_pane_session(
-                target=args.target,
-                mode=args.mode,
-                app=args.app,
-                output_dir=args.output_dir,
-                open_viewer=not args.no_open,
-                display=not args.no_display,
-            )
+            if args.clean:
+                if args.pin:
+                    raise ValueError("--clean cannot be combined with --pin")
+                if args.target:
+                    raise ValueError("--clean does not accept a pane target")
+                result, code = clean_reader_windows(
+                    app=args.app,
+                    output_dir=args.output_dir,
+                    include_pins=args.include_pins,
+                    dry_run=args.dry_run,
+                    display=not args.no_display,
+                )
+            else:
+                if args.include_pins or args.dry_run:
+                    raise ValueError("--include-pins and --dry-run require --clean")
+                result, code = open_pane_session(
+                    target=args.target,
+                    mode=args.mode,
+                    pinned=args.pin,
+                    app=args.app,
+                    output_dir=args.output_dir,
+                    open_viewer=not args.no_open,
+                    display=not args.no_display,
+                )
             print(json.dumps(result, ensure_ascii=False))
             return code
         elif args.subcmd == "preview":

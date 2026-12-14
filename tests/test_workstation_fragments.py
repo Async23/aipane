@@ -52,6 +52,7 @@ class GhosttyFragmentTests(unittest.TestCase):
         self.assertIn("keybind = super+alt+shift+y=text:\\x00Y", text)
         self.assertIn("keybind = super+alt+o=text:\\x00O", text)
         self.assertIn("keybind = super+alt+shift+o=text:\\x00R", text)
+        self.assertIn("keybind = super+alt+k=text:\\x00K", text)
         self.assertIn("keybind = super+alt+w=unbind", text)
         self.assertIn("keybind = super+alt+w=text:\\x00X", text)
         self.assertIn("keybind = cmd+t=text:\\x00c", text)
@@ -1288,8 +1289,8 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                 (r"M-S-L", r"resize-pane -R 2"),
                 (r"DoubleClick1Border", r"resize-pane -Z -t ="),
                 (r"DoubleClick1Status", r".*resize-pane -Z -t =.*"),
-                (r"MouseDown3Border", r"display-menu.*Copy Session Ref.*Copy Raw Session ID.*Open Last Reply.*Open Full Session"),
-                (r"M-MouseDown3Border", r"display-menu.*Copy Session Ref.*Copy Raw Session ID.*Open Last Reply.*Open Full Session"),
+                (r"MouseDown3Border", r"display-menu.*Copy Session Ref.*Copy Raw Session ID.*Open Last Reply.*Open Full Session.*Pin Last Reply.*Clean Reader Windows"),
+                (r"M-MouseDown3Border", r"display-menu.*Copy Session Ref.*Copy Raw Session ID.*Open Last Reply.*Open Full Session.*Pin Last Reply.*Clean Reader Windows"),
             ):
                 self.assertRegex(
                     root_keys,
@@ -3858,10 +3859,14 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                     "App's \"Name\" $HOME",
                 ]
 
-                # 1. prefix O (Cmd+Opt+O -> \x00O) and prefix R (Cmd+Opt+Shift+O -> \x00R)
-                #    cancel active close-pick / session-pick / sync-pick and pass exact
-                #    --mode and --app=<val> -- <pane_id> tokens.
-                for key_bytes, mode in ((b"\x00O", "last"), (b"\x00R", "session")):
+                # 1. prefix O (Cmd+Opt+O -> \x00O), prefix R (Cmd+Opt+Shift+O -> \x00R),
+                #    and prefix K (Cmd+Opt+K -> \x00K) cancel active overlays and pass exact
+                #    --mode / --pin / --app=<val> -- <pane_id> tokens.
+                for key_bytes, expected_args in (
+                    (b"\x00O", ["open", "--mode", "last"]),
+                    (b"\x00R", ["open", "--mode", "session"]),
+                    (b"\x00K", ["open", "--mode", "last", "--pin"]),
+                ):
                     for app_val in app_cases:
                         tmux("set-option", "-g", "@aipane-markdown-app", app_val)
                         tmux("set-environment", "-gh", f"AIPANE_CLOSE_PICK_{client_pid}", expected_close)
@@ -3883,7 +3888,7 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                                 },
                                 {
                                     "bin": "aipane-sessions",
-                                    "argv": ["open", "--mode", mode, f"--app={app_val}", "--", p1],
+                                    "argv": [*expected_args, f"--app={app_val}", "--", p1],
                                 },
                             ],
                         )
@@ -3901,7 +3906,7 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                             [
                                 {
                                     "bin": "aipane-sessions",
-                                    "argv": ["open", "--mode", mode, f"--app={app_val}", "--", p1],
+                                    "argv": [*expected_args, f"--app={app_val}", "--", p1],
                                 }
                             ],
                         )
@@ -3928,23 +3933,27 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                                 },
                                 {
                                     "bin": "aipane-sessions",
-                                    "argv": ["open", "--mode", mode, "--app=Typora", "--", p1],
+                                    "argv": [*expected_args, "--app=Typora", "--", p1],
                                 },
                             ],
                         )
                         tmux("set-environment", "-gu", env_name)
 
                 # 2. MouseDown3Border (button 2) and M-MouseDown3Border (button 10)
-                #    on inactive p2 open last reply ('o') / full session ('O') targeting p2
-                #    without stealing focus from p1, preserving exact --app=<val> quoting.
+                #    on inactive p2 open last reply ('o'), full session ('O'), pin last reply ('p'),
+                #    and clean reader windows ('C') without stealing focus from p1.
                 menu_cases = [
-                    (2, b"o", "last", ""),
-                    (2, b"O", "session", "Typora"),
-                    (2, b"o", "last", "-DashApp"),
-                    (10, b"o", "last", "Visual Studio Code"),
-                    (10, b"O", "session", "App's \"Name\" $HOME"),
+                    (2, b"o", ["open", "--mode", "last"], "", True),
+                    (2, b"O", ["open", "--mode", "session"], "Typora", True),
+                    (2, b"p", ["open", "--mode", "last", "--pin"], "Typora", True),
+                    (2, b"C", ["open", "--clean"], "Typora", False),
+                    (2, b"o", ["open", "--mode", "last"], "-DashApp", True),
+                    (10, b"o", ["open", "--mode", "last"], "Visual Studio Code", True),
+                    (10, b"O", ["open", "--mode", "session"], "App's \"Name\" $HOME", True),
+                    (10, b"p", ["open", "--mode", "last", "--pin"], "App's \"Name\" $HOME", True),
+                    (10, b"C", ["open", "--clean"], "App's \"Name\" $HOME", False),
                 ]
-                for button, menu_key, mode, app_val in menu_cases:
+                for button, menu_key, prefix_args, app_val, has_pane_target in menu_cases:
                     tmux("set-option", "-g", "@aipane-markdown-app", app_val)
                     clear_calls()
                     # Separate right-clicks so tmux does not treat them as DoubleClick3.
@@ -3959,12 +3968,17 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                         wait_until(lambda: len(read_calls()) >= 1),
                         f"border menu button={button} key={menu_key!r} app={app_val!r} did not invoke aipane-sessions: {read_calls()}",
                     )
+                    expected_argv = (
+                        [*prefix_args, f"--app={app_val}", "--", p2]
+                        if has_pane_target
+                        else [*prefix_args, f"--app={app_val}"]
+                    )
                     self.assertEqual(
                         read_calls(),
                         [
                             {
                                 "bin": "aipane-sessions",
-                                "argv": ["open", "--mode", mode, f"--app={app_val}", "--", p2],
+                                "argv": expected_argv,
                             }
                         ],
                     )
@@ -4479,8 +4493,10 @@ class DocsPointerTests(unittest.TestCase):
         self.assertIn("| `Cmd+Opt+Shift+Y` | in-place spatial multi-pane AI session copy pick", cheatsheet)
         self.assertIn("| `Cmd+Opt+O` | open current pane's last AI reply in a Markdown viewer", cheatsheet)
         self.assertIn("| `Cmd+Opt+Shift+O` | open current pane's full AI session in a Markdown viewer", cheatsheet)
+        self.assertIn("| `Cmd+Opt+K` | pin current pane's last AI reply to a separate writable snapshot", cheatsheet)
         self.assertIn("| `prefix O` / `Cmd+Opt+O` | open current pane's last AI reply in a Markdown viewer |", cheatsheet)
         self.assertIn("| `prefix R` / `Cmd+Opt+Shift+O` | open current pane's full AI session in a Markdown viewer |", cheatsheet)
+        self.assertIn("| `prefix K` / `Cmd+Opt+K` | pin current pane's last AI reply to a separate writable snapshot |", cheatsheet)
         self.assertIn("@aipane-markdown-app", cheatsheet)
         self.assertIn("| `Cmd+Opt+W` | in-place spatial multi-pane close pick", cheatsheet)
         self.assertIn("| `Cmd+I` | centered popup rename window |", cheatsheet)

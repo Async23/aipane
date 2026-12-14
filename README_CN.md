@@ -185,7 +185,7 @@ ai cc                                     # 重复的键会启动重复的工具
 
 | 部分 | 作用 |
 |---|---|
-| Ghostty Cmd 桥 | `Cmd+S` prefix；单次 `Cmd+T/W/D/[]/…`；`Cmd+I` 中央弹窗重命名；`Cmd+Opt+P` 打开交互式会话与窗格拾取器；`Cmd+Opt+Y` 复制当前窗格 AI 会话引用（`<agent>:<id>`）；`Cmd+Opt+Shift+Y` 进入本窗原地多格会话复制选格；`Cmd+Opt+O` / `Cmd+Opt+Shift+O` 用 Markdown 阅读器打开最后一条回复 / 完整会话；`Cmd+Opt+W` 进入本窗原地多格关闭选格 |
+| Ghostty Cmd 桥 | `Cmd+S` prefix；单次 `Cmd+T/W/D/[]/…`；`Cmd+I` 中央弹窗重命名；`Cmd+Opt+P` 打开交互式会话与窗格拾取器；`Cmd+Opt+Y` 复制当前窗格 AI 会话引用（`<agent>:<id>`）；`Cmd+Opt+Shift+Y` 进入本窗原地多格会话复制选格；`Cmd+Opt+O` / `Cmd+Opt+Shift+O` / `Cmd+Opt+K` 在固定 Markdown 阅读槽打开最后一条回复 / 完整会话，或另存为独立钉住快照；`Cmd+Opt+W` 进入本窗原地多格关闭选格 |
 | Shift+Enter | tmux 里给 Codex 等稳定换行（→ Ctrl+J） |
 | tmux workstation | 数字连按跳窗、zoom 保持导航、pane 级子集广播与无弹窗数字直选、pane 顶栏、256 色表（`prefix P`）、vi 复制 |
 | window-wrap | 状态栏窗口标签最多 3 行换行，带下标 Agent 计数与活动脉冲 |
