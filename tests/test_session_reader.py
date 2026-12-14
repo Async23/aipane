@@ -1833,7 +1833,7 @@ class SessionReaderTest(unittest.TestCase):
         toast_spy.assert_called_once()
         self.assertIn("Failed to write Markdown", toast_spy.call_args.args[0])
 
-    def test_live_slot_reuse_readonly_and_pin_isolation(self) -> None:
+    def test_live_slot_reuse_writable_and_pin_isolation(self) -> None:
         sid_a = "aaaa1111-1111-4aaa-8aaa-aaaaaaaa1111"
         path_a = self.home / ".claude" / "projects" / "-tmp-proj" / f"{sid_a}.jsonl"
         write_jsonl(
@@ -1853,21 +1853,21 @@ class SessionReaderTest(unittest.TestCase):
             active_path=str(path_a),
         )
 
-        # 1. Default open writes fixed read-only live slot aipane-last.md (0o444)
+        # 1. Default open writes fixed writable live slot aipane-last.md (0o644)
         res_a1, code = self._run_open(pane_a, mode="last")
         self.assertEqual(code, 0)
         self.assertFalse(res_a1["pinned"])
         slot_last = Path(res_a1["path"])
         self.assertEqual(slot_last, self.out_dir.resolve() / "aipane-last.md")
-        self.assertEqual(slot_last.stat().st_mode & 0o222, 0)
+        self.assertNotEqual(slot_last.stat().st_mode & 0o200, 0)
         self.assertIn("First reply A.", slot_last.read_text(encoding="utf-8"))
 
-        # Re-enforcing read-only mode even if content is identical
-        os.chmod(slot_last, 0o644)
+        # Auto-heals a leftover 0o444 live slot back to writable even if content is identical
+        os.chmod(slot_last, 0o444)
         res_a1_again, code = self._run_open(pane_a, mode="last")
         self.assertEqual(code, 0)
         self.assertEqual(Path(res_a1_again["path"]), slot_last)
-        self.assertEqual(slot_last.stat().st_mode & 0o222, 0)
+        self.assertNotEqual(slot_last.stat().st_mode & 0o200, 0)
 
         # 2. Same session new turn + completely different session reuse exact same aipane-last.md
         write_jsonl(
@@ -1888,7 +1888,7 @@ class SessionReaderTest(unittest.TestCase):
         res_a2, code = self._run_open(pane_a, mode="last")
         self.assertEqual(code, 0)
         self.assertEqual(Path(res_a2["path"]), slot_last)
-        self.assertEqual(slot_last.stat().st_mode & 0o222, 0)
+        self.assertNotEqual(slot_last.stat().st_mode & 0o200, 0)
         self.assertIn("Second reply A.", slot_last.read_text(encoding="utf-8"))
 
         sid_b = "bbbb2222-2222-4bbb-8bbb-bbbbbbbb2222"
@@ -1915,12 +1915,12 @@ class SessionReaderTest(unittest.TestCase):
         self.assertIn("Reply from session B.", slot_last.read_text(encoding="utf-8"))
         self.assertEqual([p.name for p in self.out_dir.glob("*.md")], ["aipane-last.md"])
 
-        # 3. Full session uses separate fixed read-only live slot aipane-session.md
+        # 3. Full session uses separate fixed writable live slot aipane-session.md
         res_sess, code = self._run_open(pane_b, mode="session")
         self.assertEqual(code, 0)
         slot_sess = Path(res_sess["path"])
         self.assertEqual(slot_sess, self.out_dir.resolve() / "aipane-session.md")
-        self.assertEqual(slot_sess.stat().st_mode & 0o222, 0)
+        self.assertNotEqual(slot_sess.stat().st_mode & 0o200, 0)
 
         # 4. --pin writes a writable (0o644) hashed snapshot under pins/ with dedup & prune immunity
         with (
@@ -1992,7 +1992,6 @@ class SessionReaderTest(unittest.TestCase):
         # Build test files inside and outside out_dir
         live_last = out_dir / "aipane-last.md"
         live_last.write_text("live", encoding="utf-8")
-        os.chmod(live_last, 0o444)
 
         legacy_clean = out_dir / "agy-11111111-last-aaaaaaaa.md"
         legacy_clean.write_text("legacy clean", encoding="utf-8")

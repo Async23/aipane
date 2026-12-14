@@ -2687,8 +2687,7 @@ _READER_LIVE_SLOT_NAMES: dict[str, str] = {
 }
 _READER_LIVE_SLOT_SET = frozenset(_READER_LIVE_SLOT_NAMES.values())
 _READER_PINS_SUBDIR = "pins"
-_READER_LIVE_FILE_MODE = 0o444
-_READER_PIN_FILE_MODE = 0o644
+_READER_FILE_MODE = 0o644
 
 
 def _join_text_blocks(parts: Sequence[str], *, strip: bool = True) -> str:
@@ -5678,11 +5677,9 @@ def _write_reader_markdown(
         target_dir = out_dir / _READER_PINS_SUBDIR
         digest8 = hashlib.sha256(md_bytes).hexdigest()[:8]
         filename = f"{_safe_agent_filename(agent_tag)}-{_short_sid_filename(session_id)}-{mode}-{digest8}.md"
-        file_mode = _READER_PIN_FILE_MODE
     else:
         target_dir = out_dir
         filename = _READER_LIVE_SLOT_NAMES[mode]
-        file_mode = _READER_LIVE_FILE_MODE
 
     target_dir.mkdir(parents=True, exist_ok=True)
     md_path = target_dir / filename
@@ -5691,12 +5688,7 @@ def _write_reader_markdown(
     if md_path.is_file() and not md_path.is_symlink():
         try:
             st = md_path.stat()
-            mode_matches = (
-                (st.st_mode & 0o222) == 0
-                if not pinned
-                else (st.st_mode & 0o200) != 0
-            )
-            if mode_matches and md_path.read_bytes() == md_bytes:
+            if (st.st_mode & 0o200) != 0 and md_path.read_bytes() == md_bytes:
                 needs_write = False
         except OSError:
             needs_write = True
@@ -5705,7 +5697,7 @@ def _write_reader_markdown(
         tmp_path = target_dir / f".tmp-{filename}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
         try:
             tmp_path.write_bytes(md_bytes)
-            os.chmod(tmp_path, file_mode)
+            os.chmod(tmp_path, _READER_FILE_MODE)
             os.replace(tmp_path, md_path)
         except Exception:
             tmp_path.unlink(missing_ok=True)

@@ -176,15 +176,14 @@ customize idle border colours via `@aipane-pane-border-idle` and
 ### Open AI replies in a Markdown viewer
 
 Use `Cmd+Opt+O` (`prefix O`) to export the active pane's latest AI assistant
-reply to a fixed read-only live slot (`aipane-last.md`) and open or refresh it
-in an external viewer, or `Cmd+Opt+Shift+O` (`prefix R`) to open or refresh the
-full session conversation (`aipane-session.md`). Reusing one read-only slot per
-mode prevents reader windows from piling up across turns and panes while
-keeping accidental keystrokes from triggering reload conflicts.
+reply to a fixed live slot (`aipane-last.md`) and open or refresh it in an
+external viewer, or `Cmd+Opt+Shift+O` (`prefix R`) to open or refresh the full
+session conversation (`aipane-session.md`). Reusing one fixed slot per mode
+prevents reader windows from piling up across turns and panes.
 
 When you want to keep a reply for side-by-side comparison or annotation, press
 `Cmd+Opt+K` (`prefix K`)—or choose **Pin Last Reply** (`p`) from the pane top
-bar right-click menu—to save a separate writable snapshot under `pins/`.
+bar right-click menu—to save an independent snapshot under `pins/`.
 To close clean managed reader windows in the configured viewer app on macOS
 (skipping edited windows, untitled drafts, unrelated files, and `pins/` unless
 `--include-pins` is passed) and prune orphaned legacy cache files, choose
