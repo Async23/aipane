@@ -1,9 +1,22 @@
 """Single-file session projection for append-only local transcripts.
 
-Phase 1 implements Antigravity (agy) rewind projection by combining a
-monotonic-stack replay of ``transcript_full.jsonl`` with a conservative,
-WAL-aware read-only upper-bound check against the sibling SQLite database
-``conversations/<raw_sid>.db``.
+Implements read-only effective-timeline projection for single-file append-only
+agents that record rewind/undo/branch history inside one JSONL stream:
+- Antigravity (``antigravity``): monotonic-stack replay of
+  ``transcript_full.jsonl`` combined with a WAL-aware read-only upper-bound
+  check against ``conversations/<raw_sid>.db``.
+- Grok (``grok``): turn-stack replay of ``updates.jsonl`` honoring
+  ``rewind_marker``, ``_meta.promptIndex``, ``_meta.hostTurn``, and
+  ``compaction_checkpoint``.
+- Kimi Code (``kimi``): two-layer replay of ``wire.jsonl`` combining the newer
+  ``agent.switched`` branch tree (with orphaned ``turn.prompt`` cleanup and
+  paired ``legacyUndoLine`` deduplication) and legacy ``context.undo(count)``.
+- Pi (``pi``): parent-chain reconstruction of v2/v3 session JSONL from the
+  trailing ``id`` leaf back through ``parentId``.
+- Claude Code (``claude``): parent-chain reconstruction from the trailing main
+  leaf through ``parentUuid`` / ``logicalParentUuid`` (bridging
+  ``compact_boundary``) with fixed-point preservation of parallel ``tool_use``
+  / ``tool_result`` siblings and safe broken-chain degradation.
 
 Design invariants:
 - Zero external dependencies (Python 3.9+ stdlib only).
@@ -26,20 +39,34 @@ import re
 import sqlite3
 import stat
 import time
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
 __all__ = [
+    "INTRA_FILE_PROJECTION_AGENTS",
     "AgyDbBoundary",
     "LineProjection",
     "coalesce_line_ranges",
     "query_agy_db_boundary",
     "project_agy_transcript",
+    "project_grok_updates",
+    "project_kimi_wire",
+    "project_pi_session",
+    "project_claude_session",
     "project_source_file",
 ]
+
+INTRA_FILE_PROJECTION_AGENTS: frozenset[str] = frozenset(
+    {"antigravity", "grok", "kimi", "pi", "claude"}
+)
 
 _SAFE_SID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _IDE_ROOT_NAMES = frozenset({"antigravity", "antigravity-ide"})
 _AGY_AGENT_NAMES = frozenset({"antigravity", "agy", "antigravity-cli", "antigravity-ide"})
+_GROK_AGENT_NAMES = frozenset({"grok"})
+_KIMI_AGENT_NAMES = frozenset({"kimi", "kimi-code"})
+_PI_AGENT_NAMES = frozenset({"pi", "pi-agent", "pi_agent"})
+_CLAUDE_AGENT_NAMES = frozenset({"claude", "claude-code", "claude_code"})
+_CLAUDE_MAIN_RECORD_TYPES = frozenset({"user", "assistant", "system", "attachment"})
 
 _DB_STEP_TYPE_TO_TRANSCRIPT_TYPE: dict[int, str] = {
     14: "USER_INPUT",
@@ -738,6 +765,1021 @@ def project_agy_transcript(
     )
 
 
+def _passthrough_projection(
+    *,
+    verification: str = "verified",
+    warnings: list[str] | None = None,
+    degraded_notice: str | None = None,
+) -> LineProjection:
+    return _build_projection(
+        effective_lines=None,
+        superseded_lines=frozenset(),
+        unknown_lines=frozenset(),
+        verification=verification,
+        warnings=warnings or [],
+        degraded_notice=degraded_notice,
+        max_effective_step=None,
+        db_status=None,
+    )
+
+
+def _is_nonneg_int(value: Any) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _is_pos_int(value: Any) -> bool:
+    return type(value) is int and value > 0
+
+
+def project_grok_updates(path: Path) -> LineProjection:
+    """Compute the effective 1-based line projection for a Grok ``updates.jsonl``."""
+    tpath = Path(path)
+    raw_lines: list[tuple[int, bytes]] = []
+    has_rewind_hint = False
+    try:
+        with tpath.open("rb") as fh:
+            for line_no, raw in enumerate(fh, 1):
+                if not has_rewind_hint and b"rewind_marker" in raw:
+                    has_rewind_hint = True
+                raw_lines.append((line_no, raw))
+    except OSError as exc:
+        return _passthrough_projection(
+            verification="unverified",
+            warnings=[f"grok_updates_unreadable:{type(exc).__name__}"],
+            degraded_notice="Unverified Grok updates (file unreadable)",
+        )
+
+    if not has_rewind_hint:
+        return _passthrough_projection()
+
+    parsed: list[tuple[int, dict[str, Any] | None]] = []
+    has_real_rewind = False
+    for line_no, raw in raw_lines:
+        line = raw.decode("utf-8", errors="replace").strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except (ValueError, TypeError):
+            parsed.append((line_no, None))
+            continue
+        if isinstance(rec, dict):
+            params = rec.get("params")
+            upd = params.get("update") if isinstance(params, dict) else None
+            if isinstance(upd, dict) and upd.get("sessionUpdate") == "rewind_marker":
+                has_real_rewind = True
+            parsed.append((line_no, rec))
+        else:
+            parsed.append((line_no, None))
+
+    if not has_real_rewind:
+        return _passthrough_projection()
+
+    # Each turn is [prompt_index: int, lines: list[int]].
+    preamble: list[int] = []
+    turns: list[tuple[int, list[int]]] = []
+    superseded: set[int] = set()
+    control_lines: set[int] = set()
+    seen_prompt_index = False
+    in_unmarked_user_run = False
+    next_unmarked_idx = 0
+
+    for line_no, rec in parsed:
+        if rec is None:
+            in_unmarked_user_run = False
+            if turns:
+                turns[-1][1].append(line_no)
+            else:
+                preamble.append(line_no)
+            continue
+
+        method = rec.get("method")
+        is_xai = method == "_x.ai/session/update"
+        params = rec.get("params")
+        upd = params.get("update") if isinstance(params, dict) else None
+        if not isinstance(upd, dict):
+            in_unmarked_user_run = False
+            if turns:
+                turns[-1][1].append(line_no)
+            else:
+                preamble.append(line_no)
+            continue
+
+        su = upd.get("sessionUpdate")
+        if su == "rewind_marker":
+            control_lines.add(line_no)
+            in_unmarked_user_run = False
+            target = upd.get("target_prompt_index")
+            if target is None:
+                target = upd.get("targetPromptIndex")
+            if _is_nonneg_int(target):
+                while turns and turns[-1][0] >= target:
+                    _, popped_lines = turns.pop()
+                    superseded.update(popped_lines)
+                if not seen_prompt_index:
+                    next_unmarked_idx = min(next_unmarked_idx, target)
+            continue
+
+        if su == "compaction_checkpoint":
+            in_unmarked_user_run = False
+            cp_idx = upd.get("prompt_index_at_compaction")
+            if cp_idx is None:
+                cp_idx = upd.get("promptIndexAtCompaction")
+            if _is_nonneg_int(cp_idx) and not seen_prompt_index:
+                next_unmarked_idx = max(next_unmarked_idx, cp_idx)
+            if turns:
+                turns[-1][1].append(line_no)
+            else:
+                preamble.append(line_no)
+            continue
+
+        meta = upd.get("_meta")
+        meta_dict = meta if isinstance(meta, dict) else {}
+        is_host_turn = meta_dict.get("hostTurn") is True
+
+        if not is_xai and not is_host_turn and su == "user_message_chunk":
+            pi = meta_dict.get("promptIndex")
+            if _is_nonneg_int(pi):
+                seen_prompt_index = True
+                in_unmarked_user_run = False
+                if turns and turns[-1][0] == pi:
+                    # Multi-chunk prompt with same promptIndex (e.g. text +
+                    # image_compressed + image, or quick double send).
+                    turns[-1][1].append(line_no)
+                else:
+                    turns.append((pi, [line_no]))
+            elif not seen_prompt_index:
+                if not in_unmarked_user_run:
+                    turns.append((next_unmarked_idx, [line_no]))
+                    next_unmarked_idx += 1
+                    in_unmarked_user_run = True
+                else:
+                    turns[-1][1].append(line_no)
+            else:
+                # Mid-turn unmarked phantom after promptIndex markers: attach
+                # to the active turn without opening a new counted turn.
+                if turns:
+                    turns[-1][1].append(line_no)
+                else:
+                    preamble.append(line_no)
+            continue
+
+        in_unmarked_user_run = False
+        if turns:
+            turns[-1][1].append(line_no)
+        else:
+            preamble.append(line_no)
+
+    superseded.difference_update(control_lines)
+    if not superseded:
+        return _passthrough_projection()
+
+    effective: set[int] = set(preamble) | control_lines
+    for _, tlines in turns:
+        effective.update(tlines)
+    effective.difference_update(superseded)
+
+    return _build_projection(
+        effective_lines=frozenset(effective),
+        superseded_lines=frozenset(superseded),
+        unknown_lines=frozenset(),
+        verification="verified",
+        warnings=[],
+        degraded_notice=None,
+        max_effective_step=None,
+        db_status=None,
+    )
+
+
+def _kimi_extract_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif (
+                isinstance(item, dict)
+                and item.get("type") == "text"
+                and isinstance(item.get("text"), str)
+            ):
+                parts.append(item["text"])
+        return "\n".join(parts).strip()
+    if isinstance(content, dict) and isinstance(content.get("text"), str):
+        return content["text"].strip()
+    return ""
+
+
+def _kimi_is_undo_anchor(msg: dict[str, Any]) -> bool:
+    """Match Kimi ``conversationTime.ts:isUndoAnchor``."""
+    if msg.get("role") != "user":
+        return False
+    origin = msg.get("origin")
+    if origin is None:
+        return True
+    if not isinstance(origin, dict):
+        return False
+    kind = origin.get("kind")
+    if kind is None or kind == "user":
+        return True
+    if (
+        kind in ("skill_activation", "plugin_command")
+        and origin.get("trigger") == "user-slash"
+    ):
+        return True
+    return False
+
+
+def _kimi_is_branch_switch(rec: dict[str, Any]) -> bool:
+    if rec.get("type") != "agent.switched":
+        return False
+    if rec.get("reason") == "undo":
+        return True
+    base = rec.get("base")
+    return isinstance(base, dict) and _is_nonneg_int(base.get("line"))
+
+
+@dataclass
+class _KimiBranchSeg:
+    branch: str
+    seg_start: int
+    seg_end: int
+    base_branch: str | None
+    base_line: int | None
+    switch_line: int | None
+
+
+@dataclass
+class _KimiTranscriptEntry:
+    lines: list[int]
+    prompt_lines: list[int]
+    is_anchor: bool = False
+    is_injection: bool = False
+    owner_prompt_id: str | None = None
+    is_compaction: bool = False
+    msg_id: str | None = None
+
+
+def project_kimi_wire(path: Path) -> LineProjection:
+    """Compute the effective 1-based line projection for a Kimi Code ``wire.jsonl``."""
+    tpath = Path(path)
+    raw_lines: list[tuple[int, bytes]] = []
+    has_hint = False
+    try:
+        with tpath.open("rb") as fh:
+            for line_no, raw in enumerate(fh, 1):
+                if not has_hint and (b"agent.switched" in raw or b"context.undo" in raw):
+                    has_hint = True
+                raw_lines.append((line_no, raw))
+    except OSError as exc:
+        return _passthrough_projection(
+            verification="unverified",
+            warnings=[f"kimi_wire_unreadable:{type(exc).__name__}"],
+            degraded_notice="Unverified Kimi wire log (file unreadable)",
+        )
+
+    if not has_hint:
+        return _passthrough_projection()
+
+    records: list[tuple[int, dict[str, Any] | None]] = []
+    has_switch = False
+    has_undo = False
+    for line_no, raw in raw_lines:
+        line = raw.decode("utf-8", errors="replace").strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except (ValueError, TypeError):
+            records.append((line_no, None))
+            continue
+        if isinstance(rec, dict):
+            rtype = rec.get("type")
+            if _kimi_is_branch_switch(rec):
+                has_switch = True
+            elif rtype == "context.undo":
+                has_undo = True
+            records.append((line_no, rec))
+        else:
+            records.append((line_no, None))
+
+    if not has_switch and not has_undo:
+        return _passthrough_projection()
+
+    all_nonempty = {ln for ln, _ in records}
+    max_line_no = raw_lines[-1][0] if raw_lines else 0
+    control_lines: set[int] = set()
+    paired_legacy_undo_lines: set[int] = set()
+
+    # Layer 1: branch tree driven by ``agent.switched``.
+    segments: list[_KimiBranchSeg] = [
+        _KimiBranchSeg(
+            branch="main",
+            seg_start=1,
+            seg_end=max_line_no,
+            base_branch=None,
+            base_line=None,
+            switch_line=None,
+        )
+    ]
+    for line_no, rec in records:
+        if rec is None:
+            continue
+        rtype = rec.get("type")
+        if rtype in ("agent.switched", "context.undo", "context.undone"):
+            control_lines.add(line_no)
+        if _kimi_is_branch_switch(rec):
+            segments[-1].seg_end = line_no - 1
+            branch_val = rec.get("branch")
+            branch_name = (
+                branch_val
+                if isinstance(branch_val, str) and branch_val
+                else f"__anon_{line_no}"
+            )
+            base = rec.get("base")
+            base_branch: str | None = None
+            base_line: int | None = None
+            if isinstance(base, dict):
+                raw_bb = base.get("branch")
+                if isinstance(raw_bb, str) and raw_bb:
+                    base_branch = raw_bb
+                raw_bl = base.get("line")
+                if _is_nonneg_int(raw_bl):
+                    base_line = raw_bl
+            legacy_line = rec.get("legacyUndoLine")
+            if _is_pos_int(legacy_line):
+                paired_legacy_undo_lines.add(legacy_line)
+            segments.append(
+                _KimiBranchSeg(
+                    branch=branch_name,
+                    seg_start=line_no + 1,
+                    seg_end=max_line_no,
+                    base_branch=base_branch,
+                    base_line=base_line,
+                    switch_line=line_no,
+                )
+            )
+    segments[-1].seg_end = max_line_no
+
+    active_branch_lines: set[int] = set()
+    branch_excluded_lines: set[int] = set()
+    kept_ranges: list[tuple[int, int]] = []
+
+    if has_switch:
+        by_branch: dict[str, list[int]] = {}
+        for idx, seg in enumerate(segments):
+            by_branch.setdefault(seg.branch, []).append(idx)
+
+        visited_segs: set[int] = set()
+        cur_idx = len(segments) - 1
+        cur_limit = segments[cur_idx].seg_end
+        broken_branch = False
+
+        while True:
+            if cur_idx in visited_segs:
+                broken_branch = True
+                break
+            visited_segs.add(cur_idx)
+            seg = segments[cur_idx]
+            hi = min(seg.seg_end, cur_limit)
+            if hi >= seg.seg_start:
+                kept_ranges.append((seg.seg_start, hi))
+            if seg.base_branch is None:
+                if seg.switch_line is not None:
+                    # A switched branch without a valid base reference is incomplete.
+                    broken_branch = True
+                break
+            if seg.base_line is None or seg.base_branch not in by_branch:
+                broken_branch = True
+                break
+            candidates = by_branch[seg.base_branch]
+            chosen: int | None = None
+            for cand_idx in reversed(candidates):
+                cand = segments[cand_idx]
+                if cand.seg_start <= seg.base_line <= cand.seg_end:
+                    chosen = cand_idx
+                    break
+            if chosen is None:
+                if seg.base_line < segments[candidates[0]].seg_start:
+                    chosen = candidates[0]
+                else:
+                    broken_branch = True
+                    break
+            cur_idx = chosen
+            cur_limit = seg.base_line
+
+        if broken_branch:
+            return _passthrough_projection(
+                verification="partial",
+                warnings=["kimi_broken_branch_chain"],
+                degraded_notice=(
+                    "Partial verification (Kimi branch chain broken; keeping all lines)"
+                ),
+            )
+
+        def _in_kept(ln: int) -> bool:
+            for lo, hi in kept_ranges:
+                if lo <= ln <= hi:
+                    return True
+            return False
+
+        for ln in all_nonempty:
+            if ln in control_lines:
+                continue
+            if _in_kept(ln):
+                active_branch_lines.add(ln)
+            else:
+                branch_excluded_lines.add(ln)
+
+        # Clear orphaned ``turn.prompt`` rows left inside ``[seg_start .. base.line]``
+        # whose matching ``context.append_message`` fell outside the active chain.
+        excluded_msg_ids: set[str] = set()
+        active_msg_ids: set[str] = set()
+        for ln, rec in records:
+            if rec is None or rec.get("type") != "context.append_message":
+                continue
+            msg = rec.get("message")
+            mid = msg.get("id") if isinstance(msg, dict) else None
+            if isinstance(mid, str) and mid:
+                if ln in branch_excluded_lines:
+                    excluded_msg_ids.add(mid)
+                elif ln in active_branch_lines:
+                    active_msg_ids.add(mid)
+
+        for ln, rec in records:
+            if rec is None or ln not in active_branch_lines:
+                continue
+            if rec.get("type") == "turn.prompt":
+                pid = rec.get("promptId")
+                if (
+                    isinstance(pid, str)
+                    and pid
+                    and pid in excluded_msg_ids
+                    and pid not in active_msg_ids
+                ):
+                    active_branch_lines.remove(ln)
+                    branch_excluded_lines.add(ln)
+    else:
+        active_branch_lines = all_nonempty - control_lines
+
+        def _in_kept(ln: int) -> bool:
+            return True
+
+    # Layer 2: sequential replay of unpaired ``context.undo(count)`` on the active chain.
+    transcript: list[_KimiTranscriptEntry] = []
+    clear_floor = 0
+    open_steps: dict[str, _KimiTranscriptEntry] = {}
+    pending_tool_results: set[str] = set()
+    deferred: list[_KimiTranscriptEntry] = []
+    last_open_step_uuid: str | None = None
+    pending_turn_prompt: tuple[int, str | None, str] | None = None
+    undo_superseded: set[int] = set()
+
+    def _reset_open_state() -> None:
+        nonlocal last_open_step_uuid, pending_turn_prompt
+        open_steps.clear()
+        pending_tool_results.clear()
+        deferred.clear()
+        last_open_step_uuid = None
+        pending_turn_prompt = None
+
+    def _flush_deferred() -> None:
+        if not pending_tool_results and deferred:
+            transcript.extend(deferred)
+            deferred.clear()
+
+    for ln, rec in records:
+        if rec is None or ln in branch_excluded_lines:
+            continue
+        rtype = rec.get("type")
+        if rtype == "turn.prompt":
+            raw_pid = rec.get("promptId")
+            pid = raw_pid if isinstance(raw_pid, str) and raw_pid else None
+            pending_turn_prompt = (ln, pid, _kimi_extract_text(rec.get("input")))
+            continue
+
+        if rtype == "context.append_message":
+            msg = rec.get("message")
+            if not isinstance(msg, dict):
+                continue
+            origin = msg.get("origin")
+            okind = origin.get("kind") if isinstance(origin, dict) else None
+            is_inj = okind == "injection"
+            raw_owner = origin.get("ownerPromptId") if is_inj and isinstance(origin, dict) else None
+            owner_pid = raw_owner if isinstance(raw_owner, str) and raw_owner else None
+            is_comp = okind == "compaction_summary"
+            anchor = _kimi_is_undo_anchor(msg)
+            raw_mid = msg.get("id")
+            mid = raw_mid if isinstance(raw_mid, str) and raw_mid else None
+
+            prompt_lines: list[int] = []
+            if anchor and pending_turn_prompt is not None:
+                pln, ppid, ptxt = pending_turn_prompt
+                if ppid is not None and mid is not None:
+                    matched = ppid == mid
+                elif ppid is None:
+                    matched = ptxt == _kimi_extract_text(msg.get("content")) or (
+                        okind in ("skill_activation", "plugin_command")
+                        and isinstance(origin, dict)
+                        and origin.get("trigger") == "user-slash"
+                    )
+                else:
+                    matched = False
+                if matched:
+                    prompt_lines.append(pln)
+                pending_turn_prompt = None
+            elif not is_inj:
+                pending_turn_prompt = None
+
+            entry = _KimiTranscriptEntry(
+                lines=[ln],
+                prompt_lines=prompt_lines,
+                is_anchor=anchor,
+                is_injection=is_inj,
+                owner_prompt_id=owner_pid,
+                is_compaction=is_comp,
+                msg_id=mid,
+            )
+            if pending_tool_results:
+                deferred.append(entry)
+            else:
+                transcript.append(entry)
+            continue
+
+        if rtype == "context.append_loop_event":
+            ev = rec.get("event")
+            if not isinstance(ev, dict):
+                continue
+            et = ev.get("type")
+            if et == "step.begin":
+                pending_turn_prompt = None
+                if pending_tool_results:
+                    pending_tool_results.clear()
+                    _flush_deferred()
+                raw_uid = ev.get("uuid")
+                uid = raw_uid if isinstance(raw_uid, str) and raw_uid else None
+                entry = _KimiTranscriptEntry(lines=[ln], prompt_lines=[])
+                transcript.append(entry)
+                if uid is not None:
+                    open_steps[uid] = entry
+                    last_open_step_uuid = uid
+            elif et == "step.end":
+                raw_uid = ev.get("uuid")
+                uid = raw_uid if isinstance(raw_uid, str) and raw_uid else None
+                if uid is not None and uid in open_steps:
+                    open_steps[uid].lines.append(ln)
+                    del open_steps[uid]
+                if last_open_step_uuid == uid:
+                    last_open_step_uuid = None
+                _flush_deferred()
+            elif et in ("content.part", "tool.call"):
+                raw_suid = ev.get("stepUuid")
+                suid = raw_suid if isinstance(raw_suid, str) and raw_suid else None
+                target = open_steps.get(suid) if suid is not None else None
+                if target is None and last_open_step_uuid is not None:
+                    target = open_steps.get(last_open_step_uuid)
+                if target is not None:
+                    target.lines.append(ln)
+                else:
+                    transcript.append(_KimiTranscriptEntry(lines=[ln], prompt_lines=[]))
+                if et == "tool.call":
+                    tcid = ev.get("toolCallId")
+                    if isinstance(tcid, str) and tcid:
+                        pending_tool_results.add(tcid)
+            elif et == "tool.result":
+                transcript.append(_KimiTranscriptEntry(lines=[ln], prompt_lines=[]))
+                tcid = ev.get("toolCallId")
+                if isinstance(tcid, str) and tcid:
+                    pending_tool_results.discard(tcid)
+                _flush_deferred()
+            else:
+                raw_suid = ev.get("stepUuid")
+                suid = raw_suid if isinstance(raw_suid, str) and raw_suid else None
+                target = open_steps.get(suid) if suid is not None else (
+                    open_steps.get(last_open_step_uuid)
+                    if last_open_step_uuid is not None
+                    else None
+                )
+                if target is not None:
+                    target.lines.append(ln)
+            continue
+
+        if rtype == "context.apply_compaction":
+            transcript.append(
+                _KimiTranscriptEntry(lines=[ln], prompt_lines=[], is_compaction=True)
+            )
+            _reset_open_state()
+            continue
+
+        if rtype == "context.clear":
+            clear_floor = len(transcript)
+            _reset_open_state()
+            continue
+
+        if rtype == "context.undo":
+            if ln in paired_legacy_undo_lines:
+                continue
+            if has_switch and not _in_kept(ln):
+                continue
+            count = rec.get("count")
+            if not _is_pos_int(count):
+                continue
+            removed_anchors = 0
+            idx = len(transcript) - 1
+            while idx >= clear_floor:
+                ent = transcript[idx]
+                if ent.is_injection:
+                    idx -= 1
+                    continue
+                if ent.is_compaction:
+                    break
+                transcript.pop(idx)
+                undo_superseded.update(ent.lines)
+                undo_superseded.update(ent.prompt_lines)
+                if ent.is_anchor:
+                    while (
+                        idx > clear_floor
+                        and transcript[idx - 1].is_injection
+                        and transcript[idx - 1].owner_prompt_id is not None
+                        and ent.msg_id is not None
+                        and transcript[idx - 1].owner_prompt_id == ent.msg_id
+                    ):
+                        inj = transcript.pop(idx - 1)
+                        undo_superseded.update(inj.lines)
+                        idx -= 1
+                    removed_anchors += 1
+                    if removed_anchors >= count:
+                        break
+                idx -= 1
+            _reset_open_state()
+
+    superseded = (branch_excluded_lines | undo_superseded) - control_lines
+    if not superseded:
+        return _passthrough_projection()
+
+    effective = all_nonempty - superseded
+    return _build_projection(
+        effective_lines=frozenset(effective),
+        superseded_lines=frozenset(superseded),
+        unknown_lines=frozenset(),
+        verification="verified",
+        warnings=[],
+        degraded_notice=None,
+        max_effective_step=None,
+        db_status=None,
+    )
+
+
+def project_pi_session(path: Path) -> LineProjection:
+    """Compute the effective 1-based line projection for a Pi session ``.jsonl``."""
+    tpath = Path(path)
+    header_lines: set[int] = set()
+    non_id_lines: set[int] = set()
+    by_id: dict[str, tuple[int, str | None, bool]] = {}
+    id_entries: list[tuple[int, str]] = []
+
+    try:
+        with tpath.open("rb") as fh:
+            for line_no, raw in enumerate(fh, 1):
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except (ValueError, TypeError):
+                    non_id_lines.add(line_no)
+                    continue
+                if not isinstance(rec, dict):
+                    non_id_lines.add(line_no)
+                    continue
+                if rec.get("type") == "session":
+                    header_lines.add(line_no)
+                    continue
+                eid = rec.get("id")
+                if isinstance(eid, str) and eid:
+                    raw_parent = rec.get("parentId")
+                    if raw_parent is None or raw_parent == "":
+                        parent_id: str | None = None
+                        invalid_parent = False
+                    elif isinstance(raw_parent, str):
+                        parent_id = raw_parent
+                        invalid_parent = False
+                    else:
+                        parent_id = None
+                        invalid_parent = True
+                    by_id[eid] = (line_no, parent_id, invalid_parent)
+                    id_entries.append((line_no, eid))
+                else:
+                    non_id_lines.add(line_no)
+    except OSError as exc:
+        return _passthrough_projection(
+            verification="unverified",
+            warnings=[f"pi_session_unreadable:{type(exc).__name__}"],
+            degraded_notice="Unverified Pi session (file unreadable)",
+        )
+
+    # Legacy v1 format without entry ids: passthrough.
+    if not id_entries:
+        return _passthrough_projection()
+
+    leaf_id = id_entries[-1][1]
+    active_ids: set[str] = set()
+    active_id_lines: set[int] = set()
+    cur: str | None = leaf_id
+
+    while cur is not None:
+        if cur in active_ids or cur not in by_id:
+            return _passthrough_projection(
+                verification="partial",
+                warnings=["pi_broken_parent_chain"],
+                degraded_notice=(
+                    "Partial verification (Pi parentId chain broken; keeping all lines)"
+                ),
+            )
+        ln, parent_id, invalid_parent = by_id[cur]
+        if invalid_parent:
+            return _passthrough_projection(
+                verification="partial",
+                warnings=["pi_broken_parent_chain"],
+                degraded_notice=(
+                    "Partial verification (Pi parentId invalid; keeping all lines)"
+                ),
+            )
+        active_ids.add(cur)
+        active_id_lines.add(ln)
+        cur = parent_id
+
+    all_id_lines = {ln for ln, _ in id_entries}
+    superseded = all_id_lines - active_id_lines
+    if not superseded:
+        return _passthrough_projection()
+
+    effective = header_lines | non_id_lines | active_id_lines
+    return _build_projection(
+        effective_lines=frozenset(effective),
+        superseded_lines=frozenset(superseded),
+        unknown_lines=frozenset(),
+        verification="verified",
+        warnings=[],
+        degraded_notice=None,
+        max_effective_step=None,
+        db_status=None,
+    )
+
+
+def _claude_parent_uuid(rec: dict[str, Any]) -> str | None:
+    parent = rec.get("parentUuid")
+    if isinstance(parent, str) and parent:
+        return parent
+    logical = rec.get("logicalParentUuid")
+    if isinstance(logical, str) and logical:
+        return logical
+    return None
+
+
+def project_claude_session(path: Path) -> LineProjection:
+    """Compute the effective 1-based line projection for a Claude Code ``.jsonl``."""
+    tpath = Path(path)
+    all_nonempty: set[int] = set()
+    by_uuid: dict[str, tuple[int, dict[str, Any]]] = {}
+    uuid_lines: dict[str, list[int]] = {}
+    non_side_entries: list[tuple[int, str, str | None]] = []
+    mid_to_uuids: dict[str, list[str]] = {}
+    tool_result_to_uuids: dict[str, list[str]] = {}
+    children_by_parent: dict[str, list[str]] = {}
+
+    try:
+        with tpath.open("rb") as fh:
+            for line_no, raw in enumerate(fh, 1):
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                all_nonempty.add(line_no)
+                try:
+                    rec = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                uid = rec.get("uuid")
+                if not isinstance(uid, str) or not uid:
+                    continue
+                if rec.get("isSidechain") is True:
+                    continue
+                by_uuid[uid] = (line_no, rec)
+                uuid_lines.setdefault(uid, []).append(line_no)
+                rtype_raw = rec.get("type")
+                rtype = rtype_raw if isinstance(rtype_raw, str) else None
+                non_side_entries.append((line_no, uid, rtype))
+
+                puid = rec.get("parentUuid")
+                if isinstance(puid, str) and puid:
+                    children_by_parent.setdefault(puid, []).append(uid)
+
+                if rtype == "assistant":
+                    msg = rec.get("message")
+                    if isinstance(msg, dict):
+                        mid = msg.get("id")
+                        if isinstance(mid, str) and mid:
+                            mid_to_uuids.setdefault(mid, []).append(uid)
+                elif rtype == "user":
+                    msg = rec.get("message")
+                    if isinstance(msg, dict):
+                        content = msg.get("content")
+                        if isinstance(content, list):
+                            for block in content:
+                                if (
+                                    isinstance(block, dict)
+                                    and block.get("type") == "tool_result"
+                                ):
+                                    tuid = block.get("tool_use_id")
+                                    if isinstance(tuid, str) and tuid:
+                                        tool_result_to_uuids.setdefault(tuid, []).append(uid)
+    except OSError as exc:
+        return _passthrough_projection(
+            verification="unverified",
+            warnings=[f"claude_session_unreadable:{type(exc).__name__}"],
+            degraded_notice="Unverified Claude session (file unreadable)",
+        )
+
+    if not non_side_entries:
+        return _passthrough_projection()
+
+    leaf_uid: str | None = None
+    for _, uid, rtype in reversed(non_side_entries):
+        if rtype in _CLAUDE_MAIN_RECORD_TYPES:
+            leaf_uid = uid
+            break
+    if leaf_uid is None:
+        return _passthrough_projection()
+
+    active_uuids: set[str] = set()
+    active_tool_result_branch: set[str] = set()
+    broken_links: list[tuple[int, str]] = []
+    has_cycle = False
+
+    def _walk_from(start_uid: str) -> None:
+        nonlocal has_cycle
+        cur: str | None = start_uid
+        path_seen: set[str] = set()
+        while cur is not None:
+            if cur in path_seen:
+                has_cycle = True
+                break
+            if cur in active_uuids:
+                break
+            if cur not in by_uuid:
+                break
+            path_seen.add(cur)
+            active_uuids.add(cur)
+            cur_ln, rec = by_uuid[cur]
+            parent = _claude_parent_uuid(rec)
+            if parent is not None and parent not in by_uuid:
+                broken_links.append((cur_ln, parent))
+                break
+            cur = parent
+
+    _walk_from(leaf_uid)
+
+    # Expand parallel assistant message siblings, matching tool_result rows, and
+    # metadata/attachment child chains hanging off active assistant/tool_result nodes.
+    changed = True
+    while changed:
+        changed = False
+        active_mids: set[str] = set()
+        active_tool_use_ids: set[str] = set()
+        active_assistant_uuids: list[str] = []
+
+        for uid in list(active_uuids):
+            _, rec = by_uuid[uid]
+            if rec.get("type") == "assistant":
+                active_assistant_uuids.append(uid)
+                msg = rec.get("message")
+                if isinstance(msg, dict):
+                    mid = msg.get("id")
+                    if isinstance(mid, str) and mid:
+                        active_mids.add(mid)
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        for block in content:
+                            if (
+                                isinstance(block, dict)
+                                and block.get("type") == "tool_use"
+                            ):
+                                tid = block.get("id")
+                                if isinstance(tid, str) and tid:
+                                    active_tool_use_ids.add(tid)
+
+        for mid in active_mids:
+            for sib_uid in mid_to_uuids.get(mid, ()):
+                if sib_uid not in active_uuids:
+                    _walk_from(sib_uid)
+                    changed = True
+
+        for tid in active_tool_use_ids:
+            for tr_uid in tool_result_to_uuids.get(tid, ()):
+                if tr_uid not in active_tool_result_branch:
+                    active_tool_result_branch.add(tr_uid)
+                if tr_uid not in active_uuids:
+                    _walk_from(tr_uid)
+                    changed = True
+
+        for a_uid in active_assistant_uuids:
+            for child_uid in children_by_parent.get(a_uid, ()):
+                if child_uid in active_uuids:
+                    continue
+                _, crec = by_uuid[child_uid]
+                if crec.get("type") == "attachment":
+                    active_uuids.add(child_uid)
+                    changed = True
+
+        stack = list(active_tool_result_branch)
+        while stack:
+            node = stack.pop()
+            for child_uid in children_by_parent.get(node, ()):
+                if child_uid in active_uuids:
+                    continue
+                _, crec = by_uuid[child_uid]
+                ctype = crec.get("type")
+                if ctype == "attachment" or (
+                    ctype == "user" and crec.get("isMeta") is True
+                ):
+                    active_uuids.add(child_uid)
+                    active_tool_result_branch.add(child_uid)
+                    stack.append(child_uid)
+                    changed = True
+
+    excluded_candidates: list[tuple[int, str]] = [
+        (ln, uid)
+        for ln, uid, rtype in non_side_entries
+        if rtype in _CLAUDE_MAIN_RECORD_TYPES and uid not in active_uuids
+    ]
+
+    if has_cycle:
+        return _passthrough_projection(
+            verification="partial",
+            warnings=["claude_broken_parent_chain"],
+            degraded_notice=(
+                "Partial verification (Claude parent cycle detected; keeping all lines)"
+            ),
+        )
+
+    if not excluded_candidates:
+        return _passthrough_projection()
+
+    if broken_links:
+        # Never discard records when a broken parent link could explain why they
+        # are unreachable from the active leaf.
+        min_broken_line = min(ln for ln, _ in broken_links)
+
+        def _attaches_to_active(uid: str) -> bool:
+            seen: set[str] = set()
+            cur: str | None = uid
+            while cur is not None:
+                if cur in active_uuids:
+                    return True
+                if cur in seen or cur not in by_uuid:
+                    return False
+                seen.add(cur)
+                cur = _claude_parent_uuid(by_uuid[cur][1])
+            return False
+
+        for ln, uid in excluded_candidates:
+            if ln < min_broken_line or not _attaches_to_active(uid):
+                return _passthrough_projection(
+                    verification="partial",
+                    warnings=["claude_broken_parent_chain"],
+                    degraded_notice=(
+                        "Partial verification (Claude parent chain broken; keeping all lines)"
+                    ),
+                )
+
+    superseded: set[int] = set()
+    for ln, uid in excluded_candidates:
+        superseded.add(ln)
+    # If a duplicate active uuid appeared earlier and was overwritten, keep all
+    # lines of active uuids effective and only mark lines of non-active uuids.
+    for uid in active_uuids:
+        for ln in uuid_lines.get(uid, ()):
+            superseded.discard(ln)
+
+    if not superseded:
+        return _passthrough_projection()
+
+    effective = all_nonempty - superseded
+    return _build_projection(
+        effective_lines=frozenset(effective),
+        superseded_lines=frozenset(superseded),
+        unknown_lines=frozenset(),
+        verification="verified",
+        warnings=[],
+        degraded_notice=None,
+        max_effective_step=None,
+        db_status=None,
+    )
+
+
 def project_source_file(
     agent: str,
     path: Path,
@@ -746,7 +1788,7 @@ def project_source_file(
     is_live_active: bool = False,
     timeout_s: float = 0.05,
 ) -> LineProjection:
-    """Unified Phase 1 dispatch entry point for single-file session projection."""
+    """Unified dispatch entry point for single-file session projection."""
     norm = agent.strip().lower() if isinstance(agent, str) else ""
     if norm in _AGY_AGENT_NAMES:
         return project_agy_transcript(
@@ -755,16 +1797,12 @@ def project_source_file(
             is_live_active=is_live_active,
             timeout_s=timeout_s,
         )
-    return LineProjection(
-        effective_lines=None,
-        superseded_lines=frozenset(),
-        unknown_lines=frozenset(),
-        effective_line_ranges=[],
-        superseded_records=0,
-        unknown_records=0,
-        verification="verified",
-        warnings=[],
-        degraded_notice=None,
-        max_effective_step=None,
-        db_status=None,
-    )
+    if norm in _GROK_AGENT_NAMES:
+        return project_grok_updates(path)
+    if norm in _KIMI_AGENT_NAMES:
+        return project_kimi_wire(path)
+    if norm in _PI_AGENT_NAMES:
+        return project_pi_session(path)
+    if norm in _CLAUDE_AGENT_NAMES:
+        return project_claude_session(path)
+    return _passthrough_projection()

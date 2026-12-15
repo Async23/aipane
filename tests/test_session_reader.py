@@ -900,54 +900,82 @@ class SessionReaderTest(unittest.TestCase):
         self.assertTrue(any("unknown_pane_storage_root" in w for w in res_unk.get("warnings", [])))
 
     def test_scan_budget_exceeded_falls_back_to_full_parse(self) -> None:
+        # Claude moved to the unified forward projection pipeline (INTRA_FILE_PROJECTION_AGENTS);
+        # exercise backward EOF scan budget exhaustion + full-parse fallback via Codex.
         sid = "99999999-1111-4999-8999-999999999999"
-        claude_path = self.home / ".claude" / "projects" / "-tmp-proj" / f"{sid}.jsonl"
+        codex_path = (
+            self.home
+            / ".codex"
+            / "sessions"
+            / "2026"
+            / "12"
+            / "11"
+            / f"rollout-2026-12-11T08-00-00-{sid}.jsonl"
+        )
         write_jsonl(
-            claude_path,
+            codex_path,
             [
                 {
-                    "type": "user",
+                    "ordinal": 0,
+                    "type": "session_meta",
                     "timestamp": "2026-12-11T08:00:00Z",
-                    "message": {"role": "user", "content": "Run huge tool"},
+                    "payload": {"id": sid},
                 },
                 {
-                    "type": "assistant",
-                    "timestamp": "2026-12-11T08:00:01Z",
-                    "message": {
-                        "id": "msg_before_tool",
-                        "role": "assistant",
-                        "content": [{"type": "text", "text": "Earlier reply before huge output"}],
-                    },
-                },
-                {
-                    "type": "assistant",
-                    "timestamp": "2026-12-11T08:00:02Z",
-                    "message": {
-                        "id": "msg_before_tool",
-                        "role": "assistant",
-                        "content": [{"type": "tool_use", "name": "Bash"}],
-                    },
-                },
-                {
-                    "type": "user",
-                    "timestamp": "2026-12-11T08:00:03Z",
-                    "message": {
+                    "ordinal": 1,
+                    "type": "response_item",
+                    "timestamp": "2026-12-11T08:00:00Z",
+                    "payload": {
+                        "type": "message",
                         "role": "user",
-                        "content": [{"type": "tool_result", "content": "X" * 20000}],
+                        "content": [{"type": "input_text", "text": "Run huge tool"}],
+                    },
+                },
+                {
+                    "ordinal": 2,
+                    "type": "response_item",
+                    "timestamp": "2026-12-11T08:00:01Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": "Earlier reply before huge output"}],
+                    },
+                },
+                {
+                    "ordinal": 3,
+                    "type": "response_item",
+                    "timestamp": "2026-12-11T08:00:02Z",
+                    "payload": {
+                        "type": "function_call",
+                        "name": "exec_command",
+                        "call_id": "call_big",
+                    },
+                },
+                {
+                    "ordinal": 4,
+                    "type": "response_item",
+                    "timestamp": "2026-12-11T08:00:03Z",
+                    "payload": {
+                        "type": "function_call_output",
+                        "call_id": "call_big",
+                        "output": "X" * 20000,
                     },
                 },
             ],
         )
         pane = make_pane(
-            agent="claude",
-            current_command="claude",
+            agent="codex",
+            current_command="codex",
             session_id=sid,
-            active_path=str(claude_path),
+            active_path=str(codex_path),
+            storage_root=str(self.home / ".codex"),
         )
         # Simulate >16 MB budget exhaustion by tightening max_scan_bytes to 1024
         orig_scan = mod._scan_last_assistant_backward
+        scan_calls: list[tuple[str, Path]] = []
 
         def tiny_budget_scan(agent, path, **kwargs):
+            scan_calls.append((agent, path))
             kwargs["max_scan_bytes"] = 1024
             kwargs["chunk_bytes"] = 512
             return orig_scan(agent, path, **kwargs)
@@ -968,6 +996,7 @@ class SessionReaderTest(unittest.TestCase):
                 now=self.now,
             )
         self.assertEqual(code, 0)
+        self.assertGreaterEqual(len(scan_calls), 1)
         self.assertTrue(res["running"])
         self.assertIn(
             "Earlier reply before huge output", Path(res["path"]).read_text(encoding="utf-8")
@@ -2604,6 +2633,647 @@ class SessionReaderTest(unittest.TestCase):
             any("codex_sqlite_query_failed" in w for w in res_errdb.get("warnings", [])),
             res_errdb.get("warnings"),
         )
+
+    def test_phase2_intra_file_projection_reader_modes_and_cross_branch_merge_guards(self) -> None:
+        """Grok, Kimi, Pi, Claude never backward-scan, drop rewound/branched turns, and never merge across branches."""
+        # 1. Grok: two consecutive rewound branches separated by rewind_marker + final effective branch
+        grok_sid = "a0d35e86-1111-4a0d-8a0d-a0d35e860001"
+        grok_path = self.home / ".grok" / "sessions" / "ws" / grok_sid / "updates.jsonl"
+        write_jsonl(
+            grok_path,
+            [
+                {
+                    "timestamp": "2026-12-15T01:00:00Z",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "user_message_chunk",
+                            "_meta": {"promptIndex": 0},
+                            "content": {"type": "text", "text": "Keep Q0"},
+                        }
+                    },
+                },
+                {
+                    "timestamp": "2026-12-15T01:00:01Z",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "Keep A0"},
+                        }
+                    },
+                },
+                # Rewound branch #1 (promptIndex=1)
+                {
+                    "timestamp": "2026-12-15T01:01:00Z",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "user_message_chunk",
+                            "_meta": {"promptIndex": 1},
+                            "content": {"type": "text", "text": "GROK_REWOUND_Q1A"},
+                        }
+                    },
+                },
+                {
+                    "timestamp": "2026-12-15T01:01:01Z",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "GROK_REWOUND_A1A_PART1 "},
+                        }
+                    },
+                },
+                {
+                    "timestamp": "2026-12-15T01:01:02Z",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "PART2"},
+                        }
+                    },
+                },
+                {
+                    "timestamp": "2026-12-15T01:01:05Z",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "rewind_marker",
+                            "target_prompt_index": 1,
+                        }
+                    },
+                },
+                # Rewound branch #2 (promptIndex=1 again, immediately following rewind_marker with same role!)
+                {
+                    "timestamp": "2026-12-15T01:02:00Z",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "user_message_chunk",
+                            "_meta": {"promptIndex": 1},
+                            "content": {"type": "text", "text": "GROK_REWOUND_Q1B"},
+                        }
+                    },
+                },
+                {
+                    "timestamp": "2026-12-15T01:02:05Z",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "rewind_marker",
+                            "target_prompt_index": 1,
+                        }
+                    },
+                },
+                # Final effective promptIndex=1
+                {
+                    "timestamp": "2026-12-15T01:03:00Z",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "user_message_chunk",
+                            "_meta": {"promptIndex": 1},
+                            "content": {"type": "text", "text": "GROK_EFF_Q1"},
+                        }
+                    },
+                },
+                {
+                    "timestamp": "2026-12-15T01:03:01Z",
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "GROK_EFF_A1"},
+                        }
+                    },
+                },
+            ],
+        )
+        grok_pane = make_pane(
+            agent="grok",
+            current_command="grok",
+            session_id=grok_sid,
+            active_path=str(grok_path),
+        )
+
+        # 2. Kimi: branch switch with paired legacyUndoLine + orphaned turn.prompt + retried identical prompt & turnId
+        kimi_sid = "session_3c66e2fd-2222-43c6-83c6-3c66e2fd0002"
+        kimi_path = (
+            self.home
+            / ".kimi-code"
+            / "sessions"
+            / "ws_hash"
+            / kimi_sid
+            / "agents"
+            / "main"
+            / "wire.jsonl"
+        )
+        write_jsonl(
+            kimi_path,
+            [
+                {"type": "metadata", "protocol_version": 2},
+                {
+                    "type": "turn.prompt",
+                    "time": 1796977300000,
+                    "promptId": "p_keep",
+                    "origin": {"kind": "user"},
+                    "input": [{"type": "text", "text": "Kimi keep Q1"}],
+                },
+                {
+                    "type": "context.append_message",
+                    "time": 1796977301000,
+                    "message": {
+                        "id": "p_keep",
+                        "role": "user",
+                        "origin": {"kind": "user"},
+                        "content": [{"type": "text", "text": "Kimi keep Q1"}],
+                    },
+                },
+                {
+                    "type": "context.append_loop_event",
+                    "time": 1796977302000,
+                    "event": {
+                        "type": "content.part",
+                        "turnId": "1",
+                        "part": {"type": "text", "text": "Kimi keep A1"},
+                    },
+                },
+                # Line 5: orphaned turn.prompt inside base.line=5 whose message lands at line 6!
+                {
+                    "type": "turn.prompt",
+                    "time": 1796977310000,
+                    "promptId": "p_undo",
+                    "origin": {"kind": "user"},
+                    "input": [{"type": "text", "text": "Kimi retried prompt"}],
+                },
+                {
+                    "type": "context.append_message",
+                    "time": 1796977311000,
+                    "message": {
+                        "id": "p_undo",
+                        "role": "user",
+                        "origin": {"kind": "user"},
+                        "content": [{"type": "text", "text": "Kimi retried prompt"}],
+                    },
+                },
+                {
+                    "type": "context.append_loop_event",
+                    "time": 1796977312000,
+                    "event": {
+                        "type": "content.part",
+                        "turnId": "2",
+                        "part": {"type": "text", "text": "KIMI_UNDONE_A2"},
+                    },
+                },
+                {"type": "context.undo", "time": 1796977315000, "count": 1},
+                {
+                    "type": "agent.switched",
+                    "time": 1796977316000,
+                    "reason": "undo",
+                    "branch": "b1",
+                    "base": {"branch": "main", "line": 5},
+                    "legacyUndoLine": 8,
+                },
+                # Retried prompt with identical text + same turnId="2" in new branch
+                {
+                    "type": "context.append_message",
+                    "time": 1796977320000,
+                    "message": {
+                        "id": "p_retry",
+                        "role": "user",
+                        "origin": {"kind": "user"},
+                        "content": [{"type": "text", "text": "Kimi retried prompt"}],
+                    },
+                },
+                {
+                    "type": "context.append_loop_event",
+                    "time": 1796977321000,
+                    "event": {
+                        "type": "content.part",
+                        "turnId": "2",
+                        "part": {"type": "text", "text": "KIMI_EFF_A2"},
+                    },
+                },
+            ],
+        )
+        kimi_pane = make_pane(
+            agent="kimi",
+            current_command="kimi",
+            session_id=kimi_sid,
+            active_path=str(kimi_path),
+        )
+
+        # 3. Pi: branched v3 session + broken-chain degraded_notice check
+        pi_sid = "e116c3eb-3333-4e11-8e11-e116c3eb0003"
+        pi_path = self.home / ".pi" / "agent" / "sessions" / "--tmp--" / f"2026-12-15_{pi_sid}.jsonl"
+        write_jsonl(
+            pi_path,
+            [
+                {"type": "session", "version": 3, "id": pi_sid, "timestamp": "2026-12-15T02:00:00Z"},
+                {
+                    "type": "message",
+                    "id": "n1",
+                    "parentId": None,
+                    "timestamp": "2026-12-15T02:00:01Z",
+                    "message": {"role": "user", "content": [{"type": "text", "text": "Pi keep Q1"}]},
+                },
+                {
+                    "type": "message",
+                    "id": "n2",
+                    "parentId": "n1",
+                    "timestamp": "2026-12-15T02:00:02Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "Pi keep A1"}]},
+                },
+                # Abandoned branch
+                {
+                    "type": "message",
+                    "id": "n3_old",
+                    "parentId": "n2",
+                    "timestamp": "2026-12-15T02:01:00Z",
+                    "message": {"role": "user", "content": [{"type": "text", "text": "PI_ABANDONED_Q2"}]},
+                },
+                {
+                    "type": "message",
+                    "id": "n4_old",
+                    "parentId": "n3_old",
+                    "timestamp": "2026-12-15T02:01:05Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "PI_ABANDONED_A2"}]},
+                },
+                # Active branch rooted at n2
+                {
+                    "type": "message",
+                    "id": "n3_new",
+                    "parentId": "n2",
+                    "timestamp": "2026-12-15T02:02:00Z",
+                    "message": {"role": "user", "content": [{"type": "text", "text": "PI_EFF_Q2"}]},
+                },
+                {
+                    "type": "message",
+                    "id": "n4_new",
+                    "parentId": "n3_new",
+                    "timestamp": "2026-12-15T02:02:05Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "PI_EFF_A2"}]},
+                },
+            ],
+        )
+        pi_pane = make_pane(
+            agent="pi",
+            current_command="pi",
+            session_id=pi_sid,
+            active_path=str(pi_path),
+        )
+
+        # 4. Claude: compact_boundary logicalParentUuid + parallel tool_use/tool_result + abandoned branch with colliding msg.id
+        claude_sid = "8bab32f6-4444-48ba-88ba-8bab32f60004"
+        claude_path = self.home / ".claude" / "projects" / "-tmp-proj" / f"{claude_sid}.jsonl"
+        write_jsonl(
+            claude_path,
+            [
+                {
+                    "type": "user",
+                    "uuid": "cu1",
+                    "parentUuid": None,
+                    "isSidechain": False,
+                    "timestamp": "2026-12-15T03:00:00Z",
+                    "message": {"role": "user", "content": "Claude pre-compact Q1"},
+                },
+                {
+                    "type": "assistant",
+                    "uuid": "ca1",
+                    "parentUuid": "cu1",
+                    "isSidechain": False,
+                    "timestamp": "2026-12-15T03:00:05Z",
+                    "message": {
+                        "id": "mid_parallel",
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": "Claude pre-compact A1"},
+                            {"type": "tool_use", "id": "tu_1", "name": "Read"},
+                        ],
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "uuid": "ca2",
+                    "parentUuid": "ca1",
+                    "isSidechain": False,
+                    "timestamp": "2026-12-15T03:00:06Z",
+                    "message": {
+                        "id": "mid_parallel",
+                        "role": "assistant",
+                        "content": [{"type": "tool_use", "id": "tu_2", "name": "Grep"}],
+                    },
+                },
+                {
+                    "type": "user",
+                    "uuid": "ctr1",
+                    "parentUuid": "ca1",
+                    "isSidechain": False,
+                    "timestamp": "2026-12-15T03:00:07Z",
+                    "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "r1"}]},
+                },
+                {
+                    "type": "user",
+                    "uuid": "ctr2",
+                    "parentUuid": "ca2",
+                    "isSidechain": False,
+                    "timestamp": "2026-12-15T03:00:08Z",
+                    "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_2", "content": "r2"}]},
+                },
+                # Abandoned branch off ctr2
+                {
+                    "type": "assistant",
+                    "uuid": "ca_bad",
+                    "parentUuid": "ctr2",
+                    "isSidechain": False,
+                    "timestamp": "2026-12-15T03:01:00Z",
+                    "message": {
+                        "id": "mid_abandoned",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "CLAUDE_ABANDONED_CRUD"}],
+                    },
+                },
+                # compact_boundary bridges logicalParentUuid -> ctr2
+                {
+                    "type": "system",
+                    "subtype": "compact_boundary",
+                    "uuid": "cs_cb",
+                    "parentUuid": None,
+                    "logicalParentUuid": "ctr2",
+                    "isSidechain": False,
+                    "timestamp": "2026-12-15T03:02:00Z",
+                },
+                {
+                    "type": "assistant",
+                    "uuid": "ca_eff",
+                    "parentUuid": "cs_cb",
+                    "isSidechain": False,
+                    "timestamp": "2026-12-15T03:02:05Z",
+                    "message": {
+                        "id": "mid_eff",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "CLAUDE_EFF_FINAL"}],
+                    },
+                },
+            ],
+        )
+        claude_pane = make_pane(
+            agent="claude",
+            current_command="claude",
+            session_id=claude_sid,
+            active_path=str(claude_path),
+        )
+
+        # Ban _scan_last_assistant_backward across all 4 newly projected agents
+        with mock.patch.object(
+            mod,
+            "_scan_last_assistant_backward",
+            side_effect=AssertionError("projected agents must not backward-scan"),
+        ):
+            # Grok last / session / include-superseded
+            g_last, code = self._run_open(grok_pane, mode="last")
+            self.assertEqual(code, 0)
+            g_last_md = Path(g_last["path"]).read_text(encoding="utf-8")
+            self.assertIn("GROK_EFF_A1", g_last_md)
+            self.assertNotIn("GROK_REWOUND", g_last_md)
+
+            g_sess, code = self._run_open(grok_pane, mode="session")
+            self.assertEqual(code, 0)
+            self.assertEqual(g_sess["turns"], 2)
+            g_sess_md = Path(g_sess["path"]).read_text(encoding="utf-8")
+            self.assertIn("GROK_EFF_Q1", g_sess_md)
+            self.assertIn("GROK_EFF_A1", g_sess_md)
+            self.assertNotIn("GROK_REWOUND", g_sess_md)
+
+            with (
+                mock.patch.object(live_sessions, "list_live_panes", return_value=[grok_pane]),
+                mock.patch.object(mod, "_tmux_display_message"),
+            ):
+                g_sup, code = mod.open_pane_session(
+                    target="%329",
+                    mode="session",
+                    include_superseded=True,
+                    output_dir=self.out_dir,
+                    open_viewer=False,
+                    display=False,
+                    home=self.home,
+                    environment=self._base_env(),
+                    now=self.now,
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(g_sup["turns"], 2)
+            g_sup_md = Path(g_sup["path"]).read_text(encoding="utf-8")
+            self.assertIn("<details>\n<summary>Superseded (rewound)</summary>", g_sup_md)
+            self.assertIn("GROK_REWOUND_Q1A", g_sup_md)
+            self.assertIn("GROK_REWOUND_A1A_PART1 PART2", g_sup_md)
+            self.assertIn("GROK_REWOUND_Q1B", g_sup_md)
+            # Rewind marker prevented gluing Q1B onto Q1A or onto effective Q1
+            self.assertNotIn("GROK_REWOUND_Q1AGROK_REWOUND_Q1B", g_sup_md)
+            self.assertNotIn("GROK_REWOUND_Q1BGROK_EFF_Q1", g_sup_md)
+            self.assertIn("## Turn 2 · User", g_sup_md)
+
+            # Kimi last / session / include-superseded
+            k_last, code = self._run_open(kimi_pane, mode="last")
+            self.assertEqual(code, 0)
+            k_last_md = Path(k_last["path"]).read_text(encoding="utf-8")
+            self.assertIn("KIMI_EFF_A2", k_last_md)
+            self.assertNotIn("KIMI_UNDONE_A2", k_last_md)
+
+            k_sess, code = self._run_open(kimi_pane, mode="session")
+            self.assertEqual(code, 0)
+            self.assertEqual(k_sess["turns"], 2)
+            k_sess_md = Path(k_sess["path"]).read_text(encoding="utf-8")
+            self.assertIn("Kimi keep Q1", k_sess_md)
+            self.assertIn("Kimi keep A1", k_sess_md)
+            self.assertEqual(k_sess_md.count("Kimi retried prompt"), 1)
+            self.assertIn("KIMI_EFF_A2", k_sess_md)
+            self.assertNotIn("KIMI_UNDONE_A2", k_sess_md)
+
+            with (
+                mock.patch.object(live_sessions, "list_live_panes", return_value=[kimi_pane]),
+                mock.patch.object(mod, "_tmux_display_message"),
+            ):
+                k_sup, code = mod.open_pane_session(
+                    target="%329",
+                    mode="session",
+                    include_superseded=True,
+                    output_dir=self.out_dir,
+                    open_viewer=False,
+                    display=False,
+                    home=self.home,
+                    environment=self._base_env(),
+                    now=self.now,
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(k_sup["turns"], 2)
+            k_sup_md = Path(k_sup["path"]).read_text(encoding="utf-8")
+            self.assertIn("KIMI_UNDONE_A2", k_sup_md)
+            self.assertIn("KIMI_EFF_A2", k_sup_md)
+            self.assertNotIn("KIMI_UNDONE_A2KIMI_EFF_A2", k_sup_md)
+            self.assertIn("## Turn 2 · User", k_sup_md)
+
+            # Pi last / session / include-superseded
+            p_last, code = self._run_open(pi_pane, mode="last")
+            self.assertEqual(code, 0)
+            p_last_md = Path(p_last["path"]).read_text(encoding="utf-8")
+            self.assertIn("PI_EFF_A2", p_last_md)
+            self.assertNotIn("PI_ABANDONED_A2", p_last_md)
+
+            p_sess, code = self._run_open(pi_pane, mode="session")
+            self.assertEqual(code, 0)
+            self.assertEqual(p_sess["turns"], 2)
+            p_sess_md = Path(p_sess["path"]).read_text(encoding="utf-8")
+            self.assertIn("PI_EFF_Q2", p_sess_md)
+            self.assertNotIn("PI_ABANDONED", p_sess_md)
+
+            with (
+                mock.patch.object(live_sessions, "list_live_panes", return_value=[pi_pane]),
+                mock.patch.object(mod, "_tmux_display_message"),
+            ):
+                p_sup, code = mod.open_pane_session(
+                    target="%329",
+                    mode="session",
+                    include_superseded=True,
+                    output_dir=self.out_dir,
+                    open_viewer=False,
+                    display=False,
+                    home=self.home,
+                    environment=self._base_env(),
+                    now=self.now,
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(p_sup["turns"], 2)
+            p_sup_md = Path(p_sup["path"]).read_text(encoding="utf-8")
+            self.assertIn("<details>\n<summary>Superseded (rewound)</summary>", p_sup_md)
+            self.assertIn("PI_ABANDONED_A2", p_sup_md)
+
+            # Claude last / session / include-superseded
+            c_last, code = self._run_open(claude_pane, mode="last")
+            self.assertEqual(code, 0)
+            c_last_md = Path(c_last["path"]).read_text(encoding="utf-8")
+            self.assertIn("CLAUDE_EFF_FINAL", c_last_md)
+            self.assertNotIn("CLAUDE_ABANDONED_CRUD", c_last_md)
+
+            c_sess, code = self._run_open(claude_pane, mode="session")
+            self.assertEqual(code, 0)
+            c_sess_md = Path(c_sess["path"]).read_text(encoding="utf-8")
+            self.assertIn("Claude pre-compact Q1", c_sess_md)
+            self.assertIn("Claude pre-compact A1", c_sess_md)
+            self.assertIn("*(2 tool calls)*", c_sess_md)
+            self.assertIn("CLAUDE_EFF_FINAL", c_sess_md)
+            self.assertNotIn("CLAUDE_ABANDONED_CRUD", c_sess_md)
+
+            with (
+                mock.patch.object(live_sessions, "list_live_panes", return_value=[claude_pane]),
+                mock.patch.object(mod, "_tmux_display_message"),
+            ):
+                c_sup, code = mod.open_pane_session(
+                    target="%329",
+                    mode="session",
+                    include_superseded=True,
+                    output_dir=self.out_dir,
+                    open_viewer=False,
+                    display=False,
+                    home=self.home,
+                    environment=self._base_env(),
+                    now=self.now,
+                )
+            self.assertEqual(code, 0)
+            c_sup_md = Path(c_sup["path"]).read_text(encoding="utf-8")
+            self.assertIn("<details>\n<summary>Superseded (rewound)</summary>", c_sup_md)
+            self.assertIn("CLAUDE_ABANDONED_CRUD", c_sup_md)
+            self.assertIn("CLAUDE_EFF_FINAL", c_sup_md)
+            # Adjacent superseded and effective replies must stay distinct
+            self.assertNotIn("CLAUDE_ABANDONED_CRUD\n\nCLAUDE_EFF_FINAL", c_sup_md)
+
+        # Direct guard test: even if two Claude assistant chunks share the same message.id
+        # across an effective/superseded projection boundary, they MUST NOT merge.
+        collide_path = self.home / ".claude" / "projects" / "-tmp-proj" / "collide-mid.jsonl"
+        write_jsonl(
+            collide_path,
+            [
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-15T03:10:00Z",
+                    "message": {
+                        "id": "mid_same",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "EFF_PART"}],
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-15T03:10:01Z",
+                    "message": {
+                        "id": "mid_same",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "SUP_PART"}],
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-15T03:10:02Z",
+                    "message": {
+                        "id": "mid_same",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "EFF_AFTER_SUP"}],
+                    },
+                },
+            ],
+        )
+        synth_proj = mod.session_projection.LineProjection(
+            effective_lines=frozenset({1, 3}),
+            superseded_lines=frozenset({2}),
+            unknown_lines=frozenset(),
+            effective_line_ranges=[[1, 2], [3, 4]],
+            superseded_records=1,
+            unknown_records=0,
+            verification="verified",
+            warnings=[],
+            degraded_notice=None,
+        )
+        c_evs_sup, _, _, _, _ = mod._parse_timeline_events_with_stats(
+            "claude",
+            collide_path,
+            full=True,
+            for_reader=True,
+            projection=synth_proj,
+            include_superseded=True,
+        )
+        self.assertEqual(
+            [(e["text"], bool(e.get("superseded"))) for e in c_evs_sup],
+            [("EFF_PART", False), ("SUP_PART", True), ("EFF_AFTER_SUP", False)],
+        )
+        c_evs_eff, _, _, _, _ = mod._parse_timeline_events_with_stats(
+            "claude",
+            collide_path,
+            full=True,
+            for_reader=True,
+            projection=synth_proj,
+            include_superseded=False,
+        )
+        self.assertEqual([e["text"] for e in c_evs_eff], ["EFF_PART", "EFF_AFTER_SUP"])
+
+        # 5. Broken Pi parent chain degrades gracefully and surfaces degraded_notice in banner & Markdown
+        pi_bad_sid = "e116c3eb-5555-4e11-8e11-e116c3eb0005"
+        pi_bad_path = self.home / ".pi" / "agent" / "sessions" / "--tmp--" / f"2026-12-15_{pi_bad_sid}.jsonl"
+        write_jsonl(
+            pi_bad_path,
+            [
+                {"type": "session", "version": 3, "id": pi_bad_sid, "timestamp": "2026-12-15T02:10:00Z"},
+                {
+                    "type": "message",
+                    "id": "b1",
+                    "parentId": "missing_parent_id",
+                    "timestamp": "2026-12-15T02:10:01Z",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "BROKEN_CHAIN_REPLY"}]},
+                },
+            ],
+        )
+        pi_bad_pane = make_pane(
+            agent="pi",
+            current_command="pi",
+            session_id=pi_bad_sid,
+            active_path=str(pi_bad_path),
+        )
+        res_bad, code = self._run_open(pi_bad_pane, mode="last")
+        self.assertEqual(code, 0)
+        self.assertIn("Partial verification", res_bad["banner"])
+        bad_md = Path(res_bad["path"]).read_text(encoding="utf-8")
+        self.assertIn("> Note: Partial verification", bad_md)
+        self.assertIn("BROKEN_CHAIN_REPLY", bad_md)
 
 
 if __name__ == "__main__":

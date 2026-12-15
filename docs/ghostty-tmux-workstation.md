@@ -193,7 +193,9 @@ To close clean managed reader windows in the configured viewer app on macOS
 All actions delegate to `aipane-sessions open` (`--mode last` / `--mode session`
 / `--pin` / `--clean`), and the pane top bar right-click menu invokes them on
 any pane without changing focus. By default, reader views show only the current
-effective trunk without mixing rolled-back or rewound turns into the body; run
+effective trunk across supported agents—excluding rolled-back, rewound, undone,
+or branched turns (Codex, Antigravity, Grok, Kimi, Pi, Claude) from the body and
+keeping DSH parallel rewind-forks out of parent sessions; run
 `aipane-sessions open --mode session --include-superseded` when you explicitly
 want to inspect superseded history in folded blocks.
 

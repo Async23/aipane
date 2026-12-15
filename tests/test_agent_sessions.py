@@ -3818,6 +3818,734 @@ class AgentSessionsTest(unittest.TestCase):
         self.assertEqual(unlinked_src["role"], "superseded")
         self.assertEqual([e["text"] for e in unlinked_src["events"] if e.get("superseded")], ["CODEX_UNLINKED_ASST"])
 
+    def test_phase2_grok_kimi_pi_claude_projection_timeline_export_preview_and_list(self) -> None:
+        """Phase 2 end-to-end: Grok/Kimi/Pi/Claude timeline, --include-superseded, export, render_preview & extract_preview."""
+        from unittest import mock
+
+        tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        tiny_png_data = f"data:image/png;base64,{tiny_png_b64}"
+
+        # --- 1. Grok: rewound opening prompt + attachment range + render_preview + O(1) clean list fast path ---
+        grok_sid = "60000001-1111-4600-8600-600000000001"
+        grok_path = self.home / ".grok" / "sessions" / "ws" / grok_sid / "updates.jsonl"
+        write_jsonl(
+            grok_path,
+            [
+                # L1-L3: rewound opening turn (promptIndex=0) with text chunk L1 + image chunk L2 + reply L3
+                {
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "user_message_chunk",
+                            "_meta": {"promptIndex": 0},
+                            "content": {"type": "text", "text": "GROK_REWOUND_HEAD"},
+                        }
+                    }
+                },
+                {
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "user_message_chunk",
+                            "_meta": {"promptIndex": 0},
+                            "content": {"type": "image", "mimeType": "image/png", "data": tiny_png_b64},
+                        }
+                    }
+                },
+                {
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "GROK_REWOUND_REPLY"},
+                        }
+                    }
+                },
+                # L4: rewind to 0
+                {"params": {"update": {"sessionUpdate": "rewind_marker", "target_prompt_index": 0}}},
+                # L5-L7: effective turn 0 (text chunk L5 + image chunk L6 + reply L7)
+                {
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "user_message_chunk",
+                            "_meta": {"promptIndex": 0},
+                            "content": {"type": "text", "text": "GROK_EFF_HEAD"},
+                        }
+                    }
+                },
+                {
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "user_message_chunk",
+                            "_meta": {"promptIndex": 0},
+                            "content": {"type": "image", "mimeType": "image/png", "data": tiny_png_b64},
+                        }
+                    }
+                },
+                {
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "GROK_EFF_REPLY"},
+                        }
+                    }
+                },
+            ],
+        )
+
+        g_tl = mod.read_session(f"grok:{grok_sid}", view="timeline", full=True, include_children=False, home=self.home)
+        self.assertTrue(g_tl["complete"])
+        self.assertEqual(g_tl["warnings"], [])
+        g_src = g_tl["sources"][0]
+        self.assertEqual(g_src["superseded_records"], 3)
+        self.assertEqual(g_src["projection"]["verification"], "verified")
+        self.assertEqual(g_src["projection"]["effective_line_ranges"], [[4, 8]])
+        g_texts = [e["text"] for e in g_src["events"]]
+        self.assertEqual(g_texts, ["GROK_EFF_HEAD", "GROK_EFF_REPLY"])
+
+        g_sup = mod.read_session(
+            f"grok:{grok_sid}", view="timeline", full=True, include_children=False, include_superseded=True, home=self.home
+        )
+        self.assertTrue(g_sup["complete"])
+        g_sup_evs = g_sup["sources"][0]["events"]
+        self.assertEqual(len([e for e in g_sup_evs if e.get("superseded")]), 2)
+        self.assertEqual(len([e for e in g_sup_evs if not e.get("superseded")]), 2)
+        # Rewind marker + state switch prevented gluing rewound & effective user chunks
+        self.assertFalse(any("GROK_REWOUND_HEAD" in e["text"] and "GROK_EFF_HEAD" in e["text"] for e in g_sup_evs))
+
+        g_exp = mod.read_session(
+            f"grok:{grok_sid}",
+            view="export",
+            include_children=False,
+            output_dir=str(self.home / "exp-grok"),
+            home=self.home,
+        )
+        self.assertTrue(g_exp["complete"])
+        g_msrc = g_exp["manifest"]["sources"][0]
+        self.assertEqual(Path(g_msrc["exported"]).read_bytes(), grok_path.read_bytes())
+        self.assertEqual(g_msrc["sha256"], hashlib.sha256(grok_path.read_bytes()).hexdigest())
+        self.assertEqual(g_msrc["effective_line_ranges"], [[4, 8]])
+        self.assertEqual(g_msrc["superseded_records"], 3)
+        g_att = {a["line"]: a["within_effective_range"] for a in g_msrc["attachments"]}
+        self.assertEqual(g_att, {2: False, 6: True})
+
+        g_prev = mod.render_preview(
+            kind="disk",
+            agent="grok",
+            session_id=grok_sid,
+            home=self.home,
+            session_path=grok_path,
+            environment={"HOME": str(self.home), "NO_COLOR": "1"},
+        )
+        self.assertIn("GROK_EFF_HEAD", g_prev)
+        self.assertIn("GROK_EFF_REPLY", g_prev)
+        self.assertNotIn("GROK_REWOUND_HEAD", g_prev)
+        self.assertNotIn("GROK_REWOUND_REPLY", g_prev)
+
+        g_list = mod.list_sessions(agents=["grok"], days=14, home=self.home, now=self.now)
+        self.assertTrue(g_list["sessions"][0]["preview"].startswith("GROK_EFF_HEAD"))
+
+        # Clean Grok file with no rewind_marker keeps O(1) extract_preview without calling project_source_file
+        grok_clean_sid = "60000001-2222-4600-8600-600000000002"
+        grok_clean_path = self.home / ".grok" / "sessions" / "ws" / grok_clean_sid / "updates.jsonl"
+        write_jsonl(
+            grok_clean_path,
+            [
+                {
+                    "params": {
+                        "update": {
+                            "sessionUpdate": "user_message_chunk",
+                            "_meta": {"promptIndex": 0},
+                            "content": {"type": "text", "text": "GROK_CLEAN_FAST"},
+                        }
+                    }
+                },
+            ],
+        )
+        sf_gclean = mod.SessionFile("grok", grok_clean_sid, grok_clean_path, self.now, grok_clean_path.stat().st_size)
+        with mock.patch.object(
+            mod.session_projection,
+            "project_source_file",
+            side_effect=AssertionError("clean Grok extract_preview must stay O(1)"),
+        ):
+            self.assertEqual(mod.extract_preview(sf_gclean), "GROK_CLEAN_FAST")
+
+        # --- 2. Kimi: undone opening turn + orphaned turn.prompt + export + preview + O(1) clean fast path ---
+        kimi_sid = "session_70000001-1111-4700-8700-700000000001"
+        kimi_path = (
+            self.home / ".kimi-code" / "sessions" / "wd1" / kimi_sid / "agents" / "main" / "wire.jsonl"
+        )
+        write_jsonl(
+            kimi_path,
+            [
+                {"type": "metadata", "protocol_version": 2},
+                # L2: orphaned turn.prompt inside base.line=2
+                {
+                    "type": "turn.prompt",
+                    "promptId": "kp_old",
+                    "origin": {"kind": "user"},
+                    "input": [{"type": "text", "text": "KIMI_UNDONE_HEAD"}],
+                },
+                # L3: undone user message with attachment
+                {
+                    "type": "context.append_message",
+                    "message": {
+                        "id": "kp_old",
+                        "role": "user",
+                        "origin": {"kind": "user"},
+                        "content": [
+                            {"type": "text", "text": "KIMI_UNDONE_HEAD"},
+                            {"type": "image_url", "image_url": tiny_png_data},
+                        ],
+                    },
+                },
+                # L4: undone assistant
+                {
+                    "type": "context.append_loop_event",
+                    "event": {"type": "content.part", "turnId": "1", "part": {"type": "text", "text": "KIMI_UNDONE_REPLY"}},
+                },
+                # L5: paired legacy undo
+                {"type": "context.undo", "count": 1},
+                # L6: branch switch referencing line 2 and legacyUndoLine 5
+                {
+                    "type": "agent.switched",
+                    "reason": "undo",
+                    "branch": "b1",
+                    "base": {"branch": "main", "line": 2},
+                    "legacyUndoLine": 5,
+                },
+                # L7: effective opening user message with attachment
+                {
+                    "type": "context.append_message",
+                    "message": {
+                        "id": "kp_eff",
+                        "role": "user",
+                        "origin": {"kind": "user"},
+                        "content": [
+                            {"type": "text", "text": "KIMI_EFF_HEAD"},
+                            {"type": "image_url", "image_url": tiny_png_data},
+                        ],
+                    },
+                },
+                # L8: effective assistant
+                {
+                    "type": "context.append_loop_event",
+                    "event": {"type": "content.part", "turnId": "1", "part": {"type": "text", "text": "KIMI_EFF_REPLY"}},
+                },
+            ],
+        )
+
+        k_tl = mod.read_session(f"kimi:{kimi_sid}", view="timeline", full=True, include_children=False, home=self.home)
+        self.assertTrue(k_tl["complete"])
+        k_src = k_tl["sources"][0]
+        self.assertEqual(k_src["superseded_records"], 3)
+        self.assertEqual(k_src["projection"]["effective_line_ranges"], [[1, 2], [5, 9]])
+        self.assertEqual([e["text"].split()[0] for e in k_src["events"]], ["KIMI_EFF_HEAD", "KIMI_EFF_REPLY"])
+
+        k_exp = mod.read_session(
+            f"kimi:{kimi_sid}",
+            view="export",
+            include_children=False,
+            output_dir=str(self.home / "exp-kimi"),
+            home=self.home,
+        )
+        k_msrc = k_exp["manifest"]["sources"][0]
+        self.assertEqual(k_msrc["effective_line_ranges"], [[1, 2], [5, 9]])
+        self.assertEqual(k_msrc["superseded_records"], 3)
+        self.assertEqual({a["line"]: a["within_effective_range"] for a in k_msrc["attachments"]}, {3: False, 7: True})
+
+        k_prev = mod.render_preview(
+            kind="disk",
+            agent="kimi",
+            session_id=kimi_sid,
+            home=self.home,
+            environment={"HOME": str(self.home), "NO_COLOR": "1"},
+        )
+        self.assertIn("KIMI_EFF_HEAD", k_prev)
+        self.assertIn("KIMI_EFF_REPLY", k_prev)
+        self.assertNotIn("KIMI_UNDONE_HEAD", k_prev)
+        self.assertNotIn("KIMI_UNDONE_REPLY", k_prev)
+
+        sf_kimi = mod.SessionFile("kimi", kimi_sid, kimi_path, self.now, kimi_path.stat().st_size)
+        self.assertTrue(mod.extract_preview(sf_kimi).startswith("KIMI_EFF_HEAD"))
+
+        # --- 3. Pi: branched opening turn + export + render_preview + extract_preview + broken-chain warning ---
+        pi_sid = "80000001-1111-4800-8800-800000000001"
+        pi_path = self.home / ".pi" / "agent" / "sessions" / "--tmp--" / f"2026-12-15_{pi_sid}.jsonl"
+        write_jsonl(
+            pi_path,
+            [
+                {"type": "session", "version": 3, "id": pi_sid, "timestamp": "2026-12-15T01:00:00Z"},
+                {
+                    "type": "message",
+                    "id": "p_old_u",
+                    "parentId": None,
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "PI_OLD_ROOT"},
+                            {"type": "image", "mimeType": "image/png", "data": tiny_png_b64},
+                        ],
+                    },
+                },
+                {
+                    "type": "message",
+                    "id": "p_old_a",
+                    "parentId": "p_old_u",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "PI_OLD_REPLY"}]},
+                },
+                {
+                    "type": "message",
+                    "id": "p_new_u",
+                    "parentId": None,
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "PI_NEW_ROOT"},
+                            {"type": "image", "mimeType": "image/png", "data": tiny_png_b64},
+                        ],
+                    },
+                },
+                {
+                    "type": "message",
+                    "id": "p_new_a",
+                    "parentId": "p_new_u",
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "PI_NEW_REPLY"}]},
+                },
+            ],
+        )
+
+        p_tl = mod.read_session(f"pi:{pi_sid}", view="timeline", full=True, include_children=False, home=self.home)
+        self.assertTrue(p_tl["complete"])
+        p_src = p_tl["sources"][0]
+        self.assertEqual(p_src["superseded_records"], 2)
+        self.assertEqual(p_src["projection"]["effective_line_ranges"], [[1, 2], [4, 6]])
+        self.assertEqual([e["text"].split()[0] for e in p_src["events"]], ["PI_NEW_ROOT", "PI_NEW_REPLY"])
+
+        p_exp = mod.read_session(
+            f"pi:{pi_sid}",
+            view="export",
+            include_children=False,
+            output_dir=str(self.home / "exp-pi"),
+            home=self.home,
+        )
+        p_msrc = p_exp["manifest"]["sources"][0]
+        self.assertEqual(p_msrc["effective_line_ranges"], [[1, 2], [4, 6]])
+        self.assertEqual(p_msrc["superseded_records"], 2)
+        self.assertEqual({a["line"]: a["within_effective_range"] for a in p_msrc["attachments"]}, {2: False, 4: True})
+
+        p_prev = mod.render_preview(
+            kind="disk",
+            agent="pi",
+            session_id=pi_sid,
+            home=self.home,
+            session_path=pi_path,
+            environment={"HOME": str(self.home), "NO_COLOR": "1"},
+        )
+        self.assertIn("PI_NEW_ROOT", p_prev)
+        self.assertIn("PI_NEW_REPLY", p_prev)
+        self.assertNotIn("PI_OLD_ROOT", p_prev)
+
+        sf_pi = mod.SessionFile("pi", pi_sid, pi_path, self.now, pi_path.stat().st_size)
+        self.assertTrue(mod.extract_preview(sf_pi).startswith("PI_NEW_ROOT"))
+
+        # Broken Pi chain surfaces complete=False + pi_broken_parent_chain without dropping lines
+        pi_bad_sid = "80000001-2222-4800-8800-800000000002"
+        pi_bad_path = self.home / ".pi" / "agent" / "sessions" / "--tmp--" / f"2026-12-15_{pi_bad_sid}.jsonl"
+        write_jsonl(
+            pi_bad_path,
+            [
+                {"type": "session", "version": 3, "id": pi_bad_sid, "timestamp": "2026-12-15T01:05:00Z"},
+                {
+                    "type": "message",
+                    "id": "x1",
+                    "parentId": "nonexistent_parent",
+                    "message": {"role": "user", "content": [{"type": "text", "text": "PI_BROKEN_KEEP"}]},
+                },
+            ],
+        )
+        p_bad = mod.read_session(f"pi:{pi_bad_sid}", view="timeline", full=True, include_children=False, home=self.home)
+        self.assertFalse(p_bad["complete"])
+        self.assertIn("pi_broken_parent_chain", p_bad["warnings"])
+        self.assertEqual([e["text"] for e in p_bad["sources"][0]["events"]], ["PI_BROKEN_KEEP"])
+
+        # --- 4. Claude: forked opening prompt + compact_boundary + parallel tool_use/tool_result + O(1) clean parallel-tool fast path ---
+        cl_sid = "90000001-1111-4900-8900-900000000001"
+        cl_path = self.home / ".claude" / "projects" / "-tmp-proj" / f"{cl_sid}.jsonl"
+        write_jsonl(
+            cl_path,
+            [
+                # L1-L2: abandoned opening root branch
+                {
+                    "type": "user",
+                    "uuid": "u_old",
+                    "parentUuid": None,
+                    "isSidechain": False,
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "CLAUDE_OLD_ROOT"},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": tiny_png_b64}},
+                        ],
+                    },
+                },
+                {
+                    "type": "assistant",
+                    "uuid": "a_old",
+                    "parentUuid": "u_old",
+                    "isSidechain": False,
+                    "message": {"id": "m_old", "role": "assistant", "content": [{"type": "text", "text": "CLAUDE_OLD_REPLY"}]},
+                },
+                # L3: effective root branch
+                {
+                    "type": "user",
+                    "uuid": "u_new",
+                    "parentUuid": None,
+                    "isSidechain": False,
+                    "message": {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "CLAUDE_NEW_ROOT"},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": tiny_png_b64}},
+                        ],
+                    },
+                },
+                # L4-L7: parallel tool_use + tool_result
+                {
+                    "type": "assistant",
+                    "uuid": "a_t1",
+                    "parentUuid": "u_new",
+                    "isSidechain": False,
+                    "message": {"id": "m_par", "role": "assistant", "content": [{"type": "tool_use", "id": "tu1", "name": "Read"}]},
+                },
+                {
+                    "type": "assistant",
+                    "uuid": "a_t2",
+                    "parentUuid": "a_t1",
+                    "isSidechain": False,
+                    "message": {"id": "m_par", "role": "assistant", "content": [{"type": "tool_use", "id": "tu2", "name": "Grep"}]},
+                },
+                {
+                    "type": "user",
+                    "uuid": "tr1",
+                    "parentUuid": "a_t1",
+                    "isSidechain": False,
+                    "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "ok1"}]},
+                },
+                {
+                    "type": "user",
+                    "uuid": "tr2",
+                    "parentUuid": "a_t2",
+                    "isSidechain": False,
+                    "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu2", "content": "ok2"}]},
+                },
+                # L8: compact_boundary bridged via logicalParentUuid
+                {
+                    "type": "system",
+                    "subtype": "compact_boundary",
+                    "uuid": "cb1",
+                    "parentUuid": None,
+                    "logicalParentUuid": "tr2",
+                    "isSidechain": False,
+                },
+                # L9: final assistant
+                {
+                    "type": "assistant",
+                    "uuid": "a_final",
+                    "parentUuid": "cb1",
+                    "isSidechain": False,
+                    "message": {"id": "m_fin", "role": "assistant", "content": [{"type": "text", "text": "CLAUDE_NEW_FINAL"}]},
+                },
+            ],
+        )
+
+        c_tl = mod.read_session(f"claude:{cl_sid}", view="timeline", full=True, include_children=False, home=self.home)
+        self.assertTrue(c_tl["complete"])
+        c_src = c_tl["sources"][0]
+        self.assertEqual(c_src["superseded_records"], 2)
+        self.assertEqual(c_src["projection"]["effective_line_ranges"], [[3, 10]])
+        c_tools = [e["tool"] for e in c_src["events"] if e["kind"] == "tool_call"]
+        self.assertEqual(c_tools, ["Read", "Grep"])
+        c_msgs = [e["text"].split()[0] for e in c_src["events"] if "text" in e]
+        # Both parallel tool_result records ("ok1", "ok2") are preserved alongside pre- and post-compact turns
+        self.assertEqual(c_msgs, ["CLAUDE_NEW_ROOT", "ok1", "ok2", "CLAUDE_NEW_FINAL"])
+
+        c_exp = mod.read_session(
+            f"claude:{cl_sid}",
+            view="export",
+            include_children=False,
+            output_dir=str(self.home / "exp-claude"),
+            home=self.home,
+        )
+        c_msrc = c_exp["manifest"]["sources"][0]
+        self.assertEqual(c_msrc["effective_line_ranges"], [[3, 10]])
+        self.assertEqual(c_msrc["superseded_records"], 2)
+        self.assertEqual({a["line"]: a["within_effective_range"] for a in c_msrc["attachments"]}, {1: False, 3: True})
+
+        c_prev = mod.render_preview(
+            kind="disk",
+            agent="claude",
+            session_id=cl_sid,
+            home=self.home,
+            session_path=cl_path,
+            environment={"HOME": str(self.home), "NO_COLOR": "1"},
+        )
+        self.assertIn("CLAUDE_NEW_ROOT", c_prev)
+        self.assertIn("CLAUDE_NEW_FINAL", c_prev)
+        self.assertNotIn("CLAUDE_OLD_ROOT", c_prev)
+
+        sf_cl = mod.SessionFile("claude", cl_sid, cl_path, self.now, cl_path.stat().st_size)
+        self.assertTrue(mod.extract_preview(sf_cl).startswith("CLAUDE_NEW_ROOT"))
+
+        # Normal Claude session with parallel tool calls (tool_result sharing parentUuid with tool_use)
+        # MUST NOT false-trigger head-80 fork projection in extract_preview
+        cl_clean_sid = "90000001-2222-4900-8900-900000000002"
+        cl_clean_path = self.home / ".claude" / "projects" / "-tmp-proj" / f"{cl_clean_sid}.jsonl"
+        write_jsonl(
+            cl_clean_path,
+            [
+                {"type": "user", "uuid": "cu0", "parentUuid": None, "isSidechain": False, "message": {"role": "user", "content": "CLAUDE_CLEAN_PARALLEL"}},
+                {"type": "assistant", "uuid": "ca0", "parentUuid": "cu0", "isSidechain": False, "message": {"id": "mp0", "role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read"}]}},
+                {"type": "assistant", "uuid": "ca1", "parentUuid": "ca0", "isSidechain": False, "message": {"id": "mp0", "role": "assistant", "content": [{"type": "tool_use", "id": "t2", "name": "Grep"}]}},
+                {"type": "user", "uuid": "ctr0", "parentUuid": "ca0", "isSidechain": False, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "x"}]}},
+                {"type": "user", "uuid": "ctr1", "parentUuid": "ca1", "isSidechain": False, "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "y"}]}},
+            ],
+        )
+        sf_cl_clean = mod.SessionFile("claude", cl_clean_sid, cl_clean_path, self.now, cl_clean_path.stat().st_size)
+        with mock.patch.object(
+            mod.session_projection,
+            "project_source_file",
+            side_effect=AssertionError("clean Claude parallel-tool extract_preview must stay O(1)"),
+        ):
+            self.assertEqual(mod.extract_preview(sf_cl_clean), "CLAUDE_CLEAN_PARALLEL")
+
+    def test_phase2_dsh_is_seeded_parallel_rewind_fork_filter(self) -> None:
+        """DSH parallel rewind-forks (isSeeded=True, delegationDepth=0) are excluded from parent children; delegated children remain."""
+        if not shutil.which("zstd"):
+            self.skipTest("zstd is required")
+
+        def seed_dsh_custom(sid: str, text: str, header_extra: dict) -> Path:
+            p = self.home / ".dsh" / "sessions" / "--tmp-work--" / sid / "session.v4.jsonl.zstd"
+            hdr = {"type": "session", "version": 4, "id": sid, "createdAt": 1791446825469, **header_extra}
+            write_zstd_jsonl(
+                p,
+                [
+                    hdr,
+                    {
+                        "type": "user/message",
+                        "timestamp": "2026-12-15T01:00:00Z",
+                        "data": {"source": {"kind": "user"}, "content": text},
+                    },
+                ],
+            )
+            return p
+
+        parent_sid = "aae4d703-4400-453a-a71d-4aa92ac39462"
+        fork_sid = "a3806359-77a6-4157-9bb1-a488c0ae21e6"
+        deleg_sid = "fd61ec6a-764e-415e-be93-c74f72ff926e"
+        legacy_child_sid = "30aee806-8096-4540-946c-b8f16da1d2a4"
+        seeded_deleg_sid = "5ccbbcdf-7a74-464b-b50b-0244be2ffe1f"
+
+        seed_dsh_custom(parent_sid, "Parent prompt", {"isSeeded": False, "delegationDepth": 0})
+        # Parallel rewind/fork (must NOT be mixed into parent!)
+        seed_dsh_custom(fork_sid, "Seeded parallel rewind fork", {"parentSession": parent_sid, "isSeeded": True, "delegationDepth": 0})
+        # Genuine delegated subagent (must be kept!)
+        seed_dsh_custom(deleg_sid, "Delegated child depth 1", {"parentSession": parent_sid, "isSeeded": False, "delegationDepth": 1})
+        # Legacy synthetic fixture without isSeeded/delegationDepth (backward compatible: kept!)
+        seed_dsh_custom(legacy_child_sid, "Legacy child without isSeeded", {"parentSession": parent_sid})
+        # Seeded delegated child with delegationDepth > 0 (must be kept!)
+        seed_dsh_custom(seeded_deleg_sid, "Seeded delegated depth 1", {"parentSession": parent_sid, "isSeeded": True, "delegationDepth": 1})
+
+        res_parent = mod.read_session(f"dsh:{parent_sid}", view="timeline", include_children=True, home=self.home)
+        self.assertTrue(res_parent["complete"])
+        got_sids = [s["session_id"] for s in res_parent["sources"]]
+        self.assertIn(parent_sid, got_sids)
+        self.assertNotIn(fork_sid, got_sids)
+        self.assertIn(deleg_sid, got_sids)
+        self.assertIn(legacy_child_sid, got_sids)
+        self.assertIn(seeded_deleg_sid, got_sids)
+
+        # Reading the parallel fork directly still works cleanly on its own
+        res_fork = mod.read_session(f"dsh:{fork_sid}", view="timeline", include_children=True, home=self.home)
+        self.assertEqual([s["session_id"] for s in res_fork["sources"]], [fork_sid])
+
+    def test_phase2_find_sessions_post_projection_superseded_annotation(self) -> None:
+        """find_sessions keeps zero false negatives and annotates superseded=bool accurately across all agents with clean AGY DB zero sidecars."""
+        if not shutil.which("rg"):
+            self.skipTest("rg is required")
+
+        import sqlite3
+        from contextlib import closing
+        from unittest import mock
+
+        token = "PHASE2_FIND_NEEDLE_7788"
+
+        # 1. Antigravity (clean SQLite DB): L1 superseded, L3 effective
+        agy_sid = "a903e2d2-9999-4903-8903-a903e2d29999"
+        agy_path = (
+            self.home / ".gemini" / "antigravity-cli" / "brain" / agy_sid / ".system_generated" / "logs" / "transcript_full.jsonl"
+        )
+        write_jsonl(
+            agy_path,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": f"<USER_REQUEST>{token} AGY_SUP</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "AGY_SUP_REPLY"},
+                {"step_index": 0, "type": "USER_INPUT", "content": f"<USER_REQUEST>{token} AGY_EFF</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "AGY_EFF_REPLY"},
+            ],
+        )
+        self._seed_agy_db(agy_sid, [(0, 14, 3), (1, 15, 3)])
+        agy_conv_dir = self.home / ".gemini" / "antigravity-cli" / "conversations"
+        before_sidecars = sorted(p.name for p in agy_conv_dir.iterdir())
+
+        # 2. Grok: L1 superseded, L3 effective
+        grok_sid = "60000099-1111-4600-8600-600000000099"
+        grok_path = self.home / ".grok" / "sessions" / "ws" / grok_sid / "updates.jsonl"
+        write_jsonl(
+            grok_path,
+            [
+                {"params": {"update": {"sessionUpdate": "user_message_chunk", "_meta": {"promptIndex": 0}, "content": {"type": "text", "text": f"{token} GROK_SUP"}}}},
+                {"params": {"update": {"sessionUpdate": "rewind_marker", "target_prompt_index": 0}}},
+                {"params": {"update": {"sessionUpdate": "user_message_chunk", "_meta": {"promptIndex": 0}, "content": {"type": "text", "text": f"{token} GROK_EFF"}}}},
+            ],
+        )
+
+        # 3. Kimi: L2 superseded, L5 effective
+        kimi_sid = "session_70000099-1111-4700-8700-700000000099"
+        kimi_path = self.home / ".kimi-code" / "sessions" / "wd9" / kimi_sid / "agents" / "main" / "wire.jsonl"
+        write_jsonl(
+            kimi_path,
+            [
+                {"type": "metadata", "protocol_version": 2},
+                {"type": "context.append_message", "message": {"id": "km1", "role": "user", "origin": {"kind": "user"}, "content": [{"type": "text", "text": f"{token} KIMI_SUP"}]}},
+                {"type": "context.undo", "count": 1},
+                {"type": "context.append_message", "message": {"id": "km2", "role": "user", "origin": {"kind": "user"}, "content": [{"type": "text", "text": f"{token} KIMI_EFF"}]}},
+            ],
+        )
+
+        # 4. Pi: L2 superseded, L3 effective
+        pi_sid = "80000099-1111-4800-8800-800000000099"
+        pi_path = self.home / ".pi" / "agent" / "sessions" / "--tmp--" / f"2026-12-15_{pi_sid}.jsonl"
+        write_jsonl(
+            pi_path,
+            [
+                {"type": "session", "version": 3, "id": pi_sid, "timestamp": "2026-12-15T01:00:00Z"},
+                {"type": "message", "id": "pi_sup", "parentId": None, "message": {"role": "user", "content": [{"type": "text", "text": f"{token} PI_SUP"}]}},
+                {"type": "message", "id": "pi_eff", "parentId": None, "message": {"role": "user", "content": [{"type": "text", "text": f"{token} PI_EFF"}]}},
+            ],
+        )
+
+        # 5. Claude: L1 superseded, L2 effective
+        cl_sid = "90000099-1111-4900-8900-900000000099"
+        cl_path = self.home / ".claude" / "projects" / "-tmp-proj" / f"{cl_sid}.jsonl"
+        write_jsonl(
+            cl_path,
+            [
+                {"type": "user", "uuid": "c_sup", "parentUuid": None, "isSidechain": False, "message": {"role": "user", "content": f"{token} CLAUDE_SUP"}},
+                {"type": "user", "uuid": "c_eff", "parentUuid": None, "isSidechain": False, "message": {"role": "user", "content": f"{token} CLAUDE_EFF"}},
+            ],
+        )
+
+        # 6. Codex: seg1 L2 effective, seg1 L3 truncated (superseded), unlinked seg L2 superseded
+        csid = "c0de9999-1111-4c0d-8c0d-c0de99990001"
+        crid1 = "c0de9999-2222-4c0d-8c0d-c0de99990002"
+        crid2 = "c0de9999-3333-4c0d-8c0d-c0de99990003"
+        crid_u = "c0de9999-4444-4c0d-8c0d-c0de99990004"
+        chome = self.home / ".codex"
+        cseg1 = chome / "sessions/2026/12/15" / f"rollout-2026-12-15T10-00-00-{csid}_{crid1}.jsonl"
+        cseg2 = chome / "sessions/2026/12/15" / f"rollout-2026-12-15T10-05-00-{csid}_{crid2}.jsonl"
+        cseg_u = chome / "sessions/2026/12/15" / f"rollout-2026-12-15T10-03-00-{csid}_{crid_u}.jsonl"
+        write_jsonl(
+            cseg1,
+            [
+                {"ordinal": 0, "type": "session_meta", "payload": {"id": csid, "rollout_id": crid1}},
+                {"ordinal": 1, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"{token} CODEX_EFF"}]}},
+                {"ordinal": 2, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"{token} CODEX_TRUNC_SUP"}]}},
+            ],
+        )
+        write_jsonl(
+            cseg2,
+            [
+                {"ordinal": 2, "type": "session_meta", "payload": {"id": csid, "rollout_id": crid2, "history_base": {"thread_id": crid1, "end_ordinal_exclusive": 2}}},
+                {"ordinal": 3, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"{token} CODEX_HEAD_EFF"}]}},
+            ],
+        )
+        write_jsonl(
+            cseg_u,
+            [
+                {"ordinal": 2, "type": "session_meta", "payload": {"id": csid, "rollout_id": crid_u}},
+                {"ordinal": 3, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"{token} CODEX_UNLINKED_SUP"}]}},
+            ],
+        )
+        with closing(sqlite3.connect(chome / "state_5.sqlite")) as conn, conn:
+            conn.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, updated_at INTEGER)")
+            conn.execute("INSERT INTO threads VALUES (?, ?, ?)", (csid, str(cseg2), int(self.now)))
+
+        # 7. DSH (non-projected): superseded=False
+        dsh_sid = "d5400099-1111-4d54-8d54-d54000990001"
+        if shutil.which("zstd"):
+            self._seed_dsh(dsh_sid, f"{token} DSH_EFF")
+
+        with mock.patch.object(
+            mod.session_projection,
+            "project_source_file",
+            wraps=mod.session_projection.project_source_file,
+        ) as spy_proj:
+            res = mod.find_sessions(
+                token,
+                days=14,
+                limit=50,
+                all_matches_per_session=True,
+                home=self.home,
+                now=self.now,
+            )
+
+        # Each of the 5 projected files matched twice, yet must be projected AT MOST ONCE (5 calls total)
+        self.assertEqual(spy_proj.call_count, 5)
+        # Clean AGY DB MUST have zero newly created -wal/-shm sidecars
+        self.assertEqual(sorted(p.name for p in agy_conv_dir.iterdir()), before_sidecars)
+
+        by_marker: dict[str, bool] = {}
+        for h in res["hits"]:
+            self.assertIsInstance(h.get("superseded"), bool)
+            snip = h["snippet"]
+            for label in (
+                "AGY_SUP",
+                "AGY_EFF",
+                "GROK_SUP",
+                "GROK_EFF",
+                "KIMI_SUP",
+                "KIMI_EFF",
+                "PI_SUP",
+                "PI_EFF",
+                "CLAUDE_SUP",
+                "CLAUDE_EFF",
+                "CODEX_EFF",
+                "CODEX_TRUNC_SUP",
+                "CODEX_HEAD_EFF",
+                "CODEX_UNLINKED_SUP",
+                "DSH_EFF",
+            ):
+                if label in snip:
+                    by_marker[label] = h["superseded"]
+
+        expected = {
+            "AGY_SUP": True,
+            "AGY_EFF": False,
+            "GROK_SUP": True,
+            "GROK_EFF": False,
+            "KIMI_SUP": True,
+            "KIMI_EFF": False,
+            "PI_SUP": True,
+            "PI_EFF": False,
+            "CLAUDE_SUP": True,
+            "CLAUDE_EFF": False,
+            "CODEX_EFF": False,
+            "CODEX_TRUNC_SUP": True,
+            "CODEX_HEAD_EFF": False,
+            "CODEX_UNLINKED_SUP": True,
+        }
+        if shutil.which("zstd"):
+            expected["DSH_EFF"] = False
+        self.assertEqual(by_marker, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

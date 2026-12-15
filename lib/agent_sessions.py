@@ -1136,12 +1136,45 @@ def iter_decoded_lines(path: Path) -> Iterator[str]:
         yield raw.decode("utf-8", errors="replace")
 
 
+def _projected_first_user_preview(sf: SessionFile) -> str:
+    """Return the first effective non-noise user prompt via single-file projection."""
+    try:
+        projection = session_projection.project_source_file(
+            sf.agent,
+            sf.path,
+            sf.session_id,
+            is_live_active=False,
+        )
+        evs, _, _, _, _ = _parse_timeline_events_with_stats(
+            sf.agent,
+            sf.path,
+            full=False,
+            projection=projection,
+            include_superseded=False,
+            expected_sid=sf.session_id,
+            for_reader=True,
+        )
+    except (OSError, RuntimeError):
+        return ""
+    for ev in evs:
+        if ev.get("kind") == "user":
+            txt = str(ev.get("text") or "").strip()
+            if txt and not is_noise_user_text(txt):
+                return clean_preview(txt)
+    return ""
+
+
 def extract_preview(
     sf: SessionFile,
     *,
     max_ordinal_exclusive: int | None = None,
     max_byte_offset_exclusive: int | None = None,
 ) -> str:
+    can_project = (
+        sf.agent in session_projection.INTRA_FILE_PROJECTION_AGENTS
+        and max_ordinal_exclusive is None
+        and max_byte_offset_exclusive is None
+    )
     if sf.agent == "grok":
         summary = sf.path.parent / "summary.json"
         if summary.is_file():
@@ -1171,8 +1204,11 @@ def extract_preview(
         stack: list[tuple[int, str]] = []
         fallback_texts: list[str] = []
         saw_step_index = False
+        saw_rewind = False
+        head_lines_read = 0
         byte_offset = 0
         for line in iter_head_lines(sf.path):
+            head_lines_read += 1
             line_bytes = len(line.encode("utf-8", errors="replace"))
             if max_byte_offset_exclusive is not None and byte_offset >= max_byte_offset_exclusive:
                 break
@@ -1199,19 +1235,33 @@ def extract_preview(
                 saw_step_index = True
                 while stack and stack[-1][0] >= si:
                     stack.pop()
+                    saw_rewind = True
                 stack.append((si, text))
             elif text:
                 fallback_texts.append(text)
+        if can_project and saw_rewind:
+            return _projected_first_user_preview(sf)
         if saw_step_index:
             for _, text in stack:
                 if text:
                     return clean_preview(text)
         if fallback_texts:
             return clean_preview(fallback_texts[0])
+        if can_project and (head_lines_read >= 80 or byte_offset >= 262144):
+            return _projected_first_user_preview(sf)
         return ""
 
     byte_offset = 0
+    head_lines_read = 0
+    first_proj_preview = ""
+    needs_projection = False
+    seen_pi_parents: set[str | None] = set()
+    seen_claude_user_parents: set[str | None] = set()
+    first_claude_user_parent_set = False
+    first_claude_user_parent: str | None = None
+
     for line in iter_head_lines(sf.path):
+        head_lines_read += 1
         line_bytes = len(line.encode("utf-8", errors="replace"))
         if max_byte_offset_exclusive is not None and byte_offset >= max_byte_offset_exclusive:
             break
@@ -1245,11 +1295,51 @@ def extract_preview(
                 if isinstance(p, dict) and p.get("type") == "user_message":
                     text = str(p.get("message", ""))
         elif sf.agent == "claude":
-            if rec.get("type") == "user" and not rec.get("isMeta"):
+            t = rec.get("type")
+            is_sidechain = rec.get("isSidechain") is True
+            uid = rec.get("uuid")
+            has_uid = isinstance(uid, str) and bool(uid)
+            raw_pid = rec.get("parentUuid")
+            has_valid_pid = raw_pid is None or (isinstance(raw_pid, str) and bool(raw_pid))
+            is_real_user = False
+            if t == "user" and not rec.get("isMeta") and not is_sidechain:
                 msg = rec.get("message")
                 if isinstance(msg, dict):
-                    text = extract_text_from_content(msg.get("content"))
+                    content = msg.get("content")
+                    is_pure_tool_result = isinstance(content, list) and bool(content) and all(
+                        isinstance(b, dict) and b.get("type") == "tool_result" for b in content
+                    )
+                    if not is_pure_tool_result:
+                        is_real_user = True
+                        text = extract_text_from_content(content)
+            if can_project and not is_sidechain and has_uid and has_valid_pid:
+                if is_real_user:
+                    if raw_pid in seen_claude_user_parents:
+                        needs_projection = True
+                        break
+                    seen_claude_user_parents.add(raw_pid)
+                    if not first_claude_user_parent_set:
+                        first_claude_user_parent = raw_pid
+                        first_claude_user_parent_set = True
+                elif (
+                    first_claude_user_parent_set
+                    and t in ("assistant", "system")
+                    and not (t == "system" and rec.get("subtype") == "compact_boundary")
+                    and raw_pid == first_claude_user_parent
+                ):
+                    needs_projection = True
+                    break
         elif sf.agent == "pi":
+            if can_project and rec.get("type") != "session":
+                eid = rec.get("id")
+                if isinstance(eid, str) and eid:
+                    raw_pid = rec.get("parentId")
+                    if raw_pid is None or raw_pid == "" or isinstance(raw_pid, str):
+                        norm_pid = None if (raw_pid is None or raw_pid == "") else raw_pid
+                        if norm_pid in seen_pi_parents:
+                            needs_projection = True
+                            break
+                        seen_pi_parents.add(norm_pid)
             if rec.get("type") == "message":
                 msg = rec.get("message")
                 if isinstance(msg, dict) and msg.get("role") == "user":
@@ -1264,13 +1354,32 @@ def extract_preview(
         elif sf.agent == "grok":
             params = rec.get("params")
             upd = params.get("update") if isinstance(params, dict) else None
-            if isinstance(upd, dict) and upd.get("sessionUpdate") == "user_message_chunk":
-                text = extract_text_from_content(upd.get("content"))
+            if isinstance(upd, dict):
+                su = upd.get("sessionUpdate")
+                if can_project and su == "rewind_marker":
+                    needs_projection = True
+                    break
+                if su == "user_message_chunk":
+                    text = extract_text_from_content(upd.get("content"))
         elif sf.agent == "kimi":
-            if rec.get("type") == "context.append_message":
+            t = rec.get("type")
+            if can_project and t in ("agent.switched", "context.undo"):
+                needs_projection = True
+                break
+            if t == "context.append_message":
                 msg = rec.get("message")
                 if isinstance(msg, dict) and msg.get("role") == "user":
-                    text = extract_text_from_content(msg.get("content"))
+                    origin = (
+                        msg.get("origin")
+                        if msg.get("origin") is not None
+                        else rec.get("origin")
+                    )
+                    if origin is None or (isinstance(origin, dict) and origin.get("kind") == "user"):
+                        text = extract_text_from_content(msg.get("content"))
+            elif t == "turn.prompt":
+                origin = rec.get("origin")
+                if origin is None or (isinstance(origin, dict) and origin.get("kind") == "user"):
+                    text = extract_text_from_content(rec.get("input"))
             elif rec.get("role") == "user":
                 text = extract_text_from_content(rec.get("content"))
         elif sf.agent == "mcode":
@@ -1279,7 +1388,18 @@ def extract_preview(
                 text = _extract_mcode_user_text(msg)
 
         if text and not is_noise_user_text(text):
-            return clean_preview(text)
+            if can_project:
+                if not first_proj_preview:
+                    first_proj_preview = clean_preview(text)
+            else:
+                return clean_preview(text)
+
+    if can_project:
+        if needs_projection or (
+            not first_proj_preview and (head_lines_read >= 80 or byte_offset >= 262144)
+        ):
+            return _projected_first_user_preview(sf)
+        return first_proj_preview
     if sf.agent == "mcode":
         return _mcode_sqlite_preview(sf.session_id, sf.path)
     return ""
@@ -1692,6 +1812,11 @@ def resolve_session_sources(
                 continue
             hdr = read_first_json(sf.path)
             if hdr and hdr.get("type") == "session":
+                is_seeded = hdr.get("isSeeded") is True
+                depth = hdr.get("delegationDepth")
+                is_delegated = isinstance(depth, int) and not isinstance(depth, bool) and depth > 0
+                if is_seeded and not is_delegated:
+                    continue
                 pid = hdr.get("parentSession")
                 if isinstance(pid, str) and pid:
                     sf.parent_id = pid
@@ -2501,7 +2626,7 @@ def export_sources(
             checked_header = False
             projection: session_projection.LineProjection | None = None
             non_empty_lines: list[int] = []
-            if sf.agent == "antigravity":
+            if sf.agent in session_projection.INTRA_FILE_PROJECTION_AGENTS:
                 projection = session_projection.project_source_file(
                     sf.agent,
                     sf.path,
@@ -2929,10 +3054,27 @@ def _parse_timeline_events_with_stats(
     malformed_lines = 0
     parse_warnings: list[str] = list(projection.warnings) if (projection is not None and projection.warnings) else []
     last_claude_mid: str | None = None
+    last_claude_state: tuple[bool, bool] | None = None
+    grok_chunk_open = False
+    last_grok_state: tuple[bool, bool] | None = None
     last_kimi_part_open = False
     last_kimi_turn_id: str | None = None
     last_kimi_prompt_text: str | None = None
+    last_kimi_state: tuple[bool, bool] | None = None
     seen_dsh_call_ids: set[str] = set()
+
+    def _reset_merge_state() -> None:
+        nonlocal last_claude_mid, last_claude_state
+        nonlocal grok_chunk_open, last_grok_state
+        nonlocal last_kimi_part_open, last_kimi_turn_id, last_kimi_prompt_text, last_kimi_state
+        last_claude_mid = None
+        last_claude_state = None
+        grok_chunk_open = False
+        last_grok_state = None
+        last_kimi_part_open = False
+        last_kimi_turn_id = None
+        last_kimi_prompt_text = None
+        last_kimi_state = None
 
     def fmt(text: str) -> str:
         return text.strip() if full else clean_preview(text, 300)
@@ -3050,6 +3192,7 @@ def _parse_timeline_events_with_stats(
         )
         if range_superseded and not include_superseded:
             superseded_records += 1
+            _reset_merge_state()
             continue
 
         proj_superseded = False
@@ -3058,15 +3201,23 @@ def _parse_timeline_events_with_stats(
             if idx in projection.superseded_lines:
                 if not include_superseded:
                     superseded_records += 1
+                    _reset_merge_state()
                     continue
                 proj_superseded = True
             elif idx in projection.unknown_lines or idx not in projection.effective_lines:
                 if not include_superseded:
+                    _reset_merge_state()
                     continue
                 proj_unverified = True
 
         mark_superseded = include_superseded and (range_superseded or proj_superseded)
         mark_unverified = include_superseded and proj_unverified and not mark_superseded
+        cur_state = (mark_superseded, mark_unverified)
+        same_last_state = (
+            bool(events)
+            and bool(events[-1].get("superseded")) == bool(mark_superseded)
+            and bool(events[-1].get("unverified")) == bool(mark_unverified)
+        )
         ev_start = len(events)
 
         ts = rec.get("timestamp") or rec.get("created_at") or rec.get("time") or ""
@@ -3149,6 +3300,10 @@ def _parse_timeline_events_with_stats(
 
         elif agent == "claude":
             t = rec.get("type")
+            if t in ("user", "assistant"):
+                if last_claude_state is not None and last_claude_state != cur_state:
+                    last_claude_mid = None
+                last_claude_state = cur_state
             if t == "user" and not rec.get("isMeta") and (not for_reader or not rec.get("isCompactSummary")):
                 msg = rec.get("message")
                 if not isinstance(msg, dict):
@@ -3186,6 +3341,7 @@ def _parse_timeline_events_with_stats(
                         and last_claude_mid == msg_id
                         and events
                         and events[-1]["kind"] == "assistant"
+                        and same_last_state
                     ):
                         events[-1]["text"] = _join_text_blocks([events[-1]["text"], fmt(txt)])
                         if ts:
@@ -3354,11 +3510,22 @@ def _parse_timeline_events_with_stats(
             if not isinstance(upd, dict):
                 continue
             su = upd.get("sessionUpdate")
-            if su in ("user_message_chunk", "agent_message_chunk"):
+            if su in ("rewind_marker", "compaction_checkpoint"):
+                grok_chunk_open = False
+                last_grok_state = None
+            elif su in ("user_message_chunk", "agent_message_chunk"):
+                if last_grok_state is not None and last_grok_state != cur_state:
+                    grok_chunk_open = False
+                last_grok_state = cur_state
                 txt = extract_text_from_content(upd.get("content"))
                 kind = "user" if su == "user_message_chunk" else "assistant"
                 if full:
-                    if events and events[-1]["kind"] == kind:
+                    if (
+                        grok_chunk_open
+                        and events
+                        and events[-1]["kind"] == kind
+                        and same_last_state
+                    ):
                         events[-1]["text"] += txt
                         if for_reader and ts and not events[-1]["ts"]:
                             events[-1]["ts"] = ts
@@ -3371,8 +3538,14 @@ def _parse_timeline_events_with_stats(
                                 "text": txt,
                             }
                         )
+                        grok_chunk_open = True
                 elif txt.strip():
-                    if events and events[-1]["kind"] == kind:
+                    if (
+                        grok_chunk_open
+                        and events
+                        and events[-1]["kind"] == kind
+                        and same_last_state
+                    ):
                         if len(events[-1]["text"]) < 300:
                             events[-1]["text"] = clean_preview(
                                 events[-1]["text"] + txt, 300
@@ -3386,7 +3559,10 @@ def _parse_timeline_events_with_stats(
                                 "text": clean_preview(txt, 300),
                             }
                         )
+                        grok_chunk_open = True
             elif su == "tool_call":
+                grok_chunk_open = False
+                last_grok_state = cur_state
                 events.append(
                     {
                         "line": idx,
@@ -3398,6 +3574,17 @@ def _parse_timeline_events_with_stats(
 
         elif agent == "kimi":
             t = rec.get("type")
+            if t in ("agent.switched", "context.undo", "context.undone", "context.clear"):
+                last_kimi_part_open = False
+                last_kimi_turn_id = None
+                last_kimi_prompt_text = None
+                last_kimi_state = None
+            else:
+                if last_kimi_state is not None and last_kimi_state != cur_state:
+                    last_kimi_part_open = False
+                    last_kimi_turn_id = None
+                    last_kimi_prompt_text = None
+                last_kimi_state = cur_state
             if t == "context.append_message":
                 last_kimi_part_open = False
                 last_kimi_turn_id = None
@@ -3429,6 +3616,7 @@ def _parse_timeline_events_with_stats(
                                 and events
                                 and events[-1]["kind"] == "user"
                                 and events[-1]["text"] == formatted
+                                and same_last_state
                             ):
                                 last_kimi_prompt_text = None
                             else:
@@ -3467,6 +3655,7 @@ def _parse_timeline_events_with_stats(
                                     and same_turn
                                     and events
                                     and events[-1]["kind"] == "assistant"
+                                    and same_last_state
                                 ):
                                     events[-1]["text"] = _join_text_blocks(
                                         [events[-1]["text"], txt], strip=False
@@ -4320,6 +4509,172 @@ def _parse_rg_match_hit(
     )
 
 
+def _annotate_find_hits_superseded(
+    hits: list[dict[str, Any]],
+    *,
+    logical_by_path: Mapping[str, LogicalSession],
+    codex_home: Path | None,
+    meta_cache: dict[Any, dict[str, Any] | None],
+    rollout_index: dict[str, Path],
+) -> None:
+    """Attach post-search ``superseded`` boolean flags without filtering hits."""
+    if not hits:
+        return
+
+    proj_cache: dict[tuple[str, str, str], session_projection.LineProjection | None] = {}
+    codex_hit_sids = [
+        h["session_id"]
+        for h in hits
+        if h.get("agent") == "codex" and isinstance(h.get("session_id"), str) and h["session_id"]
+    ]
+    sqlite_rows_by_sid: dict[str, list[Path]] | None = None
+    if codex_home is not None and codex_hit_sids:
+        sqlite_rows_by_sid = codex_sessions.query_sqlite_rollout_paths_batch_all(
+            codex_hit_sids, codex_home
+        )
+
+    codex_lineage_cache: dict[
+        tuple[str, bool],
+        dict[tuple[Path, int, int], tuple[int | None, int | None]] | None,
+    ] = {}
+    bounded_codex_checks: dict[
+        tuple[str, int | None, int | None],
+        list[tuple[dict[str, Any], int]],
+    ] = {}
+
+    for h in hits:
+        agent = str(h.get("agent") or "")
+        path_str = str(h.get("path") or "")
+        sid = str(h.get("session_id") or "")
+        line_num = h.get("line")
+        valid_line = isinstance(line_num, int) and not isinstance(line_num, bool) and line_num > 0
+
+        if agent in session_projection.INTRA_FILE_PROJECTION_AGENTS:
+            ckey = (agent, path_str, sid)
+            if ckey not in proj_cache:
+                try:
+                    proj_cache[ckey] = session_projection.project_source_file(
+                        agent,
+                        Path(path_str),
+                        sid,
+                        is_live_active=False,
+                        timeout_s=0.05,
+                    )
+                except OSError:
+                    proj_cache[ckey] = None
+            proj = proj_cache[ckey]
+            h["superseded"] = bool(
+                proj is not None
+                and valid_line
+                and line_num in proj.superseded_lines
+            )
+            continue
+
+        if agent == "codex" and codex_home is not None:
+            ls = logical_by_path.get(path_str)
+            if ls is None:
+                h["superseded"] = False
+                continue
+            lkey = (ls.session_id, ls.is_subagent)
+            if lkey not in codex_lineage_cache:
+                raw_sqlite_paths = (
+                    sqlite_rows_by_sid.get(ls.session_id, [])
+                    if sqlite_rows_by_sid is not None
+                    else []
+                )
+                need_lineage = len(ls.segments) > 1
+                if not need_lineage and len(ls.segments) == 1 and raw_sqlite_paths:
+                    seg0_key = _meta_cache_key(ls.segments[0].path)
+                    first_raw = raw_sqlite_paths[0]
+                    if not (first_raw.is_file() and _meta_cache_key(first_raw) == seg0_key):
+                        need_lineage = True
+                if not need_lineage:
+                    codex_lineage_cache[lkey] = None
+                else:
+                    sqlite_path = _pick_verified_sqlite_head_from_rows(
+                        ls.session_id,
+                        raw_sqlite_paths,
+                        codex_home,
+                        meta_cache=meta_cache,
+                        rollout_index=rollout_index,
+                    )
+                    cand_paths = [s.path for s in ls.segments]
+                    if sqlite_path is not None:
+                        skey = _meta_cache_key(sqlite_path)
+                        if all(_meta_cache_key(p) != skey for p in cand_paths):
+                            cand_paths.append(sqlite_path)
+                    effective, _, _ = codex_sessions.resolve_effective_lineage(
+                        ls.session_id,
+                        cand_paths,
+                        sqlite_path=sqlite_path,
+                        codex_home=codex_home,
+                        meta_cache=meta_cache,
+                        rollout_index=rollout_index,
+                    )
+                    if not effective:
+                        codex_lineage_cache[lkey] = None
+                    else:
+                        codex_lineage_cache[lkey] = {
+                            _meta_cache_key(seg["path"]): (
+                                seg.get("end_ordinal_exclusive"),
+                                seg.get("end_byte_offset"),
+                            )
+                            for seg in effective
+                        }
+            eff_map = codex_lineage_cache[lkey]
+            if eff_map is None:
+                h["superseded"] = False
+                continue
+            hit_key = _meta_cache_key(Path(path_str))
+            if hit_key not in eff_map:
+                h["superseded"] = True
+                continue
+            end_ord, end_byte = eff_map[hit_key]
+            if (end_ord is None and end_byte is None) or not valid_line:
+                h["superseded"] = False
+                continue
+            h["superseded"] = False
+            bounded_codex_checks.setdefault((path_str, end_ord, end_byte), []).append((h, line_num))
+            continue
+
+        h["superseded"] = False
+
+    for (path_str, end_ord, end_byte), entries in bounded_codex_checks.items():
+        targets = {ln for _, ln in entries}
+        max_target = max(targets)
+        line_superseded: dict[int, bool] = {}
+        byte_offset = 0
+        try:
+            for idx, raw_bytes in enumerate(iter_raw_bytes_lines(Path(path_str)), 1):
+                line_start = byte_offset
+                byte_offset += len(raw_bytes)
+                if idx in targets:
+                    ord_v: int | None = None
+                    try:
+                        rec = json.loads(raw_bytes.decode("utf-8", errors="replace").strip())
+                        if isinstance(rec, dict):
+                            ro = rec.get("ordinal")
+                            if isinstance(ro, int) and not isinstance(ro, bool):
+                                ord_v = ro
+                    except Exception:
+                        pass
+                    line_superseded[idx] = not _record_in_range(
+                        line_start,
+                        byte_offset,
+                        ord_v,
+                        end_ord,
+                        end_byte,
+                        is_codex=True,
+                    )
+                if idx >= max_target:
+                    break
+        except (OSError, RuntimeError):
+            continue
+        for h, ln in entries:
+            if ln in line_superseded:
+                h["superseded"] = line_superseded[ln]
+
+
 def find_sessions(
     pattern: str,
     agents: list[str] | None = None,
@@ -4363,12 +4718,14 @@ def find_sessions(
         now=now,
     )
     logical_mtime_by_path: dict[str, float] = {}
+    logical_by_path: dict[str, LogicalSession] = {}
     hot: list[SessionFile] = []
     for ls in hot_logical:
         lm = ls.mtime
         for sf in ls.segments:
             hot.append(sf)
             logical_mtime_by_path[str(sf.path)] = lm
+            logical_by_path[str(sf.path)] = ls
     # Order search batches by logical-session recency so active sessions with hits
     # in older segments still rank ahead of stale sessions.
     hot.sort(key=lambda s: (logical_mtime_by_path.get(str(s.path), s.mtime), s.mtime), reverse=True)
@@ -4494,6 +4851,14 @@ def find_sessions(
                 hits.append(h)
                 if len(hits) >= limit:
                     break
+
+    _annotate_find_hits_superseded(
+        hits,
+        logical_by_path=logical_by_path,
+        codex_home=chome,
+        meta_cache=meta_cache,
+        rollout_index=rindex,
+    )
 
     return {
         "command": "find",
@@ -4717,7 +5082,7 @@ def read_session(
                     (ir.get("end_ordinal_exclusive"), ir.get("end_byte_offset"), True)
                 )
         projection: session_projection.LineProjection | None = None
-        if sf.agent == "antigravity":
+        if sf.agent in session_projection.INTRA_FILE_PROJECTION_AGENTS:
             projection = session_projection.project_source_file(
                 sf.agent,
                 sf.path,
@@ -5222,7 +5587,7 @@ def _scan_last_assistant_backward(
     max_scan_bytes: int = 16 * 1024 * 1024,
 ) -> _LastAssistantResult | None:
     """Fast-path backward scan from EOF for the latest untruncated assistant reply."""
-    if agent == "grok" or _is_zstd_path(path):
+    if agent in session_projection.INTRA_FILE_PROJECTION_AGENTS or _is_zstd_path(path):
         return None
     try:
         file_size = path.stat().st_size
@@ -5557,7 +5922,7 @@ def _collect_planned_reader_events(
                     (ir.get("end_ordinal_exclusive"), ir.get("end_byte_offset"), True)
                 )
         projection: session_projection.LineProjection | None = None
-        if sf.agent == "antigravity":
+        if sf.agent in session_projection.INTRA_FILE_PROJECTION_AGENTS:
             projection = session_projection.project_source_file(
                 sf.agent,
                 sf.path,
@@ -6144,7 +6509,7 @@ def open_pane_session(
         tried_active_path = False
 
         if (
-            item.agent not in ("antigravity", "grok")
+            item.agent not in session_projection.INTRA_FILE_PROJECTION_AGENTS
             and expected_active_path is not None
             and expected_active_path.is_file()
             and not _is_zstd_path(expected_active_path)
@@ -6172,7 +6537,7 @@ def open_pane_session(
             if not tried_active_path:
                 tail_plan = plans[-1]
                 if (
-                    tail_plan.sf.agent not in ("grok", "antigravity")
+                    tail_plan.sf.agent not in session_projection.INTRA_FILE_PROJECTION_AGENTS
                     and not _is_zstd_path(tail_plan.sf.path)
                     and not tail_plan.inherited_ranges
                     and not tail_plan.explicit_history_base
@@ -7507,7 +7872,9 @@ def render_preview(
         body_lines: list[str] = []
         shown: list[dict[str, Any]] = []
         tail_truncated = False
-        if plans and all(p.sf.agent == "antigravity" for p in plans):
+        if plans and all(
+            p.sf.agent in session_projection.INTRA_FILE_PROJECTION_AGENTS for p in plans
+        ):
             turns: list[dict[str, Any]] = []
             for plan in plans:
                 sf = plan.sf
@@ -7521,6 +7888,7 @@ def render_preview(
                     projection=projection,
                     include_superseded=False,
                     expected_sid=sf.session_id,
+                    require_header=plan.require_header,
                     expected_inode=plan.expected_inode,
                 )
                 turns.extend(e for e in evs if e.get("kind") in ("user", "assistant"))
@@ -7917,7 +8285,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_read.add_argument(
         "--include-superseded",
         action="store_true",
-        help="Include superseded records from rolled-back Codex rollouts or rewound Antigravity turns",
+        help="Include superseded records from rolled-back or branched sessions (Codex, Antigravity, Grok, Kimi, Pi, Claude)",
     )
     p_read.add_argument("--output-dir", help="Target export directory (must not exist)")
     p_read.add_argument(
@@ -7951,7 +8319,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_open.add_argument(
         "--include-superseded",
         action="store_true",
-        help="With --mode session, include rolled-back Codex or rewound Antigravity turns in folded <details> blocks",
+        help="With --mode session, include superseded/rewound turns (Codex, Antigravity, Grok, Kimi, Pi, Claude) in folded <details> blocks",
     )
     p_open.add_argument(
         "--clean",
