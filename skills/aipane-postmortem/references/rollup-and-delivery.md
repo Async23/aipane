@@ -74,7 +74,7 @@ export AIPANE_POSTMORTEM_REPORT_DIR="$HOME/Vault/Postmortems"
 用户可在自己的全局 `AGENTS.md` 中按需补充如下偏好规则（示例路径请替换为本人实际目录）：
 
 ```markdown
-- 使用 `aipane-postmortem` 完成复盘时，通过 `--report-dir ~/Vault/Postmortems` 将 `.md` 与视觉图同步到个人笔记库；若启用了 `aipane-obsidian-cli`，写入后按该技能契约回读校验；终端交付图片时按本机看图软件规则打开。
+- 使用 `aipane-postmortem` 完成复盘时，通过 `--report-dir ~/Vault/Postmortems` 将 `.md` 与视觉图同步到个人笔记库；若启用了 `aipane-obsidian-cli`，写入后按该技能契约回读校验；终端交付图片时遵循宿主图片交付规则。
 ```
 
 ## 4. 按需跨技能交接（Opt-In，绝不默认自动触发）
