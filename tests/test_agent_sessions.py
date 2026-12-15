@@ -3433,6 +3433,391 @@ class AgentSessionsTest(unittest.TestCase):
             str(ws_mcode),
         )
 
+    def _seed_agy_db(self, sid: str, steps: list[tuple[int, int, int]], *, is_ide: bool = False) -> Path:
+        import sqlite3
+        from contextlib import closing
+
+        root_name = "antigravity" if is_ide else "antigravity-cli"
+        db_path = self.home / ".gemini" / root_name / "conversations" / f"{sid}.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        for p in (db_path, db_path.with_name(db_path.name + "-wal"), db_path.with_name(db_path.name + "-shm")):
+            if p.exists():
+                p.unlink()
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            with conn:
+                conn.execute("CREATE TABLE trajectory_meta (id INTEGER PRIMARY KEY, cascade_id TEXT)")
+                conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER)")
+                conn.execute("INSERT INTO trajectory_meta (cascade_id) VALUES (?)", (sid,))
+                conn.executemany("INSERT INTO steps (idx, step_type, status) VALUES (?, ?, ?)", steps)
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for suffix in ("-wal", "-shm"):
+            sidecar = db_path.with_name(db_path.name + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+        return db_path
+
+    def test_agy_projection_timeline_export_preview_and_list_integration(self) -> None:
+        from unittest import mock
+        import live_sessions
+
+        sid = "a903e2d2-1111-4903-8903-a903e2d20001"
+        tpath = (
+            self.home
+            / ".gemini"
+            / "antigravity-cli"
+            / "brain"
+            / sid
+            / ".system_generated"
+            / "logs"
+            / "transcript_full.jsonl"
+        )
+        media_dir = tpath.parent / "media"
+        media_dir.mkdir(parents=True, exist_ok=True)
+        img_kept = media_dir / "kept.png"
+        img_sup = media_dir / "superseded.png"
+        img_kept.write_bytes(b"\x89PNG\r\n\x1a\nkept-image")
+        img_sup.write_bytes(b"\x89PNG\r\n\x1a\nsuperseded-image")
+
+        # Line 1: step 0 old prompt (will be replaced at Line 3!)
+        # Line 2: step 1 old reply (will be replaced at Line 3!)
+        # Line 3: step 0 replacement prompt (kept, with attachment)
+        # Line 4: step 1 replacement reply (kept)
+        # Line 5: step 2 CHECKPOINT (kept)
+        # Line 6: step 3 rewound prompt (superseded by Line 8, with attachment)
+        # Line 7: step 4 rewound reply + tool_call (superseded by Line 8)
+        # Line 8: step 3 kept prompt (kept)
+        # Line 9: step 4 kept reply (kept)
+        records = [
+            {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-14T08:00:00Z", "content": "<USER_REQUEST>REWOUND_FIRST_PROMPT</USER_REQUEST>"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-14T08:00:05Z", "content": "REWOUND_FIRST_REPLY"},
+            {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-14T08:01:00Z", "content": "<USER_REQUEST>EFFECTIVE_FIRST_PROMPT</USER_REQUEST>", "media": [{"mime_type": "image/png", "uri": img_kept.as_uri()}]},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-14T08:01:05Z", "content": "EFFECTIVE_FIRST_REPLY"},
+            {"step_index": 2, "type": "CHECKPOINT", "created_at": "2026-12-14T08:02:00Z", "content": "checkpoint"},
+            {"step_index": 3, "type": "USER_INPUT", "created_at": "2026-12-14T08:03:00Z", "content": "<USER_REQUEST>REWOUND_SECOND_PROMPT</USER_REQUEST>", "media": [{"mime_type": "image/png", "uri": img_sup.as_uri()}]},
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "created_at": "2026-12-14T08:03:05Z", "content": "REWOUND_SECOND_REPLY", "tool_calls": [{"name": "run_command"}]},
+            {"step_index": 3, "type": "USER_INPUT", "created_at": "2026-12-14T08:04:00Z", "content": "<USER_REQUEST>EFFECTIVE_SECOND_PROMPT</USER_REQUEST>"},
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "created_at": "2026-12-14T08:04:10Z", "content": "EFFECTIVE_SECOND_REPLY"},
+        ]
+        write_jsonl(tpath, records)
+        self._seed_agy_db(sid, [(0, 14, 3), (1, 15, 3), (2, 20, 3), (3, 14, 3), (4, 15, 3)])
+
+        # 1. `read --view timeline` default: clean effective trunk, complete=True, superseded_records==4
+        tl = mod.read_session(f"agy:{sid}", view="timeline", full=True, include_children=False, home=self.home)
+        self.assertTrue(tl["complete"])
+        self.assertEqual(tl["warnings"], [])
+        src = tl["sources"][0]
+        self.assertEqual(src["superseded_records"], 4)
+        self.assertEqual(src["projection"]["verification"], "verified")
+        self.assertEqual(src["projection"]["effective_line_ranges"], [[3, 6], [8, 10]])
+        texts = [e.get("text") for e in src["events"] if "text" in e]
+        self.assertEqual(
+            texts,
+            [
+                "EFFECTIVE_FIRST_PROMPT",
+                "EFFECTIVE_FIRST_REPLY",
+                "EFFECTIVE_SECOND_PROMPT",
+                "EFFECTIVE_SECOND_REPLY",
+            ],
+        )
+
+        # 2. `read --view timeline --include-superseded`: includes superseded records with `"superseded": True`
+        tl_sup = mod.read_session(
+            f"agy:{sid}",
+            view="timeline",
+            full=True,
+            include_children=False,
+            include_superseded=True,
+            home=self.home,
+        )
+        self.assertTrue(tl_sup["complete"])
+        sup_events = tl_sup["sources"][0]["events"]
+        flagged_texts = [e["text"] for e in sup_events if e.get("superseded") and "text" in e]
+        self.assertEqual(
+            flagged_texts,
+            [
+                "REWOUND_FIRST_PROMPT",
+                "REWOUND_FIRST_REPLY",
+                "REWOUND_SECOND_PROMPT",
+                "REWOUND_SECOND_REPLY",
+            ],
+        )
+        # Tool call emitted from superseded PLANNER_RESPONSE is also annotated `"superseded": True`
+        sup_tools = [e for e in sup_events if e.get("kind") == "tool_call"]
+        self.assertEqual(len(sup_tools), 1)
+        self.assertTrue(sup_tools[0].get("superseded"))
+        eff_events = [e for e in sup_events if not e.get("superseded")]
+        self.assertEqual(
+            [e["text"] for e in eff_events],
+            [
+                "EFFECTIVE_FIRST_PROMPT",
+                "EFFECTIVE_FIRST_REPLY",
+                "EFFECTIVE_SECOND_PROMPT",
+                "EFFECTIVE_SECOND_REPLY",
+            ],
+        )
+
+        # 3. `read --view export`: raw bytes & SHA-256 unchanged, manifest annotates effective_line_ranges & attachments
+        exp_dir = self.home / "export-agy-proj"
+        exp = mod.read_session(
+            f"agy:{sid}",
+            view="export",
+            include_children=False,
+            output_dir=str(exp_dir),
+            home=self.home,
+        )
+        self.assertTrue(exp["complete"])
+        self.assertEqual(exp["warnings"], [])
+        msrc = exp["manifest"]["sources"][0]
+        raw_bytes = tpath.read_bytes()
+        self.assertEqual(Path(msrc["exported"]).read_bytes(), raw_bytes)
+        self.assertEqual(msrc["sha256"], hashlib.sha256(raw_bytes).hexdigest())
+        self.assertEqual(msrc["effective_line_ranges"], [[3, 6], [8, 10]])
+        self.assertEqual(msrc["superseded_records"], 4)
+        self.assertEqual(msrc["verification"], "verified")
+        att_by_line = {a["line"]: a for a in msrc["attachments"]}
+        self.assertEqual(set(att_by_line.keys()), {3, 6})
+        self.assertTrue(att_by_line[3]["within_effective_range"])
+        self.assertFalse(att_by_line[6]["within_effective_range"])
+
+        # 4. `list_sessions` / `extract_preview`: head-80 monotonic stack picks EFFECTIVE_FIRST_PROMPT
+        listed = mod.list_sessions(agents=["agy"], days=14, home=self.home, now=self.now)
+        self.assertEqual(listed["count"], 1)
+        self.assertEqual(listed["sessions"][0]["preview"], "EFFECTIVE_FIRST_PROMPT")
+
+        # 5. `render_preview` (both direct session_path and resolved): never leaks rewound head or D<L tail turns
+        sid_prev = "a903e2d2-2222-4903-8903-a903e2d20002"
+        tpath_prev = (
+            self.home
+            / ".gemini"
+            / "antigravity-cli"
+            / "brain"
+            / sid_prev
+            / ".system_generated"
+            / "logs"
+            / "transcript_full.jsonl"
+        )
+        prev_recs: list[dict] = [
+            {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>STALE_HEAD_PROMPT</USER_REQUEST>"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "STALE_HEAD_REPLY"},
+        ]
+        prev_steps: list[tuple[int, int, int]] = []
+        # 6 effective pairs (12 turns > 10 so preview splits into head 3 + gap + tail 5)
+        for i in range(6):
+            u_idx = i * 2
+            a_idx = u_idx + 1
+            prev_recs.append({"step_index": u_idx, "type": "USER_INPUT", "content": f"<USER_REQUEST>KEEP_USER_{i}</USER_REQUEST>"})
+            prev_recs.append({"step_index": a_idx, "type": "PLANNER_RESPONSE", "content": f"KEEP_ASST_{i}"})
+            prev_steps.append((u_idx, 14, 3))
+            prev_steps.append((a_idx, 15, 3))
+        # Trailing rewound pair (steps 12..13 beyond DB max_idx=11)
+        prev_recs.append({"step_index": 12, "type": "USER_INPUT", "content": "<USER_REQUEST>REWOUND_TAIL_PROMPT</USER_REQUEST>"})
+        prev_recs.append({"step_index": 13, "type": "PLANNER_RESPONSE", "content": "REWOUND_TAIL_REPLY"})
+        write_jsonl(tpath_prev, prev_recs)
+        old_ts = self.now - 120
+        os.utime(tpath_prev, (old_ts, old_ts))
+        self._seed_agy_db(sid_prev, prev_steps)
+
+        for use_direct in (False, True):
+            prev_out = mod.render_preview(
+                kind="disk",
+                agent="agy",
+                session_id=sid_prev,
+                home=self.home,
+                session_path=tpath_prev if use_direct else None,
+                environment={"HOME": str(self.home), "NO_COLOR": "1"},
+            )
+            self.assertIn("KEEP_USER_0", prev_out)
+            self.assertIn("KEEP_ASST_5", prev_out)
+            self.assertIn("turns omitted", prev_out)
+            self.assertNotIn("STALE_HEAD_PROMPT", prev_out)
+            self.assertNotIn("STALE_HEAD_REPLY", prev_out)
+            self.assertNotIn("REWOUND_TAIL_PROMPT", prev_out)
+            self.assertNotIn("REWOUND_TAIL_REPLY", prev_out)
+
+        # 6. Degraded DB (`busy_or_unreadable`) -> `complete=False` + warning in timeline & export
+        sid_bad = "a903e2d2-3333-4903-8903-a903e2d20003"
+        tpath_bad = (
+            self.home
+            / ".gemini"
+            / "antigravity-cli"
+            / "brain"
+            / sid_bad
+            / ".system_generated"
+            / "logs"
+            / "transcript_full.jsonl"
+        )
+        write_jsonl(
+            tpath_bad,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>Ask</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Answer"},
+            ],
+        )
+        bad_db = self.home / ".gemini" / "antigravity-cli" / "conversations" / f"{sid_bad}.db"
+        bad_db.parent.mkdir(parents=True, exist_ok=True)
+        bad_db.write_bytes(b"corrupt-db-bytes")
+
+        tl_bad = mod.read_session(f"agy:{sid_bad}", view="timeline", full=True, include_children=False, home=self.home)
+        self.assertFalse(tl_bad["complete"])
+        self.assertTrue(any("agy_db_unverified:busy_or_unreadable" in w for w in tl_bad["warnings"]))
+        self.assertEqual(tl_bad["sources"][0]["projection"]["verification"], "unverified")
+
+        # 7. Active live pane with fresh streaming tail (`D < L` + busy pane): `unknown_lines` marked `"unverified": True` under `--include-superseded`
+        sid_live = "a903e2d2-4444-4903-8903-a903e2d20004"
+        tpath_live = (
+            self.home
+            / ".gemini"
+            / "antigravity-cli"
+            / "brain"
+            / sid_live
+            / ".system_generated"
+            / "logs"
+            / "transcript_full.jsonl"
+        )
+        write_jsonl(
+            tpath_live,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>Confirmed Q</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "Confirmed A"},
+                {"step_index": 2, "type": "USER_INPUT", "content": "<USER_REQUEST>Fresh streaming Q</USER_REQUEST>"},
+            ],
+        )
+        self._seed_agy_db(sid_live, [(0, 14, 3), (1, 15, 3)])
+        live_pane = live_sessions.LivePaneSession(
+            pane_id="%77",
+            coord="0:1.1",
+            session_name="0",
+            window_id="@1",
+            window_index="1",
+            window_name="w",
+            pane_index="1",
+            pane_active=True,
+            window_active=True,
+            current_command="agy",
+            cwd="/tmp",
+            pane_tty="/dev/ttys001",
+            pane_title="Live",
+            agent="antigravity",
+            agent_alias="agy",
+            session_id=sid_live,
+            title="Live",
+            authority="runtime",
+            is_self=True,
+            active_path=str(tpath_live),
+            storage_root="",
+            activity="busy",
+        )
+        with mock.patch.object(live_sessions, "list_live_panes", return_value=[live_pane]):
+            live_res = mod.read_session(
+                pane="%77",
+                view="timeline",
+                full=True,
+                include_children=False,
+                include_superseded=True,
+                home=self.home,
+                environment={"HOME": str(self.home), "TMUX_PANE": "%77"},
+            )
+        self.assertFalse(live_res["complete"])
+        self.assertIn("agy_db_active_tail_unverified", live_res["warnings"])
+        unv = [e for e in live_res["sources"][0]["events"] if e.get("unverified")]
+        self.assertEqual([e["text"] for e in unv], ["Fresh streaming Q"])
+
+        # 8. Whitespace-only AGY USER_INPUT does not short-circuit extract_preview before the real first prompt
+        sid_ws = "a903e2d2-5555-4903-8903-a903e2d20005"
+        tpath_ws = (
+            self.home
+            / ".gemini"
+            / "antigravity-cli"
+            / "brain"
+            / sid_ws
+            / ".system_generated"
+            / "logs"
+            / "transcript_full.jsonl"
+        )
+        write_jsonl(
+            tpath_ws,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST>   \n\t  </USER_REQUEST>"},
+                {"step_index": 1, "type": "USER_INPUT", "content": "   "},
+                {"step_index": 2, "type": "USER_INPUT", "content": "<USER_REQUEST>REAL_NON_BLANK_PROMPT</USER_REQUEST>"},
+            ],
+        )
+        sf_ws = mod.SessionFile("antigravity", sid_ws, tpath_ws, self.now, tpath_ws.stat().st_size)
+        self.assertEqual(mod.extract_preview(sf_ws), "REAL_NON_BLANK_PROMPT")
+
+        # 9. Codex `read --view timeline --include-superseded` annotates `"superseded": True`
+        #    on both truncated tail records (past end_ordinal_exclusive) and unlinked `role == "superseded"` segments
+        import sqlite3
+        from contextlib import closing
+
+        csid = "c0de1234-1111-4c0d-8c0d-c0de12340001"
+        crid1 = "c0de1234-2222-4c0d-8c0d-c0de12340002"
+        crid2 = "c0de1234-3333-4c0d-8c0d-c0de12340003"
+        crid_unlinked = "c0de1234-4444-4c0d-8c0d-c0de12340004"
+        chome = self.home / ".codex"
+        cseg1 = chome / "sessions/2026/12/14" / f"rollout-2026-12-14T10-00-00-{csid}_{crid1}.jsonl"
+        cseg2 = chome / "sessions/2026/12/14" / f"rollout-2026-12-14T10-05-00-{csid}_{crid2}.jsonl"
+        cseg_unlinked = chome / "sessions/2026/12/14" / f"rollout-2026-12-14T10-03-00-{csid}_{crid_unlinked}.jsonl"
+        write_jsonl(
+            cseg1,
+            [
+                {"ordinal": 0, "type": "session_meta", "timestamp": "2026-12-14T02:00:00Z", "payload": {"id": csid, "rollout_id": crid1}},
+                {"ordinal": 1, "type": "response_item", "timestamp": "2026-12-14T02:00:01Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "CODEX_KEPT_USER"}]}},
+                {"ordinal": 2, "type": "response_item", "timestamp": "2026-12-14T02:00:02Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "CODEX_KEPT_ASST"}]}},
+                {"ordinal": 3, "type": "response_item", "timestamp": "2026-12-14T02:00:03Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "CODEX_TRUNCATED_USER"}]}},
+                {"ordinal": 4, "type": "response_item", "timestamp": "2026-12-14T02:00:04Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "CODEX_TRUNCATED_ASST"}]}},
+            ],
+        )
+        write_jsonl(
+            cseg2,
+            [
+                {
+                    "ordinal": 3,
+                    "type": "session_meta",
+                    "timestamp": "2026-12-14T02:05:00Z",
+                    "payload": {
+                        "id": csid,
+                        "rollout_id": crid2,
+                        "history_base": {"thread_id": crid1, "end_ordinal_exclusive": 3},
+                    },
+                },
+                {"ordinal": 4, "type": "response_item", "timestamp": "2026-12-14T02:05:01Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "CODEX_NEW_USER"}]}},
+                {"ordinal": 5, "type": "response_item", "timestamp": "2026-12-14T02:05:02Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "CODEX_NEW_ASST"}]}},
+            ],
+        )
+        write_jsonl(
+            cseg_unlinked,
+            [
+                {"ordinal": 3, "type": "session_meta", "timestamp": "2026-12-14T02:03:00Z", "payload": {"id": csid, "rollout_id": crid_unlinked}},
+                {"ordinal": 4, "type": "response_item", "timestamp": "2026-12-14T02:03:01Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "CODEX_UNLINKED_ASST"}]}},
+            ],
+        )
+        cdb = chome / "state_5.sqlite"
+        with closing(sqlite3.connect(cdb)) as conn, conn:
+            conn.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, updated_at INTEGER)")
+            conn.execute("INSERT INTO threads VALUES (?, ?, ?)", (csid, str(cseg2), int(self.now)))
+
+        codex_sup = mod.read_session(
+            f"codex:{csid}",
+            view="timeline",
+            full=True,
+            include_children=False,
+            include_superseded=True,
+            home=self.home,
+        )
+        self.assertTrue(codex_sup["complete"])
+        by_path = {Path(s["source_path"]): s for s in codex_sup["sources"]}
+        seg1_evs = by_path[cseg1]["events"]
+        self.assertEqual([e["text"] for e in seg1_evs if not e.get("superseded")], ["CODEX_KEPT_USER", "CODEX_KEPT_ASST"])
+        self.assertEqual([e["text"] for e in seg1_evs if e.get("superseded")], ["CODEX_TRUNCATED_USER", "CODEX_TRUNCATED_ASST"])
+        seg2_evs = by_path[cseg2]["events"]
+        self.assertEqual([e["text"] for e in seg2_evs if not e.get("superseded")], ["CODEX_NEW_USER", "CODEX_NEW_ASST"])
+        self.assertEqual([e for e in seg2_evs if e.get("superseded")], [])
+        unlinked_src = by_path[cseg_unlinked]
+        self.assertEqual(unlinked_src["role"], "superseded")
+        self.assertEqual([e["text"] for e in unlinked_src["events"] if e.get("superseded")], ["CODEX_UNLINKED_ASST"])
+
 
 if __name__ == "__main__":
     unittest.main()

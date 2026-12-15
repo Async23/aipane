@@ -192,7 +192,10 @@ To close clean managed reader windows in the configured viewer app on macOS
 
 All actions delegate to `aipane-sessions open` (`--mode last` / `--mode session`
 / `--pin` / `--clean`), and the pane top bar right-click menu invokes them on
-any pane without changing focus.
+any pane without changing focus. By default, reader views show only the current
+effective trunk without mixing rolled-back or rewound turns into the body; run
+`aipane-sessions open --mode session --include-superseded` when you explicitly
+want to inspect superseded history in folded blocks.
 
 By default `@aipane-markdown-app` is empty (`''`), so `aipane-sessions open`
 falls back to `AIPANE_MARKDOWN_APP` or the OS default `.md` handler. To pin a

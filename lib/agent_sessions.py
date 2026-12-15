@@ -36,6 +36,7 @@ if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
 import codex_sessions  # noqa: E402
+import session_projection  # noqa: E402
 
 ALL_AGENTS = ("claude", "codex", "dsh", "grok", "pi", "kimi", "antigravity", "mcode")
 AGENT_ALIASES = {
@@ -1166,6 +1167,48 @@ def extract_preview(
                     return clean_preview(title)
             except Exception:
                 pass
+    elif sf.agent == "antigravity":
+        stack: list[tuple[int, str]] = []
+        fallback_texts: list[str] = []
+        saw_step_index = False
+        byte_offset = 0
+        for line in iter_head_lines(sf.path):
+            line_bytes = len(line.encode("utf-8", errors="replace"))
+            if max_byte_offset_exclusive is not None and byte_offset >= max_byte_offset_exclusive:
+                break
+            byte_offset += line_bytes
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            text = ""
+            if rec.get("type") == "USER_INPUT":
+                raw_txt = str(rec.get("content") or "")
+                m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", raw_txt, re.S)
+                if m:
+                    raw_txt = m.group(1)
+                if raw_txt.strip() and not is_noise_user_text(raw_txt):
+                    text = raw_txt
+            si = rec.get("step_index")
+            if type(si) is int and si >= 0:
+                saw_step_index = True
+                while stack and stack[-1][0] >= si:
+                    stack.pop()
+                stack.append((si, text))
+            elif text:
+                fallback_texts.append(text)
+        if saw_step_index:
+            for _, text in stack:
+                if text:
+                    return clean_preview(text)
+        if fallback_texts:
+            return clean_preview(fallback_texts[0])
+        return ""
 
     byte_offset = 0
     for line in iter_head_lines(sf.path):
@@ -1201,12 +1244,6 @@ def extract_preview(
                 p = rec.get("payload")
                 if isinstance(p, dict) and p.get("type") == "user_message":
                     text = str(p.get("message", ""))
-        elif sf.agent == "antigravity":
-            if rec.get("type") == "USER_INPUT":
-                text = str(rec.get("content", ""))
-                m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", text, re.S)
-                if m:
-                    text = m.group(1)
         elif sf.agent == "claude":
             if rec.get("type") == "user" and not rec.get("isMeta"):
                 msg = rec.get("message")
@@ -2430,6 +2467,7 @@ def export_sources(
     complete: bool = True,
     warnings: list[str] | None = None,
     source_plans: list[_SourcePlan] | None = None,
+    is_live_active: bool = False,
 ) -> dict[str, Any]:
     if output_dir.exists():
         raise FileExistsError(f"output directory already exists: {output_dir}")
@@ -2461,6 +2499,18 @@ def export_sources(
             ordinal_end: int | None = None
             sid_conflict_reason: str | None = None
             checked_header = False
+            projection: session_projection.LineProjection | None = None
+            non_empty_lines: list[int] = []
+            if sf.agent == "antigravity":
+                projection = session_projection.project_source_file(
+                    sf.agent,
+                    sf.path,
+                    sf.session_id,
+                    is_live_active=(is_live_active and sf.session_id == session_id),
+                )
+                if projection.warnings:
+                    out_complete = False
+                    out_warnings.extend(projection.warnings)
 
             cur_inode = _inode_pair(sf.path)
             inode_changed = (
@@ -2563,6 +2613,8 @@ def export_sources(
                     )
 
                     if stripped:
+                        if projection is not None and projection.effective_lines is None:
+                            non_empty_lines.append(line_no)
                         within_range = (
                             any(
                                 _record_in_range(
@@ -2583,7 +2635,16 @@ def export_sources(
                         for entry in extracted:
                             rel_name = Path(entry["path"]).name
                             entry["path"] = str(final_attachments_dir / rel_name)
-                            if has_any_bound:
+                            if projection is not None:
+                                proj_within = (
+                                    (line_no in projection.effective_lines)
+                                    if projection.effective_lines is not None
+                                    else True
+                                )
+                                entry["within_effective_range"] = (
+                                    (within_range and proj_within) if has_any_bound else proj_within
+                                )
+                            elif has_any_bound:
                                 entry["within_effective_range"] = within_range
                         attachments_meta.extend(extracted)
 
@@ -2639,6 +2700,17 @@ def export_sources(
                 source_entry["end_byte_offset"] = plan.end_byte_offset
             if plan.inherited_ranges:
                 source_entry["inherited_ranges"] = plan.inherited_ranges
+            if projection is not None:
+                source_entry["verification"] = projection.verification
+                source_entry["effective_line_ranges"] = (
+                    projection.effective_line_ranges
+                    if projection.effective_lines is not None
+                    else session_projection.coalesce_line_ranges(non_empty_lines)
+                )
+                if projection.superseded_records > 0:
+                    source_entry["superseded_records"] = projection.superseded_records
+                if projection.unknown_records > 0:
+                    source_entry["unknown_records"] = projection.unknown_records
             manifest_sources.append(source_entry)
 
         manifest = {
@@ -2848,12 +2920,14 @@ def _parse_timeline_events_with_stats(
     require_header: bool = False,
     expected_inode: tuple[int, int] | None = None,
     for_reader: bool = False,
+    projection: session_projection.LineProjection | None = None,
+    include_superseded: bool = False,
 ) -> tuple[list[dict[str, Any]], int, int, int, list[str]]:
     events: list[dict[str, Any]] = []
     total_records = 0
     superseded_records = 0
     malformed_lines = 0
-    parse_warnings: list[str] = []
+    parse_warnings: list[str] = list(projection.warnings) if (projection is not None and projection.warnings) else []
     last_claude_mid: str | None = None
     last_kimi_part_open = False
     last_kimi_turn_id: str | None = None
@@ -2908,7 +2982,8 @@ def _parse_timeline_events_with_stats(
         total_records += 1
 
         if (
-            checked_header
+            not include_superseded
+            and checked_header
             and all(eb is not None for _, eb in all_ranges)
             and filter_byte_bounds
             and line_start >= filter_byte_bounds[-1]
@@ -2962,7 +3037,7 @@ def _parse_timeline_events_with_stats(
         _observe_range_checks(
             range_checks, line_start, byte_offset, ord_v, is_codex=(agent == "codex")
         )
-        if not any(
+        range_superseded = not any(
             _record_in_range(
                 line_start,
                 byte_offset,
@@ -2972,9 +3047,27 @@ def _parse_timeline_events_with_stats(
                 is_codex=(agent == "codex"),
             )
             for eo, eb in all_ranges
-        ):
+        )
+        if range_superseded and not include_superseded:
             superseded_records += 1
             continue
+
+        proj_superseded = False
+        proj_unverified = False
+        if projection is not None and projection.effective_lines is not None:
+            if idx in projection.superseded_lines:
+                if not include_superseded:
+                    superseded_records += 1
+                    continue
+                proj_superseded = True
+            elif idx in projection.unknown_lines or idx not in projection.effective_lines:
+                if not include_superseded:
+                    continue
+                proj_unverified = True
+
+        mark_superseded = include_superseded and (range_superseded or proj_superseded)
+        mark_unverified = include_superseded and proj_unverified and not mark_superseded
+        ev_start = len(events)
 
         ts = rec.get("timestamp") or rec.get("created_at") or rec.get("time") or ""
         if isinstance(ts, (int, float)):
@@ -3491,6 +3584,13 @@ def _parse_timeline_events_with_stats(
                                     "tool": block.get("name"),
                                 }
                             )
+
+        if mark_superseded and len(events) > ev_start:
+            for ev in events[ev_start:]:
+                ev["superseded"] = True
+        elif mark_unverified and len(events) > ev_start:
+            for ev in events[ev_start:]:
+                ev["unverified"] = True
 
     if full and (agent == "grok" or (agent == "kimi" and for_reader)):
         for ev in events:
@@ -4426,6 +4526,7 @@ def read_session(
     include_superseded: bool = False,
 ) -> dict[str, Any]:
     resolved_pane_info: dict[str, Any] | None = None
+    pane_is_active = False
     expected_active_path: Path | None = None
     pane_codex_home: Path | None = None
     unknown_pane_codex_home = False
@@ -4474,6 +4575,7 @@ def read_session(
                 unknown_pane_codex_home = True
         if target_pane.agent == "mcode" and target_pane.storage_root:
             env["MINIMAX_DATA_DIR"] = target_pane.storage_root
+        pane_is_active = target_pane.activity in ("busy", "waiting")
         resolved_pane_info = target_pane.as_dict()
 
     if not session_id:
@@ -4579,6 +4681,7 @@ def read_session(
             complete=complete,
             warnings=warnings,
             source_plans=plans,
+            is_live_active=pane_is_active,
         )
         payload: dict[str, Any] = {
             "command": "read",
@@ -4613,18 +4716,28 @@ def read_session(
                 validation_ranges.append(
                     (ir.get("end_ordinal_exclusive"), ir.get("end_byte_offset"), True)
                 )
+        projection: session_projection.LineProjection | None = None
+        if sf.agent == "antigravity":
+            projection = session_projection.project_source_file(
+                sf.agent,
+                sf.path,
+                sf.session_id,
+                is_live_active=(pane_is_active and sf.session_id == session_id),
+            )
         try:
             evs, records, superseded_count, malformed_count, parse_warnings = _parse_timeline_events_with_stats(
                 sf.agent,
                 sf.path,
                 full=full,
-                max_ordinal_exclusive=bound_ord,
-                max_byte_offset_exclusive=bound_byte,
+                max_ordinal_exclusive=plan.end_ordinal_exclusive,
+                max_byte_offset_exclusive=plan.end_byte_offset,
                 extra_ranges=plan.inherited_ranges,
                 validation_ranges=validation_ranges,
                 expected_sid=sf.session_id,
                 require_header=plan.require_header,
                 expected_inode=plan.expected_inode,
+                projection=projection,
+                include_superseded=(include_superseded and not preserve_bounds),
             )
         except (OSError, RuntimeError) as exc:
             complete = False
@@ -4640,6 +4753,9 @@ def read_session(
             warnings.append(
                 f"malformed_record_lines: skipped {malformed_count} malformed/truncated line(s) in {sf.path}"
             )
+        if include_superseded and plan.role == "superseded":
+            for ev in evs:
+                ev["superseded"] = True
         if effective_max is not None and effective_max > 0:
             truncated = len(evs) > effective_max
             out_events = evs[:effective_max]
@@ -4660,11 +4776,31 @@ def read_session(
             src_entry["role"] = plan.role
         if bound_ord is not None:
             src_entry["superseded_from_ordinal"] = bound_ord
+        if bound_ord is not None or superseded_count > 0:
             src_entry["superseded_records"] = superseded_count
         if bound_byte is not None:
             src_entry["end_byte_offset"] = bound_byte
         if plan.inherited_ranges:
             src_entry["inherited_ranges"] = plan.inherited_ranges
+        if projection is not None and (
+            projection.effective_lines is not None
+            or projection.superseded_records > 0
+            or projection.unknown_records > 0
+            or projection.verification != "verified"
+            or bool(projection.warnings)
+        ):
+            proj_info: dict[str, Any] = {
+                "verification": projection.verification,
+                "effective_line_ranges": projection.effective_line_ranges,
+                "superseded_records": projection.superseded_records,
+            }
+            if projection.unknown_records > 0:
+                proj_info["unknown_records"] = projection.unknown_records
+            if projection.max_effective_step is not None:
+                proj_info["max_effective_step"] = projection.max_effective_step
+            if projection.db_status is not None:
+                proj_info["db_status"] = projection.db_status
+            src_entry["projection"] = proj_info
         all_sources.append(src_entry)
     result: dict[str, Any] = {
         "command": "read",
@@ -5270,6 +5406,7 @@ def _resolve_pane_source_plans(
     *,
     env: dict[str, str],
     home: Path | None = None,
+    include_superseded: bool = False,
 ) -> tuple[list[_SourcePlan], list[str]]:
     session_id = item.session_id
     agent = item.agent
@@ -5309,7 +5446,7 @@ def _resolve_pane_source_plans(
                 environment=local_env,
                 meta_cache=meta_cache,
                 rollout_index=rollout_index,
-                include_superseded=False,
+                include_superseded=include_superseded,
             )
             target_agent = sources[0].agent
         except FileNotFoundError:
@@ -5353,20 +5490,62 @@ def _resolve_pane_source_plans(
         unknown_codex_home=unknown_pane_codex_home,
         environment=local_env,
         expected_active_path=expected_active_path,
-        include_superseded=False,
+        include_superseded=include_superseded,
         meta_cache=meta_cache,
         rollout_index=rollout_index,
     )
     return plans, warnings
 
 
+def _codex_active_path_fast_scan_safe(item: Any, expected_active_path: Path) -> bool:
+    """Return True only when Codex `expected_active_path` matches SQLite or SQLite has no row/errors."""
+    chome: Path | None = None
+    if item.storage_root:
+        chome = Path(item.storage_root).expanduser()
+    else:
+        inferred = codex_sessions.infer_codex_home(expected_active_path)
+        if inferred:
+            chome = Path(inferred)
+    if chome is None:
+        return False
+
+    sqlite_rows, sqlite_errs = codex_sessions.query_sqlite_rollout_paths_detailed(
+        item.session_id, chome
+    )
+    if sqlite_errs:
+        return False
+    if not sqlite_rows:
+        return True
+
+    committed, sqlite_conflict = codex_sessions.resolve_committed_head_detailed(
+        item.session_id,
+        chome,
+        verify_header=True,
+        sqlite_only=True,
+    )
+    if sqlite_conflict or committed is None:
+        return False
+
+    active_inode = _inode_pair(expected_active_path)
+    committed_inode = _inode_pair(committed)
+    if active_inode is not None and committed_inode is not None:
+        return active_inode == committed_inode
+    return _path_cache_key(committed) == _path_cache_key(expected_active_path)
+
+
 def _collect_planned_reader_events(
     plans: Sequence[_SourcePlan],
-) -> tuple[list[tuple[dict[str, Any], Path]], list[str]]:
+    *,
+    is_live_active: bool = False,
+    include_superseded: bool = False,
+    active_session_id: str | None = None,
+) -> tuple[list[tuple[dict[str, Any], Path]], list[str], list[str]]:
     tagged: list[tuple[dict[str, Any], Path]] = []
     warnings: list[str] = []
+    degraded_notices: list[str] = []
     for plan in plans:
         sf = plan.sf
+        preserve_bounds = plan.role == "inherited_prefix"
         validation_ranges: list[tuple[int | None, int | None, bool]] = []
         if plan.end_ordinal_exclusive is not None or plan.end_byte_offset is not None:
             validation_ranges.append(
@@ -5377,6 +5556,19 @@ def _collect_planned_reader_events(
                 validation_ranges.append(
                     (ir.get("end_ordinal_exclusive"), ir.get("end_byte_offset"), True)
                 )
+        projection: session_projection.LineProjection | None = None
+        if sf.agent == "antigravity":
+            projection = session_projection.project_source_file(
+                sf.agent,
+                sf.path,
+                sf.session_id,
+                is_live_active=(
+                    is_live_active
+                    and (active_session_id is None or sf.session_id == active_session_id)
+                ),
+            )
+            if projection.degraded_notice and projection.degraded_notice not in degraded_notices:
+                degraded_notices.append(projection.degraded_notice)
         try:
             evs, _, _, _, parse_warnings = _parse_timeline_events_with_stats(
                 sf.agent,
@@ -5390,6 +5582,8 @@ def _collect_planned_reader_events(
                 require_header=plan.require_header,
                 expected_inode=plan.expected_inode,
                 for_reader=True,
+                projection=projection,
+                include_superseded=(include_superseded and not preserve_bounds),
             )
         except (OSError, RuntimeError) as exc:
             warnings.append(f"unreadable_source: {sf.path} ({exc})")
@@ -5398,9 +5592,12 @@ def _collect_planned_reader_events(
             warnings.extend(parse_warnings)
             if any("source_sid_changed_during_read" in w for w in parse_warnings):
                 continue
+        if include_superseded and plan.role == "superseded":
+            for ev in evs:
+                ev["superseded"] = True
         for ev in evs:
             tagged.append((ev, sf.path))
-    return tagged, warnings
+    return tagged, warnings, degraded_notices
 
 
 def _short_sid_display(sid: str) -> str:
@@ -5448,6 +5645,7 @@ def _render_last_reply_markdown(
     ts: str,
     fallback_mtime: float | None,
     running: bool,
+    degraded_notice: str | None = None,
 ) -> str:
     tag = item.agent_alias or item.agent
     short_sid = _short_sid_display(item.session_id)
@@ -5461,7 +5659,45 @@ def _render_last_reply_markdown(
     if running:
         parts.append("`running (latest)`")
     header = "> " + " · ".join(parts)
+    if degraded_notice:
+        header = f"{header}\n\n> Note: {degraded_notice}"
     return f"{header}\n\n{text.strip()}\n"
+
+
+def _render_folded_events_block(
+    summary_label: str,
+    folded_events: Sequence[dict[str, Any]],
+) -> str | None:
+    inner: list[str] = []
+    pending_tc = 0
+    has_msg = False
+    for ev in folded_events:
+        kind = ev.get("kind")
+        if kind == "tool_call":
+            pending_tc += 1
+            continue
+        txt = str(ev.get("text") or "").strip()
+        if not txt:
+            continue
+        if has_msg and pending_tc > 0:
+            tc_word = "tool call" if pending_tc == 1 else "tool calls"
+            inner.append(f"*({pending_tc} {tc_word})*")
+        pending_tc = 0
+        hhmm = _format_local_hhmm(ev.get("ts"))
+        ts_suffix = f" `{hhmm}`" if hhmm else ""
+        if kind == "user":
+            has_msg = True
+            inner.append(f"**User**{ts_suffix}\n\n{txt}")
+        elif kind == "assistant":
+            has_msg = True
+            inner.append(f"**Assistant**{ts_suffix}\n\n{txt}")
+    if pending_tc > 0:
+        tc_word = "tool call" if pending_tc == 1 else "tool calls"
+        inner.append(f"*({pending_tc} {tc_word})*")
+    if not inner:
+        return None
+    body = "\n\n".join(inner)
+    return f"<details>\n<summary>{summary_label}</summary>\n\n{body}\n\n</details>"
 
 
 def _render_session_markdown(
@@ -5470,6 +5706,8 @@ def _render_session_markdown(
     *,
     fallback_mtime: float | None,
     running: bool,
+    include_superseded: bool = False,
+    degraded_notice: str | None = None,
 ) -> tuple[str, int]:
     tag = item.agent_alias or item.agent
     short_sid = _short_sid_display(item.session_id)
@@ -5478,18 +5716,59 @@ def _render_session_markdown(
 
     latest_ts = ""
     for ev in reversed(events):
+        if ev.get("superseded") or ev.get("unverified"):
+            continue
         if ev.get("kind") in ("user", "assistant") and ev.get("ts"):
             if _parse_timestamp_local(ev.get("ts")) is not None:
                 latest_ts = str(ev["ts"])
                 break
+    if not latest_ts and include_superseded:
+        for ev in reversed(events):
+            if ev.get("kind") in ("user", "assistant") and ev.get("ts"):
+                if _parse_timestamp_local(ev.get("ts")) is not None:
+                    latest_ts = str(ev["ts"])
+                    break
 
     turn_blocks: list[str] = []
     turn_count = 0
     in_turn = False
     has_assistant_in_turn = False
     pending_tool_calls = 0
+    folded_kind: str | None = None
+    folded_buf: list[dict[str, Any]] = []
+
+    def _flush_folded() -> None:
+        nonlocal folded_kind
+        if not folded_buf:
+            folded_kind = None
+            return
+        label = (
+            "Superseded (rewound)"
+            if folded_kind == "superseded"
+            else "Unverified (active tail)"
+        )
+        block = _render_folded_events_block(label, folded_buf)
+        if block:
+            turn_blocks.append(block)
+        folded_buf.clear()
+        folded_kind = None
 
     for ev in events:
+        is_sup = bool(ev.get("superseded"))
+        is_unv = bool(ev.get("unverified")) and not is_sup
+        if is_sup or is_unv:
+            if not include_superseded:
+                continue
+            ev_fold = "superseded" if is_sup else "unverified"
+            if folded_kind is not None and folded_kind != ev_fold:
+                _flush_folded()
+            folded_kind = ev_fold
+            folded_buf.append(ev)
+            continue
+
+        if folded_buf:
+            _flush_folded()
+
         kind = ev.get("kind")
         if kind == "tool_call":
             if in_turn and has_assistant_in_turn:
@@ -5521,6 +5800,9 @@ def _render_session_markdown(
                 has_assistant_in_turn = True
                 turn_blocks.append(f"### Assistant{ts_suffix}\n\n{txt}")
 
+    if folded_buf:
+        _flush_folded()
+
     turn_word = "turn" if turn_count == 1 else "turns"
     meta_parts = [
         f"`{tag}:{item.session_id}`",
@@ -5534,6 +5816,8 @@ def _render_session_markdown(
         meta_parts.append("`running`")
 
     meta_line = "> " + " · ".join(meta_parts)
+    if degraded_notice:
+        meta_line = f"{meta_line}\n\n> Note: {degraded_notice}"
     body = "\n\n".join(turn_blocks)
     return f"# {heading}\n\n{meta_line}\n\n---\n\n{body}\n", turn_count
 
@@ -5751,6 +6035,7 @@ def _format_open_banner(
     running: bool,
     turns: int,
     pinned: bool = False,
+    degraded_notice: str | None = None,
 ) -> str:
     tag = item.agent_alias or item.agent
     if pinned:
@@ -5764,7 +6049,10 @@ def _format_open_banner(
     else:
         what = "last reply (running)" if running else "last reply"
     via = f" in {app}" if (opened and app) else ""
-    return f"{verb} [{tag} · {item.coord}] {what}{via}"
+    base = f"{verb} [{tag} · {item.coord}] {what}{via}"
+    if degraded_notice:
+        return f"{base} — {degraded_notice}"
+    return base
 
 
 def open_pane_session(
@@ -5772,6 +6060,7 @@ def open_pane_session(
     *,
     mode: str = "last",
     pinned: bool = False,
+    include_superseded: bool = False,
     app: str | None = None,
     output_dir: str | Path | None = None,
     open_viewer: bool = True,
@@ -5785,6 +6074,8 @@ def open_pane_session(
 
     if mode not in ("last", "session"):
         raise ValueError(f"unsupported mode: {mode!r}")
+    if include_superseded and mode != "session":
+        raise ValueError("--include-superseded is only supported with --mode session")
 
     env = dict(os.environ if environment is None else environment)
     resolved_home = (home or Path(env.get("HOME") or str(Path.home()))).expanduser()
@@ -5844,6 +6135,7 @@ def open_pane_session(
         return _fail(f"{tag} in {item.coord} has no active session yet", pane_obj=item)
 
     warnings: list[str] = []
+    degraded_notice: str | None = None
     expected_active_path = Path(item.active_path).expanduser() if item.active_path else None
     pane_is_active = item.activity in ("busy", "waiting")
 
@@ -5851,28 +6143,21 @@ def open_pane_session(
         last_res: _LastAssistantResult | None = None
         tried_active_path = False
 
-        if expected_active_path is not None and expected_active_path.is_file():
+        if (
+            item.agent not in ("antigravity", "grok")
+            and expected_active_path is not None
+            and expected_active_path.is_file()
+            and not _is_zstd_path(expected_active_path)
+        ):
             id_ok, _ = _validate_anchor_identity(
                 expected_active_path, item.agent, item.session_id
             )
-            if id_ok:
+            if id_ok and (
+                item.agent != "codex"
+                or _codex_active_path_fast_scan_safe(item, expected_active_path)
+            ):
                 tried_active_path = True
-                if item.agent != "grok" and not _is_zstd_path(expected_active_path):
-                    last_res = _scan_last_assistant_backward(item.agent, expected_active_path)
-                else:
-                    try:
-                        evs, _, _, _, _ = _parse_timeline_events_with_stats(
-                            item.agent,
-                            expected_active_path,
-                            full=True,
-                            expected_sid=item.session_id,
-                            for_reader=True,
-                        )
-                        last_res = _extract_last_assistant_from_events(
-                            [(ev, expected_active_path) for ev in evs]
-                        )
-                    except (OSError, RuntimeError):
-                        last_res = None
+                last_res = _scan_last_assistant_backward(item.agent, expected_active_path)
 
         if last_res is None:
             plans, plan_warnings = _resolve_pane_source_plans(item, env=env, home=home)
@@ -5887,9 +6172,10 @@ def open_pane_session(
             if not tried_active_path:
                 tail_plan = plans[-1]
                 if (
-                    tail_plan.sf.agent != "grok"
+                    tail_plan.sf.agent not in ("grok", "antigravity")
                     and not _is_zstd_path(tail_plan.sf.path)
                     and not tail_plan.inherited_ranges
+                    and not tail_plan.explicit_history_base
                 ):
                     last_res = _scan_last_assistant_backward(
                         tail_plan.sf.agent,
@@ -5899,8 +6185,14 @@ def open_pane_session(
                     )
 
             if last_res is None:
-                tagged_events, parse_warnings = _collect_planned_reader_events(plans)
+                tagged_events, parse_warnings, degraded_notices = _collect_planned_reader_events(
+                    plans,
+                    is_live_active=pane_is_active,
+                    active_session_id=item.session_id,
+                )
                 warnings.extend(parse_warnings)
+                if degraded_notices:
+                    degraded_notice = "; ".join(degraded_notices)
                 last_res = _extract_last_assistant_from_events(tagged_events)
 
         if last_res is None:
@@ -5918,10 +6210,13 @@ def open_pane_session(
             ts=last_res.ts,
             fallback_mtime=fallback_mtime,
             running=running,
+            degraded_notice=degraded_notice,
         )
         turns_count = 1
     else:
-        plans, plan_warnings = _resolve_pane_source_plans(item, env=env, home=home)
+        plans, plan_warnings = _resolve_pane_source_plans(
+            item, env=env, home=home, include_superseded=include_superseded
+        )
         warnings.extend(plan_warnings)
         if not plans:
             return _fail(
@@ -5930,8 +6225,15 @@ def open_pane_session(
                 warnings=warnings,
             )
 
-        tagged_events, parse_warnings = _collect_planned_reader_events(plans)
+        tagged_events, parse_warnings, degraded_notices = _collect_planned_reader_events(
+            plans,
+            is_live_active=pane_is_active,
+            include_superseded=include_superseded,
+            active_session_id=item.session_id,
+        )
         warnings.extend(parse_warnings)
+        if degraded_notices:
+            degraded_notice = "; ".join(degraded_notices)
         all_events = [ev for ev, _ in tagged_events]
         has_any_msg = any(
             ev.get("kind") in ("user", "assistant") and str(ev.get("text") or "").strip()
@@ -5944,18 +6246,31 @@ def open_pane_session(
                 warnings=warnings,
             )
 
-        last_asst_idx: int | None = None
-        for i in range(len(all_events) - 1, -1, -1):
-            if all_events[i].get("kind") == "assistant" and str(all_events[i].get("text") or "").strip():
-                last_asst_idx = i
-                break
-        if last_asst_idx is None:
-            running_from_log = True
+        effective_events = [
+            ev for ev in all_events if not ev.get("superseded") and not ev.get("unverified")
+        ]
+        has_effective_msg = any(
+            ev.get("kind") in ("user", "assistant") and str(ev.get("text") or "").strip()
+            for ev in effective_events
+        )
+        if not has_effective_msg:
+            running_from_log = False
         else:
-            running_from_log = any(
-                ev.get("kind") in ("user", "tool_call")
-                for ev in all_events[last_asst_idx + 1 :]
-            )
+            last_asst_idx: int | None = None
+            for i in range(len(effective_events) - 1, -1, -1):
+                if (
+                    effective_events[i].get("kind") == "assistant"
+                    and str(effective_events[i].get("text") or "").strip()
+                ):
+                    last_asst_idx = i
+                    break
+            if last_asst_idx is None:
+                running_from_log = True
+            else:
+                running_from_log = any(
+                    ev.get("kind") in ("user", "tool_call")
+                    for ev in effective_events[last_asst_idx + 1 :]
+                )
         running = pane_is_active or running_from_log
 
         mtimes = [m for m in (_safe_file_mtime(p.sf.path) for p in plans) if m is not None]
@@ -5965,6 +6280,8 @@ def open_pane_session(
             all_events,
             fallback_mtime=fallback_mtime,
             running=running,
+            include_superseded=include_superseded,
+            degraded_notice=degraded_notice,
         )
 
     resolved_app = _resolve_markdown_app(app, env)
@@ -6054,6 +6371,7 @@ def open_pane_session(
         running=running,
         turns=turns_count,
         pinned=pinned,
+        degraded_notice=degraded_notice,
     )
     if display:
         _tmux_display_message(banner, env)
@@ -7189,7 +7507,32 @@ def render_preview(
         body_lines: list[str] = []
         shown: list[dict[str, Any]] = []
         tail_truncated = False
-        if len(plans) == 1:
+        if plans and all(p.sf.agent == "antigravity" for p in plans):
+            turns: list[dict[str, Any]] = []
+            for plan in plans:
+                sf = plan.sf
+                projection = session_projection.project_source_file(
+                    sf.agent, sf.path, sf.session_id, is_live_active=False
+                )
+                evs, _, _, _, _ = _parse_timeline_events_with_stats(
+                    sf.agent,
+                    sf.path,
+                    full=False,
+                    projection=projection,
+                    include_superseded=False,
+                    expected_sid=sf.session_id,
+                    expected_inode=plan.expected_inode,
+                )
+                turns.extend(e for e in evs if e.get("kind") in ("user", "assistant"))
+            if len(turns) <= 10:
+                shown = turns
+            else:
+                shown = [
+                    *turns[:3],
+                    {"kind": "gap", "text": f"… {len(turns) - 8} turns omitted …"},
+                    *turns[-5:],
+                ]
+        elif len(plans) == 1:
             head_turns, hit_eof = _read_bounded_head_turns(plans[0], 11)
             if hit_eof:
                 shown = head_turns
@@ -7574,7 +7917,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_read.add_argument(
         "--include-superseded",
         action="store_true",
-        help="Include rolled-back Codex records superseded by a later rollout segment",
+        help="Include superseded records from rolled-back Codex rollouts or rewound Antigravity turns",
     )
     p_read.add_argument("--output-dir", help="Target export directory (must not exist)")
     p_read.add_argument(
@@ -7604,6 +7947,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--pin",
         action="store_true",
         help="Write to a separate writable pinned snapshot in pins/ instead of reusing the live slot",
+    )
+    p_open.add_argument(
+        "--include-superseded",
+        action="store_true",
+        help="With --mode session, include rolled-back Codex or rewound Antigravity turns in folded <details> blocks",
     )
     p_open.add_argument(
         "--clean",
@@ -7691,6 +8039,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.clean:
                 if args.pin:
                     raise ValueError("--clean cannot be combined with --pin")
+                if args.include_superseded:
+                    raise ValueError("--clean cannot be combined with --include-superseded")
                 if args.target:
                     raise ValueError("--clean does not accept a pane target")
                 result, code = clean_reader_windows(
@@ -7707,6 +8057,7 @@ def main(argv: list[str] | None = None) -> int:
                     target=args.target,
                     mode=args.mode,
                     pinned=args.pin,
+                    include_superseded=args.include_superseded,
                     app=args.app,
                     output_dir=args.output_dir,
                     open_viewer=not args.no_open,

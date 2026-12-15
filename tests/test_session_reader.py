@@ -2175,18 +2175,435 @@ class SessionReaderTest(unittest.TestCase):
         list_spy.assert_not_called()
         self.assertFalse(linux_legacy.exists())
 
-        # 7. CLI flag validation for --clean / --pin / --dry-run / --include-pins
+        # 7. CLI flag validation for --clean / --pin / --dry-run / --include-pins / --include-superseded
         for bad_argv in (
             ["open", "--clean", "--pin"],
+            ["open", "--clean", "--include-superseded"],
             ["open", "--clean", "%329"],
             ["open", "--dry-run"],
             ["open", "--include-pins"],
+            ["open", "--mode", "last", "--include-superseded", "%329"],
         ):
             buf = io.StringIO()
             with redirect_stdout(buf):
                 rc = mod.main(bad_argv)
             self.assertEqual(rc, 1, f"expected error for {bad_argv}")
             self.assertIn("error", json.loads(buf.getvalue()))
+
+    def _seed_agy_db(
+        self,
+        sid: str,
+        steps: list[tuple[int, int, int]],
+        *,
+        is_ide: bool = False,
+        extra_meta_rows: int = 1,
+    ) -> Path:
+        import sqlite3
+        from contextlib import closing
+
+        root_name = "antigravity" if is_ide else "antigravity-cli"
+        db_path = self.home / ".gemini" / root_name / "conversations" / f"{sid}.db"
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        for p in (db_path, db_path.with_name(db_path.name + "-wal"), db_path.with_name(db_path.name + "-shm")):
+            if p.exists():
+                p.unlink()
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute("PRAGMA journal_mode=WAL")
+            with conn:
+                conn.execute("CREATE TABLE trajectory_meta (id INTEGER PRIMARY KEY, cascade_id TEXT)")
+                conn.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER)")
+                for _ in range(extra_meta_rows):
+                    conn.execute("INSERT INTO trajectory_meta (cascade_id) VALUES (?)", (sid,))
+                conn.executemany("INSERT INTO steps (idx, step_type, status) VALUES (?, ?, ?)", steps)
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        for suffix in ("-wal", "-shm"):
+            sidecar = db_path.with_name(db_path.name + suffix)
+            if sidecar.exists():
+                sidecar.unlink()
+        return db_path
+
+    def _agy_transcript_path(self, sid: str, *, is_ide: bool = False) -> Path:
+        root_name = "antigravity" if is_ide else "antigravity-cli"
+        return (
+            self.home
+            / ".gemini"
+            / root_name
+            / "brain"
+            / sid
+            / ".system_generated"
+            / "logs"
+            / "transcript_full.jsonl"
+        )
+
+    def test_agy_rewind_checkpoint_in_progress_last_and_include_superseded(self) -> None:
+        """Replicate 03e2d29d: CHECKPOINT + 2 rewinds, L391-L393 in-progress last, L394 final, clean vs --include-superseded."""
+        sid = "03e2d29d-1111-403e-803e-03e2d29d0001"
+        tpath = self._agy_transcript_path(sid)
+
+        base_records = [
+            # Effective Turn 1 (step 0..1)
+            {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-14T08:00:00Z", "content": "<USER_REQUEST>Turn 1 question</USER_REQUEST>"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-14T08:00:05Z", "content": "Turn 1 answer"},
+            # Compaction checkpoint + first small same-step rewind (step 2 replaced)
+            {"step_index": 2, "type": "CHECKPOINT", "created_at": "2026-12-14T08:01:00Z", "content": "old checkpoint"},
+            {"step_index": 2, "type": "CHECKPOINT", "created_at": "2026-12-14T08:01:05Z", "content": "kept checkpoint"},
+            # Effective Turn 2 (step 3..4) — L289 equivalent
+            {"step_index": 3, "type": "USER_INPUT", "created_at": "2026-12-14T08:02:00Z", "content": "<USER_REQUEST>Turn 2 kept question</USER_REQUEST>"},
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "created_at": "2026-12-14T08:02:10Z", "content": "KEPT_REPLY_L289"},
+            # Superseded branch (steps 5..7) — L290..L390 equivalent (will be rewound!)
+            {"step_index": 5, "type": "USER_INPUT", "created_at": "2026-12-14T08:03:00Z", "content": "<USER_REQUEST>commit</USER_REQUEST>"},
+            {"step_index": 6, "type": "PLANNER_RESPONSE", "created_at": "2026-12-14T08:03:05Z", "content": "Running checks", "tool_calls": [{"name": "run_command"}]},
+            {"step_index": 7, "type": "PLANNER_RESPONSE", "created_at": "2026-12-14T08:03:15Z", "content": "SUPERSEDED_REPLY_L390"},
+            # Rewind back to step 5 — L391..L393 in-progress (new user prompt + tool call, no reply text yet)
+            {"step_index": 5, "type": "USER_INPUT", "created_at": "2026-12-14T08:05:00Z", "content": "<USER_REQUEST>/ketchup</USER_REQUEST>"},
+            {"step_index": 6, "type": "PLANNER_RESPONSE", "created_at": "2026-12-14T08:05:05Z", "content": "", "tool_calls": [{"name": "read_file"}]},
+        ]
+        write_jsonl(tpath, base_records)
+        self._seed_agy_db(
+            sid,
+            [(0, 14, 3), (1, 15, 3), (2, 20, 3), (3, 14, 3), (4, 15, 3), (5, 14, 3), (6, 15, 2)],
+        )
+        pane = make_pane(
+            agent="antigravity",
+            current_command="agy",
+            session_id=sid,
+            title="Rewind review",
+            active_path=str(tpath),
+            activity="idle",
+        )
+
+        # 1. At L391-L393 in-progress cut: `open --mode last` MUST return KEPT_REPLY_L289 (NOT SUPERSEDED_REPLY_L390) with running=True
+        res_mid, code_mid = self._run_open(pane, mode="last")
+        self.assertEqual(code_mid, 0)
+        self.assertTrue(res_mid["running"])
+        self.assertNotIn("warnings", res_mid)
+        mid_md = Path(res_mid["path"]).read_text(encoding="utf-8")
+        self.assertIn("KEPT_REPLY_L289", mid_md)
+        self.assertNotIn("SUPERSEDED_REPLY_L390", mid_md)
+        self.assertNotIn("> Note:", mid_md)
+        self.assertNotIn("rewound", res_mid["banner"].lower())
+
+        # 2. Now L394 final assistant reply lands -> `open --mode last` picks L394 with running=False
+        final_records = [
+            *base_records,
+            {"step_index": 7, "type": "PLANNER_RESPONSE", "created_at": "2026-12-14T08:05:20Z", "content": "FINAL_REPLY_L394"},
+        ]
+        write_jsonl(tpath, final_records)
+        self._seed_agy_db(
+            sid,
+            [(0, 14, 3), (1, 15, 3), (2, 20, 3), (3, 14, 3), (4, 15, 3), (5, 14, 3), (6, 15, 3), (7, 15, 3)],
+        )
+
+        res_last, code_last = self._run_open(pane, mode="last")
+        self.assertEqual(code_last, 0)
+        self.assertFalse(res_last["running"])
+        last_md = Path(res_last["path"]).read_text(encoding="utf-8")
+        self.assertIn("FINAL_REPLY_L394", last_md)
+        self.assertNotIn("SUPERSEDED_REPLY_L390", last_md)
+        self.assertNotIn("> Note:", last_md)
+
+        # 3. Default `open --mode session`: clean zero-trace output, Turn 1..3 strictly consecutive
+        res_sess, code_sess = self._run_open(pane, mode="session")
+        self.assertEqual(code_sess, 0)
+        self.assertEqual(res_sess["turns"], 3)
+        self.assertFalse(res_sess["running"])
+        self.assertNotIn("warnings", res_sess)
+        sess_md = Path(res_sess["path"]).read_text(encoding="utf-8")
+        self.assertIn("## Turn 1 · User", sess_md)
+        self.assertIn("## Turn 2 · User", sess_md)
+        self.assertIn("## Turn 3 · User", sess_md)
+        self.assertNotIn("## Turn 4", sess_md)
+        self.assertIn("/ketchup", sess_md)
+        self.assertIn("FINAL_REPLY_L394", sess_md)
+        self.assertNotIn("SUPERSEDED_REPLY_L390", sess_md)
+        self.assertNotIn("\ncommit\n", sess_md)
+        self.assertNotIn("<details>", sess_md)
+        self.assertNotIn("> Note:", sess_md)
+        self.assertNotIn("superseded", sess_md.lower())
+
+        # 4. Explicit `open --mode session --include-superseded`: folds rewound turns in <details> without incrementing Turn 1..3
+        with (
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[pane]),
+            mock.patch.object(mod, "_tmux_display_message"),
+            mock.patch.dict(os.environ, {"HOME": str(self.home), "TMUX_PANE": "%329"}),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_sup = mod.main(
+                    [
+                        "open",
+                        "%329",
+                        "--mode",
+                        "session",
+                        "--include-superseded",
+                        "--output-dir",
+                        str(self.out_dir),
+                        "--no-open",
+                        "--no-display",
+                    ]
+                )
+        self.assertEqual(rc_sup, 0)
+        res_sup = json.loads(buf.getvalue())
+        self.assertEqual(res_sup["turns"], 3)
+        self.assertFalse(res_sup["running"])
+        sup_md = Path(res_sup["path"]).read_text(encoding="utf-8")
+        self.assertIn("<details>\n<summary>Superseded (rewound)</summary>", sup_md)
+        self.assertIn("SUPERSEDED_REPLY_L390", sup_md)
+        self.assertIn("commit", sup_md)
+        self.assertIn("## Turn 3 · User", sup_md)
+        self.assertNotIn("## Turn 4", sup_md)
+
+    def test_agy_tail_rewind_d_less_than_l_empty_slot_guard_and_db_degradation(self) -> None:
+        """Replicate bc1e5efe / be195fcf (D < L), first-turn rewind no-overwrite guard, and corrupt DB notice."""
+        # 1. Stable D < L tail rewind: retracted assistant reply + trailing tool call must NOT leak or set running=True
+        sid1 = "bc1e5efe-1111-4bc1-8bc1-bc1e5efe0001"
+        tpath1 = self._agy_transcript_path(sid1)
+        write_jsonl(
+            tpath1,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-14T09:00:00Z", "content": "<USER_REQUEST>Valid turn 1</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-14T09:00:05Z", "content": "VALID_STEP_1_REPLY"},
+                {"step_index": 2, "type": "USER_INPUT", "created_at": "2026-12-14T09:01:00Z", "content": "<USER_REQUEST>Rewound tail prompt</USER_REQUEST>"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "created_at": "2026-12-14T09:01:05Z", "content": "RETRACTED_STEP_66_REPLY", "tool_calls": [{"name": "bash"}]},
+            ],
+        )
+        old_ts = self.now - 120
+        os.utime(tpath1, (old_ts, old_ts))
+        self._seed_agy_db(sid1, [(0, 14, 3), (1, 15, 3)])
+        pane1 = make_pane(
+            agent="antigravity",
+            current_command="agy",
+            session_id=sid1,
+            active_path=str(tpath1),
+            activity="idle",
+        )
+        res1, code1 = self._run_open(pane1, mode="last")
+        self.assertEqual(code1, 0)
+        self.assertFalse(res1["running"])
+        self.assertNotIn("warnings", res1)
+        md1 = Path(res1["path"]).read_text(encoding="utf-8")
+        self.assertIn("VALID_STEP_1_REPLY", md1)
+        self.assertNotIn("RETRACTED_STEP_66_REPLY", md1)
+        self.assertNotIn("> Note:", md1)
+
+        # 2. First-turn rewind leaves NO effective assistant reply -> fails with exit 1 and preserves existing live slot
+        sid_empty = "be195fcf-1111-4be1-8be1-be195fcf0002"
+        tpath_empty = self._agy_transcript_path(sid_empty)
+        write_jsonl(
+            tpath_empty,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-14T09:10:00Z", "content": "<USER_REQUEST>First prompt</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-14T09:10:05Z", "content": "RETRACTED_FIRST_REPLY"},
+            ],
+        )
+        os.utime(tpath_empty, (old_ts, old_ts))
+        self._seed_agy_db(sid_empty, [(0, 14, 3)])
+        live_last_slot = self.out_dir / "aipane-last.md"
+        before_slot_content = live_last_slot.read_text(encoding="utf-8")
+        pane_empty = make_pane(
+            agent="antigravity",
+            current_command="agy",
+            session_id=sid_empty,
+            active_path=str(tpath_empty),
+            activity="idle",
+        )
+        res_empty, code_empty = self._run_open(pane_empty, mode="last")
+        self.assertEqual(code_empty, 1)
+        self.assertFalse(res_empty["ok"])
+        self.assertIn("has no assistant reply yet", res_empty["banner"])
+        self.assertEqual(live_last_slot.read_text(encoding="utf-8"), before_slot_content)
+
+        # 3. Degraded DB (corrupt / unreadable) -> visible notice in banner AND Markdown top bar + warnings
+        sid_bad = "deadbeef-1111-4dea-8dea-deadbeef0003"
+        tpath_bad = self._agy_transcript_path(sid_bad)
+        write_jsonl(
+            tpath_bad,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-12-14T09:20:00Z", "content": "<USER_REQUEST>Ask under bad db</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-12-14T09:20:05Z", "content": "Reply from transcript only"},
+            ],
+        )
+        bad_db = self.home / ".gemini" / "antigravity-cli" / "conversations" / f"{sid_bad}.db"
+        bad_db.parent.mkdir(parents=True, exist_ok=True)
+        bad_db.write_bytes(b"corrupt-not-sqlite-data")
+        pane_bad = make_pane(
+            agent="antigravity",
+            current_command="agy",
+            session_id=sid_bad,
+            active_path=str(tpath_bad),
+            activity="idle",
+        )
+        for m in ("last", "session"):
+            res_bad, code_bad = self._run_open(pane_bad, mode=m)
+            self.assertEqual(code_bad, 0)
+            self.assertTrue(any("agy_db_unverified:busy_or_unreadable" in w for w in res_bad.get("warnings", [])))
+            self.assertIn("Unverified rewind tail", res_bad["banner"])
+            md_bad = Path(res_bad["path"]).read_text(encoding="utf-8")
+            self.assertIn("> Note: Unverified rewind tail", md_bad)
+            self.assertIn("Reply from transcript only", md_bad)
+
+    def test_codex_stale_active_path_and_valid_history_base_thread_id(self) -> None:
+        """Stale pane active_path must defer to SQLite head; uncommitted/locked DBs bypass fast scan; committed head keeps 0 discovery calls."""
+        import sqlite3
+        from contextlib import closing
+
+        sid = "55555555-1111-4555-8555-555555555555"
+        rid1 = "66666666-2222-4666-8666-666666666666"
+        rid2 = "77777777-3333-4777-8777-777777777777"
+        chome = self.home / ".codex"
+        seg1 = chome / "sessions/2026/12/14" / f"rollout-2026-12-14T10-00-00-{sid}_{rid1}.jsonl"
+        seg2 = chome / "sessions/2026/12/14" / f"rollout-2026-12-14T10-05-00-{sid}_{rid2}.jsonl"
+
+        write_jsonl(
+            seg1,
+            [
+                {"ordinal": 0, "type": "session_meta", "timestamp": "2026-12-14T02:00:00Z", "payload": {"id": sid, "rollout_id": rid1}},
+                {"ordinal": 1, "type": "response_item", "timestamp": "2026-12-14T02:00:01Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Prompt 1"}]}},
+                {"ordinal": 2, "type": "response_item", "timestamp": "2026-12-14T02:00:02Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "KEPT_SEG1_REPLY_1"}]}},
+                {"ordinal": 3, "type": "response_item", "timestamp": "2026-12-14T02:00:03Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Retracted prompt 2"}]}},
+                {"ordinal": 4, "type": "response_item", "timestamp": "2026-12-14T02:00:04Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "RETRACTED_SEG1_REPLY_2"}]}},
+            ],
+        )
+        # Valid history_base using `thread_id` (real Codex schema)
+        write_jsonl(
+            seg2,
+            [
+                {
+                    "ordinal": 3,
+                    "type": "session_meta",
+                    "timestamp": "2026-12-14T02:05:00Z",
+                    "payload": {
+                        "id": sid,
+                        "rollout_id": rid2,
+                        "history_base": {
+                            "thread_id": rid1,
+                            "end_ordinal_exclusive": 3,
+                        },
+                    },
+                },
+                {"ordinal": 4, "type": "response_item", "timestamp": "2026-12-14T02:05:05Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Replacement prompt 2"}]}},
+            ],
+        )
+
+        db_path = chome / "state_5.sqlite"
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, updated_at INTEGER)")
+            conn.execute("INSERT INTO threads VALUES (?, ?, ?)", (sid, str(seg2), int(self.now)))
+
+        # 1. Stale pane active_path (points to old seg1 while SQLite committed seg2):
+        #    `open --mode last` MUST NOT return RETRACTED_SEG1_REPLY_2; agrees with `open --mode session`
+        stale_pane = make_pane(
+            agent="codex",
+            session_id=sid,
+            active_path=str(seg1),
+            storage_root=str(chome),
+        )
+        res_last, code_last = self._run_open(stale_pane, mode="last")
+        self.assertEqual(code_last, 0)
+        self.assertTrue(res_last["running"])
+        last_md = Path(res_last["path"]).read_text(encoding="utf-8")
+        self.assertIn("KEPT_SEG1_REPLY_1", last_md)
+        self.assertNotIn("RETRACTED_SEG1_REPLY_2", last_md)
+
+        res_sess, code_sess = self._run_open(stale_pane, mode="session")
+        self.assertEqual(code_sess, 0)
+        self.assertEqual(res_sess["turns"], 2)
+        sess_md = Path(res_sess["path"]).read_text(encoding="utf-8")
+        self.assertIn("KEPT_SEG1_REPLY_1", sess_md)
+        self.assertIn("Replacement prompt 2", sess_md)
+        self.assertNotIn("RETRACTED_SEG1_REPLY_2", sess_md)
+
+        # Codex `open --mode session --include-superseded` folds rolled-back ordinal 3-4 without incrementing Turn 1..2
+        with (
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[stale_pane]),
+            mock.patch.object(mod, "_tmux_display_message"),
+        ):
+            res_sup, code_sup = mod.open_pane_session(
+                target="%329",
+                mode="session",
+                include_superseded=True,
+                output_dir=self.out_dir,
+                open_viewer=False,
+                display=False,
+                home=self.home,
+                environment=self._base_env(),
+                now=self.now,
+            )
+        self.assertEqual(code_sup, 0)
+        self.assertEqual(res_sup["turns"], 2)
+        sup_md = Path(res_sup["path"]).read_text(encoding="utf-8")
+        self.assertIn("<details>\n<summary>Superseded (rewound)</summary>", sup_md)
+        self.assertIn("RETRACTED_SEG1_REPLY_2", sup_md)
+        self.assertNotIn("## Turn 3", sup_md)
+
+        # 2. When seg2 has a new committed reply and active_path == seg2 == SQLite head:
+        #    fast path preserves disc_spy.call_count == 0
+        write_jsonl(
+            seg2,
+            [
+                {
+                    "ordinal": 3,
+                    "type": "session_meta",
+                    "timestamp": "2026-12-14T02:05:00Z",
+                    "payload": {
+                        "id": sid,
+                        "rollout_id": rid2,
+                        "history_base": {
+                            "thread_id": rid1,
+                            "end_ordinal_exclusive": 3,
+                        },
+                    },
+                },
+                {"ordinal": 4, "type": "response_item", "timestamp": "2026-12-14T02:05:05Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Replacement prompt 2"}]}},
+                {"ordinal": 5, "type": "response_item", "timestamp": "2026-12-14T02:05:10Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "COMMITTED_SEG2_REPLY_2"}]}},
+            ],
+        )
+        head_pane = make_pane(
+            agent="codex",
+            session_id=sid,
+            active_path=str(seg2),
+            storage_root=str(chome),
+        )
+        with (
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[head_pane]),
+            mock.patch.object(mod, "discover_agent_files") as disc_spy,
+            mock.patch.object(mod, "_tmux_display_message"),
+        ):
+            res_head, code_head = mod.open_pane_session(
+                target="%329",
+                mode="last",
+                output_dir=self.out_dir,
+                open_viewer=False,
+                display=False,
+                home=self.home,
+                environment=self._base_env(),
+                now=self.now,
+            )
+        self.assertEqual(code_head, 0)
+        self.assertEqual(disc_spy.call_count, 0)
+        self.assertIn("COMMITTED_SEG2_REPLY_2", Path(res_head["path"]).read_text(encoding="utf-8"))
+
+        # 3. Uncommitted active_path (SQLite still points to seg1 while pane points to seg2):
+        #    MUST refuse fast-scan, return seg1 committed reply, and warn uncommitted_active_rollout
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.execute("UPDATE threads SET rollout_path = ? WHERE id = ?", (str(seg1), sid))
+        res_uncomm, code_uncomm = self._run_open(head_pane, mode="last")
+        self.assertEqual(code_uncomm, 0)
+        self.assertIn("RETRACTED_SEG1_REPLY_2", Path(res_uncomm["path"]).read_text(encoding="utf-8"))
+        self.assertTrue(
+            any("uncommitted_active_rollout" in w for w in res_uncomm.get("warnings", [])),
+            res_uncomm.get("warnings"),
+        )
+
+        # 4. Higher-version unreadable/locked state_6.sqlite MUST disable fast-scan and emit codex_sqlite_query_failed
+        bad_db6 = chome / "state_6.sqlite"
+        bad_db6.write_bytes(b"corrupt-higher-version-db")
+        res_errdb, code_errdb = self._run_open(stale_pane, mode="last")
+        self.assertEqual(code_errdb, 0)
+        self.assertTrue(
+            any("codex_sqlite_query_failed" in w for w in res_errdb.get("warnings", [])),
+            res_errdb.get("warnings"),
+        )
 
 
 if __name__ == "__main__":
