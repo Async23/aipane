@@ -1229,12 +1229,11 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
             switch_usage = subprocess.check_output(
                 ["tmux", "-L", socket, "list-commands", "switch-client"], text=True
             )
-            can_sort_sessions = "-O " in switch_usage
-            cycle_order = " -O index" if can_sort_sessions else ""
-            tree_order = "index" if can_sort_sessions else "name"
+            cycle_order = " -O name" if "-O " in switch_usage else ""
             self.assertRegex(keys, rf"(?m)prefix\s+\(\s+switch-client -p{cycle_order}$")
             self.assertRegex(keys, rf"(?m)prefix\s+\)\s+switch-client -n{cycle_order}$")
-            self.assertRegex(keys, rf"(?m)prefix\s+s\s+choose-tree -Zs -O {tree_order}$")
+            self.assertRegex(keys, r"(?m)prefix\s+s\s+choose-tree -Zs -O name$")
+            self.assertRegex(keys, r"(?m)prefix\s+m\s+choose-tree -s -O name .*move-window -t .*%%")
             self.assertRegex(keys, re.compile(r"prefix\s+Q\s+.*display-popup"))
             self.assertRegex(
                 keys,
@@ -2414,6 +2413,51 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                     check=False,
                     capture_output=True,
                 )
+
+    def test_move_and_switch_use_the_same_name_sorted_session_shortcuts(self):
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        command = ["tmux", "-S", str(Path(home) / "tmux.sock")]
+        env = dict(os.environ, HOME=home, TERM="xterm-256color", SHELL="/bin/sh")
+        env.pop("TMUX", None)
+        env.pop("TMUX_PANE", None)
+
+        def tmux(*args: str) -> str:
+            return subprocess.check_output([*command, *args], env=env, text=True).strip()
+
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        termios.tcsetwinsize(slave, (24, 100))
+
+        def wait_for(expected: str, *args: str) -> None:
+            deadline = time.monotonic() + 3
+            while (actual := tmux(*args)) != expected and time.monotonic() < deadline:
+                if select.select([master], [], [], 0.02)[0]:
+                    os.read(master, 65536)
+            self.assertEqual(actual, expected, args)
+
+        # Session 1 is last by creation order but second by name.
+        tmux("-f", "/dev/null", "new-session", "-ds", "0", "sleep 30")
+        self.addCleanup(subprocess.run, [*command, "kill-server"], env=env, capture_output=True)
+        tmux("source-file", str(TMUX_WS))
+        for name in ("2", "work", "1"):
+            tmux("new-session", "-ds", name, "sleep 30")
+        window = tmux("new-window", "-t", "2:", "-P", "-F", "#{window_id}", "sleep 30")
+        client = subprocess.Popen(
+            [*command, "attach-session", "-t", "2"], env=env,
+            stdin=slave, stdout=slave, stderr=slave,
+        )
+        self.addCleanup(client.wait, timeout=3)
+        self.addCleanup(client.terminate)
+
+        session = ("list-clients", "-F", "#{client_session}")
+        wait_for("2", *session)
+        os.write(master, b"\x00m1")
+        wait_for("1", "display-message", "-p", "-t", window, "#{session_name}")
+        self.assertEqual(tmux(*session), "2")
+        for keys, target in ((b"\x00s1", "1"), (b"\x00)", "2"), (b"\x00(", "1")):
+            os.write(master, keys)
+            wait_for(target, *session)
 
     def test_digit_binding_passes_literal_session_id_to_window_jump(self):
         socket = f"ws-jump-binding-{os.getpid()}-{id(self)}"
@@ -4487,7 +4531,7 @@ class DocsPointerTests(unittest.TestCase):
 
         cheatsheet = CHEATSHEET.read_text(encoding="utf-8")
         self.assertIn("| `Cmd+S` | prefix only |", cheatsheet)
-        self.assertIn("| `Cmd+Opt+[` / `]` | prev / next session in the default session list order |", cheatsheet)
+        self.assertIn("| `Cmd+Opt+[` / `]` | prev / next session in name order |", cheatsheet)
         self.assertIn("| `Cmd+Opt+P` | interactive session & pane picker popup", cheatsheet)
         self.assertIn("| `Cmd+Opt+Y` | copy current pane's AI session ref (`<agent>:<id>`) to clipboard |", cheatsheet)
         self.assertIn("| `Cmd+Opt+Shift+Y` | in-place spatial multi-pane AI session copy pick", cheatsheet)

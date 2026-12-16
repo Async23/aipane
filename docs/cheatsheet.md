@@ -22,7 +22,7 @@ also send complete prefix+key chords.
 | `Cmd+D` / `Cmd+Shift+D` | split L-R / T-B |
 | `Cmd+[` / `Cmd+]` | prev / next pane |
 | `Cmd+Shift+[` / `]` | prev / next window |
-| `Cmd+Opt+[` / `]` | prev / next session in the default session list order |
+| `Cmd+Opt+[` / `]` | prev / next session in name order |
 | `Cmd+I` | centered popup rename window |
 | `Cmd+Shift+I` | rename session |
 | `Cmd+Shift+Enter` | zoom pane |
@@ -83,20 +83,25 @@ otherwise `10`, but does not advance on repeats.
 
 | Key | Action |
 |-----|--------|
-| `prefix (` / `)` or `Cmd+Opt+[` / `]` | prev / next session in the default session list order |
+| `prefix (` / `)` or `Cmd+Opt+[` / `]` | prev / next session in name order |
 | `prefix N` | new session |
 | `prefix W` | kill session (confirm) |
-| `prefix s` | session tree, sorted by creation index on tmux 3.7+ and by name on older versions |
+| `prefix s` | switch to a session from the list sorted by name |
 | `prefix d` | detach |
 
 ## Move window / pane
 
 | Key | Action |
 |-----|--------|
-| `prefix m` | move current window to another session |
+| `prefix m` | move the current window using the same session order as `prefix s` |
 | `prefix S` / `V` | pull a pane here (vertical / horizontal join) |
 | `prefix !` | break pane to its own window |
 | `prefix >` / `<` | swap pane with next / previous |
+
+In both lists, press the key in parentheses beside the destination.
+For example, `(1) + 2` means that pressing `1` selects session `2`.
+To move a window by session name, press `prefix .`, type `1:` for session `1`,
+and press `Enter`.
 
 ## Splits & layout
 
