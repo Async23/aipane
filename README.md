@@ -86,7 +86,7 @@ Add `Cmd` key chords, per-pane input broadcast, multi-line wrapped window tabs w
 | `killmcp [options]` | Clean up stale detached/orphaned MCP helper processes |
 | `killrod [options]` | Force-clean matching Rod/Leakless browser processes and Playwright `chrome-headless-shell` processes |
 | Optional Ghostty + tmux workstation | Cmd↔tmux key bridge, per-pane broadcast, multi-line window list, `Cmd+Opt+P` session picker (not loaded by `init.zsh`) |
-| `skills/` (`aipane-*`) | 14 Chinese Agent Skills covering workstation companions (`aipane-sessions`, `aipane-agent-upgrade`, `aipane-agent-theme`) and 11 standalone workflow skills (residue audit, cold critique, first-principles, multi-agent postmortem & ledger, README governance, writing, Obsidian CLI, skill craft, ER diagram, lossless image annotation, incremental Excalidraw) |
+| `skills/` (`aipane-*`) | 16 Chinese Agent Skills, including 5 workstation companions for session search, CLI upgrades, themes, skill synchronization and skill updates, plus 11 standalone workflows. See the [skills index](skills/README.md). |
 
 > [!WARNING]
 > By default, several `ai` launchers (`c`, `x`, `g`, `k`) pass unattended flags (`--dangerously-skip-permissions`, `--yolo`, `--always-approve`, `--auto`), and `kill*` commands terminate matching processes. To keep standard interactive approval prompts enabled, add the safe-mode overrides under [Optional Configuration](#optional-configuration) before `source ~/.aipane/init.zsh`, and run `killmcp --dry-run` / `killrod --dry-run` first when in doubt.
@@ -297,7 +297,7 @@ Cleanup actions are logged to `~/logs/aipane-cleanup.log`. Age defaults can be o
 
 ## Agent Skills
 
-`skills/` ships 14 Chinese Agent Skills under the unified `aipane-*` namespace. Except for the 3 workstation companion skills (`aipane-sessions`, `aipane-agent-upgrade`, and `aipane-agent-theme`), the other 11 workflow skills have no dependency on the zsh/tmux/Ghostty workstation and can be installed standalone:
+The [skills index](skills/README.md) lists 11 standalone workflows and 5 workstation companions. Use `aipane-skill-sync` to compare agent visibility and link missing skills. Install `aipane-skill-update` alongside it to check versions and update skills from their original sources.
 
 ```bash
 # Install all skills via the skills CLI
@@ -353,6 +353,7 @@ zsh -fc '
 ./tests/aipane-cleanup-contracts.sh
 
 for f in tests/*.mjs; do node --experimental-strip-types --test "$f"; done
+# Skill management tests require Python 3.11+ and PyYAML 6
 python3 -m unittest discover -s tests -p 'test_*.py'
 python3 -m unittest discover -s skills/aipane-cold-critique/tests -p 'test_*.py'
 ```

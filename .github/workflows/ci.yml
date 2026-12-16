@@ -70,6 +70,11 @@ jobs:
                   return True
               if path.startswith("skills/aipane-agent-upgrade/") or path == "tests/test_skills_agent_upgrade.py":
                   return True
+              if (
+                  path.startswith(("skills/aipane-skill-sync/", "skills/aipane-skill-update/"))
+                  or path == "tests/test_skills_sync_update.py"
+              ):
+                  return True
               if path.startswith("skills/aipane-excalidraw/") or path == "tests/test_skills_excalidraw.py":
                   return True
               if path.startswith("skills/aipane-postmortem/") or path == "tests/test_skills_postmortem.py":
@@ -158,6 +163,9 @@ jobs:
         with:
           python-version: "3.13"
 
+      - name: Install skill inventory parser
+        run: python3 -m pip install PyYAML==6.0.3
+
       - uses: actions/setup-node@v7
         with:
           node-version: "24"
@@ -231,6 +239,9 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
+
+      - name: Install skill inventory parser
+        run: python3 -m pip install PyYAML==6.0.3
 
       - uses: actions/setup-node@v7
         with:
