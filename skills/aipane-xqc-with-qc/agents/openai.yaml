@@ -1,4 +1,0 @@
-interface:
-  display_name: "xQc with QC"
-  short_description: "接手复杂任务，主动发现遗漏，核验关键假设与实际结果"
-  default_prompt: "用 $aipane-xqc-with-qc 接手这件事，找出我没想到却会改变决定的问题，查证后把结果做出来。"

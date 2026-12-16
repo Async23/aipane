@@ -1,4 +1,0 @@
-interface:
-  display_name: "能关了吗？"
-  short_description: "确认退出会不会中断任务、丢失成果，或让下次接手的人漏掉关键信息"
-  default_prompt: "$aipane-bye 我可以关闭当前会话了吗？"

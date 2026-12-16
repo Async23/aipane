@@ -102,6 +102,7 @@ python3 -B skills/aipane-skill-update/scripts/update.py --check --only SKILL_NAM
 
 - **运行时解耦**。工作台配套技能的依赖见上表。其余 14 个技能均可独立使用。
 - **命名空间**：本目录全部技能统一使用 `aipane-*` 前缀，避免与宿主内置技能或社区同名技能冲突。
+- **元数据入口**：本目录全部技能统一以各自 `SKILL.md` 为唯一元数据入口，不附带 `agents/openai.yaml` 等单宿主展示配置（由 `tests/test_skills_layout.py` 校验）。
 - **触发方式**。在支持 `disable-model-invocation` 的宿主中，`aipane-cold-critique` 需点名调用。其余技能可按自然语言意图触发。
 - **按需配置**：`aipane-obsidian-cli` 需要在个人 `AGENTS.md` 或调用指令中指定实际 Vault 名称；`aipane-cold-critique` 至少需要配置一个可用后端（默认在执行前展示单轮确认菜单供选择数量/模型/effort，也支持通过 `COLD_CRITIQUE_CHANNELS` 设定预设默认通道）；`aipane-postmortem` 可选通过 `AIPANE_POSTMORTEM_DIR` 与 `AIPANE_POSTMORTEM_REPORT_DIR` 自定义账本与报告镜像目录，详见各自 `SKILL.md`。
 
@@ -127,4 +128,5 @@ python3 tests/test_skills_image_annotate.py
 python3 tests/test_skills_excalidraw.py
 python3 tests/test_skills_postmortem.py
 python3 tests/test_skills_sync_update.py
+python3 tests/test_skills_layout.py
 ```
