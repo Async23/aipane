@@ -5,7 +5,7 @@ _aipane_pane_help() {
   cat <<EOH
 Usage:
   ai [--new|-n] [--layout|-l <layout>] <tools_string> [tool_args...]
-  ai [--new|-n] resume|r <tool> [session-id]
+  ai [--new|-n] -r|resume|r <tool> [session-id]
 
 Tools:
   c  Claude Code   (${AIPANE_CLAUDE_LAUNCH_CMD})
@@ -21,7 +21,7 @@ Notes:
   Single-tool calls run in the current pane unless --new or --layout is used.
   Tool arguments are supported only for single-tool calls.
   Use -- before tool arguments that look like ai options.
-  resume (alias r) reopens one tool's session; omit the ID to pick one.
+  Use -r before the tool key to resume a session. Omit the ID to pick one.
 
 Examples:
   ai cxdg
@@ -30,9 +30,9 @@ Examples:
   ai -l columns cxp
   ai x resume 019e680c-d2bd-71a2-9a9a-8cf78a2d8da1
   ai --new x resume 019e680c-d2bd-71a2-9a9a-8cf78a2d8da1
-  ai resume d
-  ai r x 019e680c-d2bd-71a2-9a9a-8cf78a2d8da1
-  ai --new r g
+  ai -r x
+  ai -r x 019e680c-d2bd-71a2-9a9a-8cf78a2d8da1
+  ai --new -r g
   ai x -- --help
   ai --new cxdg
   ai cc
@@ -45,7 +45,7 @@ EOH
 _aipane_resume_help() {
   cat <<'EOH'
 Usage:
-  ai [--new|-n] resume|r <tool> [session-id]
+  ai [--new|-n] -r|resume|r <tool> [session-id]
 
 Tools:  x Codex  c Claude Code  d dsh-TUI  g Grok
         p Pi  k Kimi Code  a Antigravity  m MiniMax Code
@@ -109,15 +109,15 @@ _aipane_resume_launch() {
   fi
 }
 
-# Succeed when the first non-option argument of ai is exactly `resume` or `r`.
+# Only recognize resume before the tool key. In `ai g -r ID`, -r belongs to Grok.
 # Values of --layout/-l are skipped so `ai -l rows x` stays a normal launch.
 _aipane_resume_requested() {
   while (( $# > 0 )); do
     case "$1" in
       --) return 1 ;;
       --layout|-l) shift ;;
+      -r|resume|r) return 0 ;;
       -*) ;;
-      resume|r) return 0 ;;
       *) return 1 ;;
     esac
     (( $# > 0 )) && shift
@@ -125,7 +125,7 @@ _aipane_resume_requested() {
   return 1
 }
 
-# Strict parser for `ai [--new|-n] resume|r [--new|-n] <tool> [session-id]`.
+# Strict parser for `ai [--new|-n] -r|resume|r [--new|-n] <tool> [session-id]`.
 # Every rejection exits 2 with stdout left empty.
 _aipane_resume_cli() {
   local new_window=0 seen_cmd=0 have_tool=0 tool=""
@@ -148,18 +148,22 @@ _aipane_resume_cli() {
           _aipane_resume_help >&2
           return 2
           ;;
+        -r|resume|r)
+          if (( seen_cmd )); then
+            print -u2 "ai: specify resume only once"
+            _aipane_resume_help >&2
+            return 2
+          fi
+          seen_cmd=1
+          ;;
         -*)
           print -u2 -r -- "ai: unknown flag '$1' for resume"
           _aipane_resume_help >&2
           return 2
           ;;
         *)
-          if (( seen_cmd )); then
-            tool="$1"
-            have_tool=1
-          else
-            seen_cmd=1
-          fi
+          tool="$1"
+          have_tool=1
           ;;
       esac
     fi

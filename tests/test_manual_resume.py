@@ -21,6 +21,7 @@ EXACT_ID_FLAGS = {"x": "resume", "c": "--resume", "d": "--resume", "g": "--resum
                   "p": "--session", "k": "--session", "a": "--conversation", "m": "--session"}
 NATIVE_PICKER_FLAGS = {"x": "resume", "c": "--resume", "p": "--resume",
                        "k": "--session", "m": "--session"}
+RESUME_FORMS = ("-r", "resume", "r")
 SID = "aa11aa11-1111-4111-8111-111111111111"
 OTHER = "bb22bb22-2222-4222-8222-222222222222"
 
@@ -199,7 +200,7 @@ class AiResumeSubcommandTests(unittest.TestCase):
 
     def test_exact_ids_go_through_each_configured_launcher_as_one_argument(self):
         sid = "opaque id ' with $ punctuation"
-        for sub in ("resume", "r"):
+        for sub in RESUME_FORMS:
             for key, flag in EXACT_ID_FLAGS.items():
                 with self.subTest(sub=sub, key=key):
                     result = self.run_ai(sub, key, sid)
@@ -207,7 +208,7 @@ class AiResumeSubcommandTests(unittest.TestCase):
                     self.assertEqual(json.loads(result.stdout), [key, flag, sid])
 
     def test_native_pickers_omit_the_id(self):
-        for sub in ("resume", "r"):
+        for sub in RESUME_FORMS:
             for key, flag in NATIVE_PICKER_FLAGS.items():
                 with self.subTest(sub=sub, key=key):
                     result = self.run_ai(sub, key)
@@ -216,7 +217,7 @@ class AiResumeSubcommandTests(unittest.TestCase):
 
     def test_dsh_scopes_by_header_and_cancels_without_launching(self):
         self._seed_dsh_sessions()
-        for sub in ("resume", "r"):
+        for sub in RESUME_FORMS:
             with self.subTest(sub=sub):
                 cancelled = self.run_ai(sub, "d", answer="q\n")
                 self.assertEqual(cancelled.returncode, 130, cancelled.stderr)
@@ -229,7 +230,7 @@ class AiResumeSubcommandTests(unittest.TestCase):
 
     def test_grok_uses_native_workspace_and_renamed_title(self):
         self._seed_grok_sessions()
-        for sub in ("resume", "r"):
+        for sub in RESUME_FORMS:
             with self.subTest(sub=sub):
                 cancelled = self.run_ai(sub, "g", answer="q\n")
                 self.assertEqual(cancelled.returncode, 130, cancelled.stderr)
@@ -242,7 +243,7 @@ class AiResumeSubcommandTests(unittest.TestCase):
 
     def test_antigravity_only_offers_local_resumable_cli_conversations(self):
         self._seed_antigravity_sessions()
-        for sub in ("resume", "r"):
+        for sub in RESUME_FORMS:
             with self.subTest(sub=sub):
                 cancelled = self.run_ai(sub, "a", answer="q\n")
                 self.assertEqual(cancelled.returncode, 130, cancelled.stderr)
@@ -254,7 +255,7 @@ class AiResumeSubcommandTests(unittest.TestCase):
                 self.assertEqual(json.loads(result.stdout), ["a", "--conversation", SID])
 
     def test_empty_workspace_never_resumes_latest(self):
-        for sub in ("resume", "r"):
+        for sub in RESUME_FORMS:
             for key in ("d", "g", "a"):
                 with self.subTest(sub=sub, key=key):
                     result = self.run_ai(sub, key)
@@ -263,14 +264,23 @@ class AiResumeSubcommandTests(unittest.TestCase):
                     self.assertEqual(result.stdout, "")
 
     def test_help_and_invalid_usage_never_launch_a_fresh_session(self):
-        for args in (("resume", "--help"), ("resume", "-h"), ("r", "--help"), ("r", "-h")):
-            with self.subTest(help_args=args):
-                result = self.run_ai(*args)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("resume|r", result.stdout)
-                self.assertEqual(result.stderr, "")
+        for sub in RESUME_FORMS:
+            for flag in ("--help", "-h"):
+                with self.subTest(sub=sub, flag=flag):
+                    result = self.run_ai(sub, flag)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn("-r|resume|r", result.stdout)
+                    self.assertEqual(result.stderr, "")
 
         invalid_cases = [
+            ("-r",),
+            ("-r", "dx"),
+            ("-r", "x", "--last"),
+            ("-r", "x", "one", "two"),
+            ("-r", "-r", "x"),
+            ("resume", "-r", "x"),
+            ("-r", "--layout", "rows", "x"),
+            ("-l", "rows", "-r", "x"),
             ("resume",),
             ("r",),
             ("resume", "dx"),
@@ -308,6 +318,7 @@ class AiResumeSubcommandTests(unittest.TestCase):
             (("x", "resume", "opaque id ' with $ punctuation"),
              ["x", "resume", "opaque id ' with $ punctuation"]),
             (("g", "-r", SID), ["g", "-r", SID]),
+            (("x", "--", "-r", SID), ["x", "-r", SID]),
             (("c", "--resume", SID), ["c", "--resume", SID]),
         ]
         for args, expected in cases:
@@ -348,6 +359,8 @@ class AiResumeSubcommandTests(unittest.TestCase):
             "Path(sys.argv[1]).write_text(json.dumps(sys.argv[2:]))"
         )
         variants = [
+            ("short-n-before-flag", ("-n", "-r", "x", SID), SID),
+            ("new-after-flag", ("-r", "--new", "x", SID), SID),
             ("new-before-resume", ("--new", "resume", "x", SID), SID),
             ("short-n-before-r", ("-n", "r", "x", SID), SID),
             ("short-n-after-resume", ("resume", "-n", "x", SID), SID),

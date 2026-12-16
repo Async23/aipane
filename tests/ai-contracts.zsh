@@ -68,12 +68,11 @@ assert_balanced_columns() {
 help_output="$(ai --help)"
 keys="$(print -r -- "$help_output" | awk '/^Tools:/{tools=1;next} /^$/{tools=0} tools{printf "%s", $1}')"
 [[ "$keys" == cxdgpkam ]] || { print -u2 "unexpected launcher keys: $keys"; exit 1; }
-if ! print -r -- "$help_output" | grep -q 'resume' ||
-   ! print -r -- "$help_output" | grep -Eq '(resume\|r|\(alias r\)|ai r )'; then
-  print -u2 "ai --help did not advertise resume / r"
+if [[ "$help_output" != *'-r|resume|r'* ]]; then
+  print -u2 "ai --help did not advertise -r / resume / r"
   exit 1
 fi
-for sub in resume r; do
+for sub in -r resume r; do
   if ! sub_help="$(ai "$sub" --help 2>"$TEST_DIR/sub-help-err")" ||
      [[ -z "$sub_help" || -s "$TEST_DIR/sub-help-err" ]]; then
     print -u2 "ai $sub --help failed"
