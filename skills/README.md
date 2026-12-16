@@ -1,6 +1,6 @@
 # aipane Agent Skills
 
-`aipane` 提供 **18 个中文 Agent Skills**，其中 **5 个**配套终端工作台，**13 个**通用工作流技能可独立复用。
+`aipane` 提供 **19 个中文 Agent Skills**，其中 **5 个**配套终端工作台，**14 个**通用工作流技能可独立复用。
 
 ## 技能目录
 
@@ -26,6 +26,17 @@
 | 16 | 工作台配套 | `aipane-skill-update` | 按真实来源核对版本，快进干净 Git 仓库，校验并更新锁定安装，按原渠道处理厂商和插件 | `aipane-skill-sync` 及其依赖、Git | [SKILL.md](aipane-skill-update/SKILL.md) |
 | 17 | 独立评审与思考 | `aipane-xqc-with-qc` | 接手复杂任务，主动发现遗漏，用独立证据核验会改变决策的假设和实际结果 | 无（纯文档，可独立复用） | [SKILL.md](aipane-xqc-with-qc/SKILL.md) |
 | 18 | 会话收尾 | `aipane-bye` | 说“能关吗”即可核实退出会中断什么、还有什么没收尾，以及新会话能否接手 | 无（纯文档，可独立复用） | [SKILL.md](aipane-bye/SKILL.md) |
+| 19 | 独立评审与思考 | `aipane-anchor` | 从熟悉的例子理解新知识，辨别类比的边界，找到下次能用的判断线索 | 无（纯文档，可独立复用） | [SKILL.md](aipane-anchor/SKILL.md) |
+
+### 给新知识找个抓手
+
+刚弄懂一件事，觉得在哪里见过，却说不出两者有什么联系时，可以接着上文发一句 `$aipane-anchor`。
+
+> 同一个模型名，后台却换了版本。这种设计叫什么？和封装有关吗？
+
+可以从 Git 分支名和提交号的区别入手。分支名可以指向新提交，提交号依然能指向原来的提交。下次想复现结果时，就知道该核对自己记下的是固定版本，还是一个会改变指向的名字。
+
+直接用当前对话即可。需要回看旧例时，可选用 `aipane-sessions` 或 `aipane-obsidian-cli`。更多示例见[七组试用题](aipane-anchor/tests/cases.md)。
 
 ### 能关了吗？
 
@@ -89,7 +100,7 @@ python3 -B skills/aipane-skill-update/scripts/update.py --check --only SKILL_NAM
 
 ## 边界说明
 
-- **运行时解耦**。工作台配套技能的依赖见上表。其余 13 个技能均可独立使用。
+- **运行时解耦**。工作台配套技能的依赖见上表。其余 14 个技能均可独立使用。
 - **命名空间**：本目录全部技能统一使用 `aipane-*` 前缀，避免与宿主内置技能或社区同名技能冲突。
 - **触发方式**。在支持 `disable-model-invocation` 的宿主中，`aipane-cold-critique` 需点名调用。其余技能可按自然语言意图触发。
 - **按需配置**：`aipane-obsidian-cli` 需要在个人 `AGENTS.md` 或调用指令中指定实际 Vault 名称；`aipane-cold-critique` 至少需要配置一个可用后端（默认在执行前展示单轮确认菜单供选择数量/模型/effort，也支持通过 `COLD_CRITIQUE_CHANNELS` 设定预设默认通道）；`aipane-postmortem` 可选通过 `AIPANE_POSTMORTEM_DIR` 与 `AIPANE_POSTMORTEM_REPORT_DIR` 自定义账本与报告镜像目录，详见各自 `SKILL.md`。

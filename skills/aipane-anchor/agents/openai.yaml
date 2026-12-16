@@ -1,0 +1,4 @@
+interface:
+  display_name: "给新知识找个抓手"
+  short_description: "把新知识接到熟悉的经验上，看清哪里相通、类比到哪里失效"
+  default_prompt: "$aipane-anchor 刚才这件事让我觉得很眼熟，帮我找找它和我已经知道的东西有什么联系。"
