@@ -1,6 +1,6 @@
 # aipane Agent Skills
 
-`aipane` 提供 **16 个中文 Agent Skills**，其中 **5 个**配套终端工作台，**11 个**通用工作流技能可独立复用。
+`aipane` 提供 **17 个中文 Agent Skills**，其中 **5 个**配套终端工作台，**12 个**通用工作流技能可独立复用。
 
 ## 技能目录
 
@@ -24,6 +24,23 @@
 | 14 | 复盘与度量 | `aipane-postmortem` | 面向已完成的多 Agent 协作任务做证据驱动的事后复盘：确定性采集跨 CLI/Swarm/子 Agent/Git 时间线与遥测，按角色评估各模型档位表现，幂等落盘可跨次聚合的复盘账本，并渲染精确比例 SVG/PNG 耗时拓扑图与 Markdown 报告 | Python 3.9+（纯标准库，可独立复用）；可选本机 `aipane-sessions` 与 `rsvg-convert` 等 SVG→PNG 光栅化器（缺失时优雅降级） | [SKILL.md](aipane-postmortem/SKILL.md) |
 | 15 | 工作台配套 | `aipane-skill-sync` | 按实际启动入口盘点技能并集、禁用、插件别名和同名差异，按需补齐缺失软链 | `ai`、Python 3.11+、PyYAML 6 | [SKILL.md](aipane-skill-sync/SKILL.md) |
 | 16 | 工作台配套 | `aipane-skill-update` | 按真实来源核对版本，快进干净 Git 仓库，校验并更新锁定安装，按原渠道处理厂商和插件 | `aipane-skill-sync` 及其依赖、Git | [SKILL.md](aipane-skill-update/SKILL.md) |
+| 17 | 独立评审与思考 | `aipane-xqc-with-qc` | 接手复杂任务，主动发现遗漏，用独立证据核验会改变决策的假设和实际结果 | 无（纯文档，可独立复用） | [SKILL.md](aipane-xqc-with-qc/SKILL.md) |
+
+### xQc with QC
+
+> **We are all xQc outside our domains of expertise.**
+>
+> 在各自的专业领域之外，我们都是 xQc。
+
+*When you're having an xQc moment.* 你知道要什么，却没把握列全问题，甚至不知道该怎么验收。QC 取自 Quality Control，指把发现遗漏和验证结果也委托给 Agent。
+
+在支持 `$` 点名的宿主里，接着已有任务调用即可。
+
+```text
+$aipane-xqc-with-qc
+
+这事我把控不了，你来。时间、Token 管够。
+```
 
 ## 安装方式
 
@@ -63,7 +80,7 @@ python3 -B skills/aipane-skill-update/scripts/update.py --check --only SKILL_NAM
 
 ## 边界说明
 
-- **运行时解耦**。工作台配套技能的依赖见上表。其余 11 个技能均可独立使用。
+- **运行时解耦**。工作台配套技能的依赖见上表。其余 12 个技能均可独立使用。
 - **命名空间**：本目录全部技能统一使用 `aipane-*` 前缀，避免与宿主内置技能或社区同名技能冲突。
 - **触发方式**。在支持 `disable-model-invocation` 的宿主中，`aipane-cold-critique` 需点名调用。其余技能可按自然语言意图触发。
 - **按需配置**：`aipane-obsidian-cli` 需要在个人 `AGENTS.md` 或调用指令中指定实际 Vault 名称；`aipane-cold-critique` 至少需要配置一个可用后端（默认在执行前展示单轮确认菜单供选择数量/模型/effort，也支持通过 `COLD_CRITIQUE_CHANNELS` 设定预设默认通道）；`aipane-postmortem` 可选通过 `AIPANE_POSTMORTEM_DIR` 与 `AIPANE_POSTMORTEM_REPORT_DIR` 自定义账本与报告镜像目录，详见各自 `SKILL.md`。

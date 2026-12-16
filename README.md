@@ -25,7 +25,7 @@ Pick only the layer you want—nothing touches your `~/.tmux.conf` or Ghostty co
 
 ### 1. Standalone Agent Skills (Any OS, zero shell/tmux setup)
 
-Install the 11 standalone Chinese workflow skills (`aipane-cold-critique`, `aipane-postmortem`, `aipane-semantic-residue-review`, `aipane-first-principles`, `aipane-readme-governance`, etc.) into Claude Code, Codex, Cursor, or Antigravity:
+Install the 12 standalone Chinese workflow skills ([xQc with QC](skills/aipane-xqc-with-qc/SKILL.md), `aipane-cold-critique`, `aipane-postmortem`, `aipane-semantic-residue-review`, `aipane-first-principles`, `aipane-readme-governance`, etc.) into Claude Code, Codex, Cursor, or Antigravity:
 
 ```bash
 npx skills add Async23/aipane
@@ -73,7 +73,7 @@ Add `Cmd` key chords, per-pane input broadcast, multi-line wrapped window tabs w
 
 - **Evidence-backed activity state ([`lib/agent_activity.py`](lib/agent_activity.py), [`integrations/`](integrations/README.md))**: separates fast tmux UI markers from authoritative runtime evidence across 8 heterogeneous CLIs (`busy` / `idle` / `unknown`), updating projections only on explicit reconcile/repair paths.
 - **Crash-safe restart & single-writer guards ([`lib/recovery_plan.py`](lib/recovery_plan.py), [`docs/recovery-runtime.md`](docs/recovery-runtime.md))**: seals destructive pane restarts into versioned, digest-protected plans, persists recovery intent before pane replacement, enforces pane/socket guards and single-writer session uniqueness, and supports immutable runtime releases with atomic `current`/`previous` rollback (`bin/aipane-release`).
-- **Zero-index cross-agent session CLI & standalone Skills ([`bin/aipane-sessions`](bin/aipane-sessions), [`skills/`](skills/README.md))**: queries local transcripts across all 8 coding agents without a background indexer, paired with 11 standalone Chinese workflow skills installable via `npx skills add`.
+- **Zero-index cross-agent session CLI & standalone Skills ([`bin/aipane-sessions`](bin/aipane-sessions), [`skills/`](skills/README.md))**: queries local transcripts across all 8 coding agents without a background indexer, paired with 12 standalone Chinese workflow skills installable via `npx skills add`.
 - **Contract & live-tmux verification ([`tests/`](tests/))**: automated Python, shell, and Node test suites covering activity contracts, sealed recovery plans, retry/pending-intent state machines, release rollback, and live isolated tmux sessions.
 
 ## Features
@@ -86,7 +86,7 @@ Add `Cmd` key chords, per-pane input broadcast, multi-line wrapped window tabs w
 | `killmcp [options]` | Clean up stale detached/orphaned MCP helper processes |
 | `killrod [options]` | Force-clean matching Rod/Leakless browser processes and Playwright `chrome-headless-shell` processes |
 | Optional Ghostty + tmux workstation | Cmd↔tmux key bridge, per-pane broadcast, multi-line window list, `Cmd+Opt+P` session picker (not loaded by `init.zsh`) |
-| `skills/` (`aipane-*`) | 16 Chinese Agent Skills, including 5 workstation companions for session search, CLI upgrades, themes, skill synchronization and skill updates, plus 11 standalone workflows. See the [skills index](skills/README.md). |
+| `skills/` (`aipane-*`) | 17 Chinese Agent Skills, including 5 workstation companions for session search, CLI upgrades, themes, skill synchronization and skill updates, plus 12 standalone workflows. See the [skills index](skills/README.md). |
 
 > [!WARNING]
 > By default, several `ai` launchers (`c`, `x`, `g`, `k`) pass unattended flags (`--dangerously-skip-permissions`, `--yolo`, `--always-approve`, `--auto`), and `kill*` commands terminate matching processes. To keep standard interactive approval prompts enabled, add the safe-mode overrides under [Optional Configuration](#optional-configuration) before `source ~/.aipane/init.zsh`, and run `killmcp --dry-run` / `killrod --dry-run` first when in doubt.
@@ -297,7 +297,7 @@ Cleanup actions are logged to `~/logs/aipane-cleanup.log`. Age defaults can be o
 
 ## Agent Skills
 
-The [skills index](skills/README.md) lists 11 standalone workflows and 5 workstation companions. Use `aipane-skill-sync` to compare agent visibility and link missing skills. Install `aipane-skill-update` alongside it to check versions and update skills from their original sources.
+The [skills index](skills/README.md) lists 12 standalone workflows and 5 workstation companions. Use `aipane-skill-sync` to compare agent visibility and link missing skills. Install `aipane-skill-update` alongside it to check versions and update skills from their original sources.
 
 ```bash
 # Install all skills via the skills CLI
