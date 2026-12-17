@@ -679,12 +679,22 @@ def discover_agent_panes(
     raw_rows: list[str] = []
 
     if all_sessions:
+        if sessions or windows or pane_ids:
+            raise TmuxError("--all-sessions cannot be combined with --session, --window or --pane")
         scope_desc_parts.append("all-sessions")
         raw_rows.extend(tmux.list_panes(scope_args=["-a"]))
-    elif sessions or windows or pane_ids:
+    else:
+        if not (sessions or windows or pane_ids):
+            curr_sess = tmux.current_session(self_pane_id)
+            if not curr_sess:
+                raise TmuxError("Cannot determine current tmux session; pass --session or --all-sessions")
+            sessions = (curr_sess,)
         for sess in sessions:
+            if not sess or ":" in sess:
+                raise TmuxError("--session requires a session name, e.g. --session 0 (use --window for 0:1)")
             scope_desc_parts.append(f"session:{sess}")
-            raw_rows.extend(tmux.list_panes(scope_args=["-s", "-t", sess]))
+            # Even with -s, list-panes resolves -t as a window. Anchor the exact session.
+            raw_rows.extend(tmux.list_panes(scope_args=["-s", "-t", f"={sess}:"]))
         for win in windows:
             scope_desc_parts.append(f"window:{win}")
             raw_rows.extend(tmux.list_panes(scope_args=["-t", win]))
@@ -701,12 +711,6 @@ def discover_agent_panes(
             missing = [pid for pid in pane_ids if pid not in matched_ids]
             if missing:
                 raise TmuxError(f"Requested pane(s) not found: {', '.join(missing)}")
-    else:
-        curr_sess = tmux.current_session(self_pane_id)
-        if not curr_sess:
-            raise TmuxError("Cannot determine current tmux session; pass --session or --all-sessions")
-        scope_desc_parts.append(f"session:{curr_sess}")
-        raw_rows.extend(tmux.list_panes(scope_args=["-s", "-t", curr_sess]))
 
     wanted_agents = tuple(a for a in SUPPORTED_AGENTS if a in set(agents))
     tty_procs = collect_tty_agent_processes(wanted_agents, ps_output=ps_output)
@@ -2150,7 +2154,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--session",
         action="append",
         default=[],
-        help="Target tmux session name (repeatable). Defaults to current session when no scope flag is set.",
+        help="Exact tmux session name (repeatable). Defaults to current session when no scope flag is set.",
     )
     parser.add_argument(
         "--window",
@@ -2167,7 +2171,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--all-sessions",
         action="store_true",
-        help="Target matching agent panes across all tmux sessions.",
+        help="Target all tmux sessions. Cannot be combined with --session, --window or --pane.",
     )
     parser.add_argument(
         "--include-self",

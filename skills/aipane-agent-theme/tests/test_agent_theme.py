@@ -441,6 +441,11 @@ def _make_pane(
 
 
 class NormalizationAndResolutionTests(unittest.TestCase):
+    def test_all_sessions_rejects_narrower_scopes(self) -> None:
+        for scope in ({"sessions": ["0"]}, {"windows": ["0:1"]}, {"pane_ids": ["%1"]}):
+            with self.subTest(scope=scope), self.assertRaisesRegex(mod.TmuxError, "--all-sessions"):
+                mod.discover_agent_panes(FakeTmux({}), all_sessions=True, ps_output="", **scope)
+
     def test_agy_normalize_scheme_exact_and_synonyms(self) -> None:
         for scheme in mod.AGY_CANONICAL_SCHEMES:
             self.assertEqual(mod.normalize_agy_scheme(scheme), scheme)
@@ -1021,6 +1026,35 @@ class CodexTests(unittest.TestCase):
 class LiveTmuxEndToEndTests(unittest.TestCase):
     """End-to-end test against an isolated tmux server with minimal fake agy & codex TUIs."""
 
+    @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+    def test_numeric_session_and_exact_name_matching(self) -> None:
+        tmux = mod.TmuxClient(socket_name=f"aipane-theme-scope-{os.getpid()}")
+        try:
+            # Both sessions have a window 0. A bare target "0" can select it in "other".
+            panes = []
+            for name in ("0", "other"):
+                result = tmux.run([
+                    "-f", "/dev/null", "new-session", "-d", "-s", name,
+                    "-P", "-F", "#{pane_id} #{pane_tty}", "cat",
+                ])
+                panes.append(result.stdout.split())
+            first_id = panes[0][0]
+            ps_output = "\n".join(f"{tty} agy" for _, tty in panes)
+
+            for scope in ({"sessions": ["0"]}, {"self_pane_id": first_id}):
+                with self.subTest(scope=scope):
+                    desc, found = mod.discover_agent_panes(tmux, ps_output=ps_output, **scope)
+                    self.assertEqual(desc, "session:0")
+                    self.assertEqual([p.pane_id for p in found], [first_id])
+
+            for invalid in ("oth", "", "0:0"):
+                with self.subTest(invalid=invalid), self.assertRaises(mod.TmuxError):
+                    mod.discover_agent_panes(tmux, sessions=[invalid], ps_output=ps_output)
+            _, found = mod.discover_agent_panes(tmux, all_sessions=True, ps_output=ps_output)
+            self.assertEqual({p.pane_id for p in found}, {pid for pid, _ in panes})
+        finally:
+            tmux.run(["kill-server"], check=False)
+
     def test_live_tmux_multi_agent_check_switch_and_idempotency(self) -> None:
         if shutil.which("tmux") is None:
             self.skipTest("tmux not installed")
@@ -1324,16 +1358,16 @@ class LiveTmuxEndToEndTests(unittest.TestCase):
                 env["CODEX_LIGHT_THEME"] = "rose-pine-dawn"
                 env["CODEX_DARK_THEME"] = "kanagawa"
 
-                base_cmd = [
+                server_cmd = [
                     sys.executable,
                     str(SCRIPT_DIR / "agent_theme.py"),
                     "--socket", sock,
-                    "--session", "demo",
                     "--agy-settings-path", str(fake_agy_settings),
                     "--codex-home", str(fake_codex_home),
                     "--step-delay", "0.10",
                     "--json",
                 ]
+                base_cmd = [*server_cmd, "--session", "demo"]
 
                 # 1. Read-only --check sees 2 agy + 2 codex
                 chk = subprocess.run(
@@ -1362,12 +1396,15 @@ class LiveTmuxEndToEndTests(unittest.TestCase):
                 self.assertEqual(dark_data["counts"]["switched"], 4, sw_dark.stdout)
                 self.assertEqual(dark_data["counts"]["failed"], 0, sw_dark.stdout)
 
-                # 4. Re-running --appearance dark is idempotent across both agents (0 switched, 4 already_target)
+                # 4. The skill's default sync is idempotent when the system is already dark.
                 sw_idem = subprocess.run(
-                    [*base_cmd, "--appearance", "dark"],
-                    capture_output=True, text=True, env=env, check=True,
+                    [*server_cmd, "--appearance", "auto", "--all-sessions"],
+                    capture_output=True, text=True, check=True,
+                    env={**env, "AIPANE_APPEARANCE_OVERRIDE": "dark"},
                 )
                 idem_data = json.loads(sw_idem.stdout)
+                self.assertEqual(idem_data["scope"], "all-sessions")
+                self.assertEqual(idem_data["targets"], {"agy": "solarized dark", "codex": "kanagawa"})
                 self.assertEqual(idem_data["counts"]["already_target"], 4, sw_idem.stdout)
                 self.assertEqual(idem_data["counts"]["switched"], 0, sw_idem.stdout)
 
