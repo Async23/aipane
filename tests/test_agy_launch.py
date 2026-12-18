@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import pty
 import select
+import shlex
 import shutil
 import signal
 import struct
@@ -470,11 +471,12 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
         self.assertIn("NATIVE=", result.stdout)
         return json.loads(result.stdout.split("NATIVE=", 1)[1].splitlines()[0])
 
-    def spawn_pty(self, args: list[str], *, columns=100, lines=28, cwd: Path | None = None, **extra_env):
+    def spawn_pty(self, args: list[str], *, columns=100, lines=28, cwd: Path | None = None,
+                  command: list[str] | None = None, **extra_env):
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", lines, columns, 0, 0))
         proc = subprocess.Popen(
-            [sys.executable, str(LAUNCHER), *args],
+            [*(command or [sys.executable, str(LAUNCHER)]), *args],
             stdin=slave, stdout=slave, stderr=slave,
             cwd=cwd or self.home,
             env=self.env(**extra_env),
@@ -586,6 +588,135 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
         self.assertIn(str(self.home / "work"), native["args"])
         self.assertIn(str(self.home), native["args"])
         self.assertFalse(agy_launch.picker_state_path(self.env()).exists())
+
+    def save_session(self, **fields):
+        path = agy_sessions.session_path(SID, self.cli_home, self.env())
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(dict(version=1, home=str(self.cli_home), session_id=SID,
+                                        cwd=str(self.home), **fields)))
+
+    def resume_without_prompt(self, args, **extra_env):
+        proc, master = self.spawn_pty(args, TERM="dumb", **extra_env)
+        out = self.read_until(proc, master, b"NATIVE=", timeout=3)
+        self.assertNotIn("序号或名称".encode(), out)
+        self.assertEqual(proc.wait(timeout=3), 0)
+        return self.native_from_pty(out)
+
+    def test_ai_resume_selects_only_the_conversation_and_checks_again_after_selection(self):
+        self.save_session(model="Claude Opus 5.5 (High)", effort="high", route="plan")
+        (self.cli_home / "conversations").mkdir()
+        (self.cli_home / "conversations" / f"{SID}.pb").write_bytes(b"trajectory")
+        lock = self.cli_home / "presence" / f"{SID}.lock"
+        lock.parent.mkdir()
+        command = ["zsh", "-fc", 'source "$1"; shift; ai "$@"', "test", str(ROOT / "init.zsh")]
+        for occupied in (True, False):
+            with self.subTest(occupied=occupied), lock.open("wb") as stream:
+                proc, master = self.spawn_pty(["-r", "a"], command=command, TERM="dumb",
+                                               AIPANE_AGY_LAUNCH_CMD=shlex.quote(str(LAUNCHER)))
+                self.read_until(proc, master, SID.encode(), b"q ")
+                if occupied:
+                    fcntl.flock(stream, fcntl.LOCK_EX)
+                os.write(master, b"1\n")
+                if occupied:
+                    self.read_until(proc, master, "已打开".encode())
+                    self.assertEqual(proc.wait(timeout=3), 1)
+                else:
+                    out = self.read_until(proc, master, b"NATIVE=")
+                    self.assertNotIn("模型家族".encode(), out)
+                    self.assertEqual(self.native_from_pty(out)["args"][-4:],
+                                     ["--model", "claude-opus-5-5-high", "--conversation", SID])
+                    self.assertEqual(proc.wait(timeout=3), 0)
+
+    def test_synthetic_fallback_catalog_is_not_proof_of_model_availability(self):
+        self.save_session(model="Gemini 4 Neon (XHigh)", effort="xhigh", route="plan")
+        agy_catalog.catalog_cache_path("plan", self.env()).unlink()
+        proc, master = self.spawn_pty(["--conversation", SID], TERM="dumb", FAKE_AGY_FAIL_MODELS="1")
+        self.read_until(proc, master, b"q ")
+        os.write(master, b"q\n")
+        self.assertEqual(proc.wait(timeout=3), 130)
+        self.assertEqual(self.models_log.read_text().splitlines(), ["plan"])
+
+    def test_manual_resume_reuses_route_and_exact_variant_without_changing_new_session_defaults(self):
+        self.save_session(model="Claude Opus 5.5 (Max)", effort="max", route="gcp")
+        memory = agy_launch.picker_state_path(self.env())
+        memory.write_text('{"version":1,"last_route":"plan"}')
+        before = memory.read_bytes()
+        native = self.resume_without_prompt(
+            ["--conversation", SID, "--mode", "auto", "--settings", '{"verbosity":"low"}'],
+            AIPANE_AGY_DEFAULT_MODEL="gemini-4-neon-medium",
+        )
+        self.assertEqual(native["route"], "gcp")
+        self.assertEqual(native["adc"], "true")
+        self.assertEqual(native["settings"]["verbosity"], "low")
+        self.assertEqual(native["args"][-6:], ["--model", "claude-opus-5-5-max",
+                                              "--conversation", SID, "--mode", "auto"])
+        self.assertNotIn("--effort", native["args"])
+        self.assertEqual(memory.read_bytes(), before)
+        self.assertFalse(self.models_log.exists())
+
+    def test_manual_resume_uses_separate_effort_and_respects_explicit_overrides(self):
+        self.save_session(model="Gemini 4 Carbon", effort="high", route="plan")
+        native = self.resume_without_prompt([f"--resume={SID}"])
+        self.assertEqual(native["args"][-3:], ["--model", "gemini-4-carbon-high", f"--resume={SID}"])
+        native = self.resume_without_prompt(["-r", SID, "--effort", "low", "--route", "gcp"])
+        self.assertEqual(native["route"], "gcp")
+        self.assertEqual(native["args"][-4:], ["--model", "gemini-4-carbon-low", "-r", SID])
+        native = self.resume_without_prompt(["--conversation", SID, "--model", "claude-opus-5-5-high"])
+        self.assertIn("claude-opus-5-5-high", native["args"])
+        self.assertNotIn("--effort", native["args"])
+
+    def test_manual_resume_recovers_exact_model_from_transcript_without_picker_memory(self):
+        transcript = self.cli_home / "brain" / SID / ".system_generated/logs/transcript.jsonl"
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text(json.dumps({"type": "PLANNER_RESPONSE", "model": "claude-opus-5-5-high"}) + "\n")
+        native = self.resume_without_prompt(["--conversation", SID])
+        self.assertEqual(native["route"], "plan")
+        self.assertIn("claude-opus-5-5-high", native["args"])
+        self.assertFalse(agy_launch.picker_state_path(self.env()).exists())
+
+    def test_manual_resume_prompts_when_model_effort_or_route_cannot_be_restored(self):
+        for fields in ({}, {"model": "retired-model"}, {"model": "Gemini 4 Carbon", "effort": "max"},
+                       {"model": "Gemini 4 Neon (High)", "route": "missing"}):
+            with self.subTest(fields=fields):
+                self.save_session(**fields)
+                proc, master = self.spawn_pty(["--conversation", SID], TERM="dumb")
+                self.read_until(proc, master, b"q ")
+                os.write(master, b"q\n")
+                self.assertEqual(proc.wait(timeout=3), 130)
+                self.assertFalse(agy_launch.picker_state_path(self.env()).exists())
+
+    def test_interactive_resume_rechecks_occupancy_after_picker_before_recording_choice(self):
+        lock = self.cli_home / "presence" / f"{SID}.lock"
+        lock.parent.mkdir()
+        proc, master = self.spawn_pty(["--conversation", SID], TERM="dumb")
+        self.read_until(proc, master, b"q ")
+        with lock.open("wb") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            os.write(master, b"\n")
+            out = self.read_until(proc, master, "已打开".encode())
+            self.assertNotIn(b"NATIVE=", out)
+            self.assertEqual(proc.wait(timeout=3), 1)
+            self.assertFalse(agy_launch.picker_state_path(self.env()).exists())
+            proc, master = self.spawn_pty(["--conversation", SID, "--model", "gemini-4-neon-high"], TERM="dumb")
+            out = self.read_until(proc, master, "已打开".encode())
+            self.assertNotIn(b"NATIVE=", out)
+            self.assertEqual(proc.wait(timeout=3), 1)
+
+    def test_second_resume_during_native_startup_is_blocked_but_process_exit_releases_it(self):
+        self.save_session(model="Claude Opus 5.5 (High)", effort="high", route="plan")
+        # A real CLI can spend several seconds starting before publishing a presence lock.
+        self.fake_agy.write_text(FAKE_AGY + '\nif os.environ.get("PAUSE_STARTUP"): input()\n')
+        args = ["--conversation", SID]
+        first, first_fd = self.spawn_pty(args, TERM="dumb", PAUSE_STARTUP="1")
+        self.read_until(first, first_fd, b"NATIVE=")
+        second, second_fd = self.spawn_pty(args, TERM="dumb")
+        out = self.read_until(second, second_fd, "正在打开".encode())
+        self.assertNotIn(b"NATIVE=", out)
+        self.assertEqual(second.wait(timeout=3), 1)
+        os.write(first_fd, b"\n")
+        self.assertEqual(first.wait(timeout=3), 0)
+        native = self.resume_without_prompt(args)
+        self.assertIn("claude-opus-5-5-high", native["args"])
 
     def test_auto_resume_uses_session_or_transcript_and_preserves_gcp_route(self):
         # Write transcript fallback with PLANNER_RESPONSE model.

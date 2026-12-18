@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -394,6 +395,49 @@ class AntigravityTests(unittest.TestCase):
         self.assertTrue(quota_file.is_file())
         quota = json.loads(quota_file.read_text())
         self.assertEqual(quota["buckets"]["3p-5h"]["remaining_fraction"], 0.9)
+
+    def test_manual_resume_uses_live_coordinates_and_rejects_stale_pid_or_tty(self):
+        self.status()
+        home = agy.cli_home(self.env)
+        pane = SimpleNamespace(socket_path="/tmp/agy-test", server_pid="111", pane_id="%1",
+                               short_tty="ttys999", current_command="agy", coord="work:2.7")
+        with patch("live_sessions.list_raw_panes", return_value=[pane]), \
+                patch.object(agy, "process_info", return_value=self.process) as reader:
+            with self.assertRaisesRegex(ValueError, r"已打开.*work:2\.7"):
+                agy.check_manual_resume(SID, home, self.env)
+            pane.server_pid = "222"
+            self.assertEqual(agy.resume_conflicts({SID}, home, self.env), {SID: "已打开 · PID 999"})
+            for changes in ({"started_at": 101.0}, {"tty": "ttys998"}, {"foreground": False}):
+                reader.return_value = {**self.process, **changes}
+                self.assertFalse(agy.resume_conflicts({SID}, home, self.env))
+
+    def test_duplicate_status_cannot_replace_model_until_original_switches_conversations(self):
+        self.status()
+        other = {**self.process, "pid": 1000, "tty": "ttys998", "started_at": 200.0}
+        peer = agy.AgyIntegration({**self.env, "TMUX_PANE": "%2"},
+                                  reader=lambda pid: self.process if pid == 999 else other,
+                                  producer=lambda: other, pane_matches=lambda _: True)
+        path = agy.session_path(SID, agy.cli_home(self.env), self.env)
+        before = path.read_bytes()
+        payload = {**self.payload, "model": {"id": "Gemini 4 Neon (XHigh)", "effort": "xhigh"}}
+        record, _ = peer.status(payload)
+        self.assertEqual(record["model"]["id"], "Gemini 4 Neon (XHigh)")
+        self.assertEqual(path.read_bytes(), before)
+        self.status(conversation_id=OTHER)
+        peer.status(payload)
+        self.assertEqual(agy._read(path)["model"], "Gemini 4 Neon (XHigh)")
+
+    def test_first_status_hands_off_startup_claim_and_switch_releases_the_session(self):
+        home = agy.cli_home(self.env)
+        with patch.object(agy, "process_info", return_value=self.process):
+            agy.begin_manual_resume(SID, home, self.env)
+            with self.assertRaisesRegex(ValueError, "正在打开"):
+                agy.check_manual_resume(SID, home, self.env)
+            self.status()
+            with patch("live_sessions.list_raw_panes", return_value=[]), self.assertRaisesRegex(ValueError, "已打开"):
+                agy.check_manual_resume(SID, home, self.env)
+            self.status(conversation_id=OTHER)
+            agy.check_manual_resume(SID, home, self.env)
 
     def test_notification_uses_final_response_and_unwraps_user_request(self):
         transcript = self.root / "transcript.jsonl"

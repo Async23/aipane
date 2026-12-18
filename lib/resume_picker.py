@@ -79,8 +79,10 @@ def antigravity_sessions(cwd: Path) -> Iterator[Session]:
 
 def pick(tool: str, cwd: Path) -> str:
     names = {"d": "dsh-TUI", "g": "Grok", "a": "Antigravity"}
+    conflicts = {}
     if tool == "a":
-        sessions = antigravity_sessions(cwd)
+        sessions = list(antigravity_sessions(cwd))
+        conflicts = agy_sessions.resume_conflicts({s.sid for s in sessions}, agy_sessions.cli_home())
     else:
         sessions = workspace_logs({"d": "dsh", "g": "grok"}[tool], cwd)
     rows = []
@@ -90,6 +92,8 @@ def pick(tool: str, cwd: Path) -> str:
             continue
         date = datetime.fromtimestamp(session.updated).strftime("%Y-%m-%d %H:%M")
         title = agent_sessions.clean_preview(tui_picker.display_text(session.title)) or "无标题"
+        if sid in conflicts:
+            title = f"[{tui_picker.display_text(conflicts[sid])}] {title}"
         label = f"{date}  {title}  {sid}"
         rows.append(tui_picker.PickerRow(sid, label, label[5:], f"{title}\n{sid}", search_text=sid))
     if not rows:
@@ -105,7 +109,12 @@ def pick(tool: str, cwd: Path) -> str:
 
 if __name__ == "__main__":
     try:
-        print(pick(sys.argv[1], Path.cwd().resolve()))
+        tool = sys.argv[1]
+        selected = sys.argv[2] if len(sys.argv) > 2 else pick(tool, Path.cwd().resolve())
+        if tool == "a":
+            # The session may have been opened or closed while the list was visible.
+            agy_sessions.check_manual_resume(selected, agy_sessions.cli_home())
+        print(selected)
     except KeyboardInterrupt:
         sys.exit(130)
     except (OSError, ValueError) as exc:

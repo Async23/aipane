@@ -177,6 +177,10 @@ current directory, and the other five tools open their native session pickers (`
 `mcode --session`). For an even shorter command, optionally link
 `ln -s "$AIPANE_ROOT/bin/aipane-resume" ~/.local/bin/air` and run `air x` or `air d <session-id>`.
 
+`ai -r a` marks open Antigravity sessions with their tmux coordinates when available and prevents
+duplicate launches. The [Antigravity launcher](docs/antigravity-integration.md#manual-resume)
+reuses the saved model, effort and route when it can match them.
+
 Available layouts:
 
 - `auto`: aspect-aware grid; skips the 3-pane prompt

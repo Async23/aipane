@@ -97,8 +97,9 @@ _aipane_resume_launch() {
   _aipane_resume_option "$tool" "$#" || return 2
   option="$REPLY"
 
-  if (( $# == 0 )) && [[ "$tool" == [dga] ]]; then
-    selected="$(AIPANE_RESUME_CMD="$label" command python3 "$AIPANE_ROOT/lib/resume_picker.py" "$tool")" || return $?
+  # Antigravity also checks explicit IDs before --new can create a window.
+  if [[ "$tool" == a || ( "$tool" == [dg] && $# == 0 ) ]]; then
+    selected="$(AIPANE_RESUME_CMD="$label" command python3 "$AIPANE_ROOT/lib/resume_picker.py" "$tool" "$@")" || return $?
     set -- "$selected"
   fi
 

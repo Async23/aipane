@@ -206,16 +206,16 @@ ZSH
 
 AIPANE_TEST_ROOT="$ROOT_DIR" zsh -df <<'ZSH'
 set -eu
-typeset -g _AIPANE_INIT_VERSION=12
+typeset -g _AIPANE_INIT_VERSION=13
 typeset -g AIPANE_CODEX_LAUNCH_CMD="codex --test-reload"
 unset AIPANE_NO_SESSION_ID TMUX_PANE
 typeset -ga received=()
-ai() { print -u2 "stale v12 ai"; return 99; }
+ai() { print -u2 "stale v13 ai"; return 99; }
 codex() { received=("$@"); }
 
 source "$AIPANE_TEST_ROOT/init.zsh"
-if [[ "${_AIPANE_INIT_VERSION:-}" != "13" ]]; then
-  print -u2 -r -- "expected _AIPANE_INIT_VERSION=13 after reload, got ${_AIPANE_INIT_VERSION:-<unset>}"
+if [[ "${_AIPANE_INIT_VERSION:-}" != "14" ]]; then
+  print -u2 -r -- "expected _AIPANE_INIT_VERSION=14 after reload, got ${_AIPANE_INIT_VERSION:-<unset>}"
   exit 1
 fi
 ai resume --help >/dev/null

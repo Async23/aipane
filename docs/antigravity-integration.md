@@ -46,6 +46,31 @@ Each added directory becomes a workspace, so its rules and other workspace
 customizations apply along with its skills. This also applies in multi-pane
 launches such as `ai ca`. Subcommands such as `ai a models` run as usual.
 
+## Manual resume
+
+Run `ai -r a` to choose a local conversation in the current directory, or
+`ai -r a <session-id>` to resume a known ID. The same checks apply to
+`ai r a`, `ai resume a` and `air a`. An open conversation shows its verified
+tmux coordinates when available. Return to that pane to keep working. Selecting
+an occupied ID cancels the launch before `--new` creates a window. An unlocked
+presence file left behind by an exited process does not block a resume.
+
+With `AIPANE_AGY_LAUNCH_CMD` set to `aipane-agy-launch`, an interactive resume
+looks up the session's model and effort in the catalog for its saved route.
+An exact match skips the model menu and leaves new-session preferences alone.
+For older sessions the launcher can recover the last planner model from the
+transcript. It uses the subscription route when no route was recorded.
+Missing or unavailable choices bring up the menu. `ai a` still opens the menu
+for a new conversation. To override the saved model explicitly, run
+`ai a --conversation <session-id> --model <model-id>`.
+
+The launcher checks again after selection. Concurrent launches share a short
+startup record keyed by conversation and verified against the process ID,
+start time and terminal. The first status callback hands off to the live
+session record. If two instances are already open, each pane keeps its own
+status and only the live owner updates the saved model until it exits or
+switches conversations.
+
 ## Install
 
 Install a tested, committed aipane runtime with `bin/aipane-release install` as
@@ -164,6 +189,8 @@ not include prompts, responses or credentials.
 
 ```bash
 python3 tests/test_agy_sessions.py
+python3 tests/test_agy_launch.py
+python3 tests/test_manual_resume.py
 python3 tests/test_agent_notifications.py
 python3 tests/test_dsh_focus.py
 zsh tests/ai-contracts.zsh

@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -254,6 +255,32 @@ class AiResumeSubcommandTests(unittest.TestCase):
                 self.assertNotIn(OTHER, result.stderr)
                 self.assertEqual(json.loads(result.stdout), ["a", "--conversation", SID])
 
+    def test_occupied_antigravity_session_is_marked_and_blocked_even_with_an_explicit_id(self):
+        self._seed_antigravity_sessions()
+        lock = self.root / ".gemini/antigravity-cli/presence" / f"{SID}.lock"
+        lock.parent.mkdir()
+        with lock.open("wb") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            preview = self.run_ai("-r", "a", answer="q\n")
+            self.assertEqual(preview.returncode, 130)
+            self.assertIn("已打开", preview.stderr)
+            for args in [("-r", "a"), ("r", "a", SID), ("resume", "a", SID)]:
+                with self.subTest(args=args):
+                    result = self.run_ai(*args, answer="1\n")
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("已打开", result.stderr)
+                    self.assertEqual(result.stdout, "")
+            air = subprocess.run([str(COMMAND), "a", SID], cwd=self.cwd, env=self.env,
+                                 capture_output=True, text=True, timeout=10, check=False)
+            self.assertEqual(air.returncode, 1, air.stderr)
+            self.assertEqual(air.stdout, "")
+
+        # Native agy leaves presence files behind after releasing their locks.
+        result = self.run_ai("-r", "a", answer="1\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("已打开", result.stderr)
+        self.assertEqual(json.loads(result.stdout), ["a", "--conversation", SID])
+
     def test_empty_workspace_never_resumes_latest(self):
         for sub in RESUME_FORMS:
             for key in ("d", "g", "a"):
@@ -385,6 +412,16 @@ class AiResumeSubcommandTests(unittest.TestCase):
                     time.sleep(0.03)
                 self.assertTrue(report.is_file(), f"no output captured for {label}")
                 self.assertEqual(json.loads(report.read_text()), ["x", "resume", expected_sid])
+
+        lock = self.root / ".gemini/antigravity-cli/presence" / f"{SID}.lock"
+        lock.parent.mkdir(parents=True)
+        with lock.open("wb") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            before = window_count()
+            occupied = self.run_ai("--new", "-r", "a", SID, env=tmux_env)
+            self.assertEqual(occupied.returncode, 1, occupied.stderr)
+            self.assertIn("已打开", occupied.stderr)
+            self.assertEqual(window_count(), before)
 
         # Empty workspace with --new must not create an extra tmux window.
         before = window_count()

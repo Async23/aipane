@@ -492,20 +492,28 @@ def resolve_continue_conversation_id(cwd: Path, environment: dict[str, str] | No
     return None
 
 
-def resolve_session_model(
-    sid: str,
-    environment: dict[str, str] | None = None,
-) -> tuple[str | None, str | None]:
-    """Return (model_identifier, route) for a saved conversation if available."""
+@dataclass(frozen=True)
+class SessionModel:
+    model: str = ""
+    route: str = ""
+    effort: str = ""
+
+
+def resolve_session_model(sid: str, environment: dict[str, str] | None = None) -> SessionModel:
+    """Use the selected session's binding, then the last recorded planner response."""
     if not sid or not agy_sessions.SID.fullmatch(sid):
-        return None, None
+        return SessionModel()
     home = cli_home(environment)
-    binding = agy_sessions._read(agy_sessions.session_path(sid, home, environment))
-    if isinstance(binding, dict):
-        model_id = binding.get("model") or ""
-        route = binding.get("route") or None
-        if isinstance(model_id, str) and model_id.strip():
-            return model_id.strip(), route if isinstance(route, str) and route else None
+    binding = agy_sessions._read(agy_sessions.session_path(sid, home, environment)) or {}
+    resolved_home = str(home.resolve())
+    if binding.get("session_id", sid) != sid or binding.get("home", resolved_home) != resolved_home:
+        binding = {}
+    route = binding.get("route")
+    route = route.strip() if isinstance(route, str) else ""
+    model = binding.get("model")
+    if isinstance(model, str) and model.strip():
+        effort = binding.get("effort")
+        return SessionModel(model.strip(), route, effort.strip() if isinstance(effort, str) else "")
     transcript = home / "brain" / sid / ".system_generated/logs/transcript.jsonl"
     try:
         with transcript.open("rb") as stream:
@@ -524,10 +532,27 @@ def resolve_session_model(
                 continue
             candidate = step.get("model")
             if isinstance(candidate, str) and candidate.strip():
-                return candidate.strip(), None
+                return SessionModel(candidate.strip(), route)
     except OSError:
-        return None, None
-    return None, None
+        pass
+    return SessionModel(route=route)
+
+
+def resume_variant(catalog: Catalog, saved: SessionModel, effort_override: str | None) -> ModelVariant | None:
+    """Require an exact match. The picker's family default can silently change effort."""
+    if catalog.source == "fallback":
+        return None
+    variant = catalog.resolve_identifier(saved.model)
+    effort = _canonical_effort_lock(effort_override or saved.effort)
+    if not effort:
+        return variant
+    if variant and not effort_override:
+        return variant if variant.effort == effort else None
+    family = variant.family if variant else saved.model
+    match = catalog.resolve_family_and_effort(family, effort)
+    if not match and not variant:
+        match = catalog.resolve_identifier(f"{saved.model}-{effort}")
+    return match if match and match.effort == effort else None
 
 
 def get_catalog_for_route(
@@ -1529,7 +1554,7 @@ def run_interactive_picker(
     binary: Path,
     launcher_script: Path,
     routes: dict[str, RouteConfig],
-    initial_route: str,
+    catalog: Catalog,
     initial_model_id: str,
     picker_state: dict[str, Any],
     settings_model: str,
@@ -1537,17 +1562,8 @@ def run_interactive_picker(
     effort_lock: str | None,
     base_env: dict[str, str],
 ) -> tuple[RouteConfig, ModelVariant]:
-    route_cfg = routes[initial_route]
+    route_cfg = routes[catalog.route]
     by_route = picker_state.get("last_model_by_route")
-    remembered_for_route = by_route.get(route_cfg.name, "") if isinstance(by_route, dict) else ""
-    catalog = get_catalog_for_route(
-        binary,
-        route_cfg,
-        base_env=base_env,
-        settings_model=settings_model,
-        remembered_slug=remembered_for_route,
-        launcher_script=launcher_script,
-    )
     efforts: dict[str, str] = {}
     raw_efforts = picker_state.get("effort_by_family")
     if isinstance(raw_efforts, dict):
@@ -1878,97 +1894,98 @@ def launch(argv: list[str], *, launcher_script: Path, env: dict[str, str] | None
     session_id = parsed.conversation_id
     if not session_id and parsed.continue_session:
         session_id = resolve_continue_conversation_id(cwd, base_env)
-    session_model, session_route = resolve_session_model(session_id or "", base_env)
+    saved = resolve_session_model(session_id or "", base_env)
 
     inherited_dirs = inherit_skill_dirs(cwd, home, parsed.add_dirs)
 
-    # 2. Automatic recovery or explicit --model or non-interactive mode: skip picker.
+    # --continue is a workspace hint and may resolve to a different conversation.
+    manual_sid = parsed.conversation_id if interactive and not automatic_recovery else None
+    picked = None
     if automatic_recovery or parsed.model is not None or not interactive:
         env_route = (base_env.get("AIPANE_AGY_ROUTE") or "").strip().lower()
         if parsed.route:
             route_name = parsed.route
         elif automatic_recovery and env_route in routes:
             route_name = env_route
-        elif session_route in routes:
-            route_name = session_route
+        elif saved.route in routes:
+            route_name = saved.route
         elif env_route in routes and base_env.get("AGY_ADC_AUTH") == "true":
             route_name = env_route
         else:
             route_name = "plan"
         route_cfg = routes[route_name]
-        exec_env, _ = build_route_environment(route_cfg, base_env)
-        composed = compose_settings(
-            scheme=scheme,
-            route_cfg=route_cfg,
-            user_settings_list=user_settings_list,
-        )
         chosen_model = parsed.model
-        chosen_effort = parsed.effort
-        if automatic_recovery and chosen_model is None and session_model:
-            chosen_model = session_model
-        model_args = canonicalize_explicit_model_args(chosen_model, chosen_effort)
-        final_argv = [
-            "agy",
-            *inherited_dirs,
-            "--settings",
-            json.dumps(composed, ensure_ascii=False, separators=(",", ":")),
-            *model_args,
-            *parsed.remaining,
-        ]
-        _maybe_quarantine_shadowed_db(session_id, base_env)
-        os.execve(str(binary), final_argv, exec_env)
-        return 0
+        if automatic_recovery and chosen_model is None and saved.model:
+            chosen_model = saved.model
+        model_args = canonicalize_explicit_model_args(chosen_model, parsed.effort)
+    else:
+        if manual_sid:
+            agy_sessions.check_manual_resume(manual_sid, cli_home(base_env), base_env)
+        picker_state = load_picker_state(base_env)
+        # Legacy transcripts do not record a route. Never inherit a paid route
+        # from an unrelated session just because it was the last one picked.
+        session_route = saved.route or ("plan" if manual_sid else None)
+        initial_route, initial_model_id = resolve_default_selection(
+            routes=routes,
+            parsed=parsed,
+            merged_user_settings=merged_user_settings,
+            agy_settings=agy_settings,
+            picker_state=picker_state,
+            session_model=saved.model,
+            session_route=session_route,
+            env=base_env,
+        )
+        route_cfg = routes[initial_route]
+        by_route = picker_state.get("last_model_by_route")
+        catalog = get_catalog_for_route(
+            binary, route_cfg, base_env=base_env, settings_model=settings_model,
+            remembered_slug=by_route.get(initial_route, "") if isinstance(by_route, dict) else "",
+            launcher_script=launcher_script,
+        )
+        chosen = None
+        if (manual_sid and saved.model and not merged_user_settings.get("model")
+                and (parsed.route or session_route in routes)):
+            chosen = resume_variant(catalog, saved, parsed.effort)
+        if chosen is None:
+            route_cfg, chosen = run_interactive_picker(
+                binary=binary,
+                launcher_script=launcher_script,
+                routes=routes,
+                catalog=catalog,
+                initial_model_id=initial_model_id,
+                picker_state=picker_state,
+                settings_model=settings_model,
+                scheme=scheme,
+                effort_lock=parsed.effort,
+                base_env=base_env,
+            )
+            picked = chosen
+        # The variant slug already encodes effort. Native agy rejects an extra --effort.
+        model_args = ["--model", chosen.slug]
 
-    # 3. Interactive pick path.
-    picker_state = load_picker_state(base_env)
-    initial_route, initial_model_id = resolve_default_selection(
-        routes=routes,
-        parsed=parsed,
-        merged_user_settings=merged_user_settings,
-        agy_settings=agy_settings,
-        picker_state=picker_state,
-        session_model=session_model,
-        session_route=session_route,
-        env=base_env,
-    )
-    route_cfg, chosen = run_interactive_picker(
-        binary=binary,
-        launcher_script=launcher_script,
-        routes=routes,
-        initial_route=initial_route,
-        initial_model_id=initial_model_id,
-        picker_state=picker_state,
-        settings_model=settings_model,
-        scheme=scheme,
-        effort_lock=parsed.effort,
-        base_env=base_env,
-    )
-    save_picker_state(
-        state=picker_state,
-        route=route_cfg.name,
-        variant=chosen,
-        settings_model=settings_model,
-        environment=base_env,
-    )
-    print(
-        f"启动 {chosen.display_name} · {route_cfg.label} · {scheme}",
-        file=sys.stderr,
-    )
+    if manual_sid:
+        agy_sessions.begin_manual_resume(manual_sid, cli_home(base_env), base_env)
+    if picked:
+        save_picker_state(
+            state=picker_state,
+            route=route_cfg.name,
+            variant=picked,
+            settings_model=settings_model,
+            environment=base_env,
+        )
+        print(f"启动 {picked.display_name} · {route_cfg.label} · {scheme}", file=sys.stderr)
     exec_env, _ = build_route_environment(route_cfg, base_env)
     composed = compose_settings(
         scheme=scheme,
         route_cfg=route_cfg,
         user_settings_list=user_settings_list,
     )
-    # Variant slug uniquely encodes both family and effort; omit --effort to
-    # avoid native agy fixed-variant conflict errors.
     final_argv = [
         "agy",
         *inherited_dirs,
         "--settings",
         json.dumps(composed, ensure_ascii=False, separators=(",", ":")),
-        "--model",
-        chosen.slug,
+        *model_args,
         *parsed.remaining,
     ]
     _maybe_quarantine_shadowed_db(session_id, base_env)

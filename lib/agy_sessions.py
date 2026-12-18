@@ -619,17 +619,93 @@ def recovery_metadata(record: dict) -> dict:
             "agy_route": record.get("route", "")}
 
 
-def session_writers(sid: str, home: str, environment=None) -> set[int]:
-    writers = set()
+def _same_process(record: dict, process: dict | None) -> bool:
+    return bool(process and process.get("pid") == record.get("pid")
+                and process.get("started_at") == record.get("started_at")
+                and process.get("tty") == record.get("tty"))
+
+
+def _live_writer(record: dict, reader, *, skip_dead: bool = False) -> bool:
+    pid = record.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return False
+    if skip_dead:
+        # Most entries on disk are historical. Avoid spawning ps for each dead PID.
+        try:
+            os.kill(pid, 0)
+        except (ProcessLookupError, OverflowError):
+            return False
+        except PermissionError:
+            pass
+    process = reader(pid)
+    return bool(process and process.get("executable") == "agy" and process.get("foreground")
+                and _same_process(record, process))
+
+
+def _writer_records(sids: set[str], homes: set[str], environment=None):
+    """Verify runtime records once per batch, including processes outside tmux."""
     for path in (state_dir(environment) / "runtime").glob("*.json"):
         record = _read(path)
-        if not record or record.get("session_id") != sid or record.get("agy_home") != home:
+        if (not record or not isinstance(record.get("session_id"), str)
+                or record["session_id"] not in sids or not isinstance(record.get("agy_home"), str)
+                or record["agy_home"] not in homes):
             continue
-        process = process_info(record.get("pid", 0))
-        if (process and process.get("executable") == "agy" and process.get("foreground")
-                and process.get("started_at") == record.get("started_at") and process.get("tty") == record.get("tty")):
-            writers.add(process["pid"])
-    return writers
+        if _live_writer(record, process_info, skip_dead=len(sids) > 1):
+            yield record
+
+
+def session_writers(sid: str, home: str, environment=None) -> set[int]:
+    return {r["pid"] for r in _writer_records({sid}, {home}, environment)}
+
+
+def resume_conflicts(sids: set[str], home: Path, environment=None) -> dict[str, str]:
+    """Combine native presence locks with verified foreground sessions, even when idle."""
+    sids = {sid for sid in sids if SID.fullmatch(sid)}
+    if not sids:
+        return {}
+    records = list(_writer_records(sids, {str(home), str(home.resolve())}, environment))
+    coords = {}
+    if records:
+        from live_sessions import list_raw_panes
+        coords = {(p.socket_path, p.server_pid, p.pane_id, p.short_tty): p.coord
+                  for p in list_raw_panes(environment=environment)
+                  if p.current_command == "agy" and p.coord.isprintable()}
+    locations: dict[str, list[str]] = {}
+    for record in sorted(records, key=lambda r: r["started_at"]):
+        key = tuple(record.get(field) for field in ("socket", "server", "pane", "tty"))
+        coord = coords.get(key) if all(isinstance(v, str) for v in key) else None
+        locations.setdefault(record["session_id"], []).append(coord or f"PID {record['pid']}")
+    conflicts = {sid: "已打开 · " + "、".join(places) for sid, places in locations.items()}
+    for sid in sids - conflicts.keys():
+        held = presence_lock_held(sid, home)
+        if held is True:
+            conflicts[sid] = "已打开"
+        elif held is None:
+            conflicts[sid] = "无法确认占用状态"
+        else:
+            opening = _read(session_path(sid, home, environment).with_suffix(".opening"))
+            if (opening and type(opening.get("pid")) is int and opening["pid"] > 0
+                    and _same_process(opening, process_info(opening["pid"]))):
+                conflicts[sid] = f"正在打开 · PID {opening['pid']}"
+    return conflicts
+
+
+def check_manual_resume(sid: str, home: Path, environment=None) -> None:
+    conflict = resume_conflicts({sid}, home, environment).get(sid)
+    if conflict:
+        raise ValueError(f"Antigravity 会话 {sid} {conflict}，已取消本次启动")
+
+
+def begin_manual_resume(sid: str, home: Path, environment=None) -> None:
+    """Bridge execve to the first status callback without taking agy's own lock."""
+    if not SID.fullmatch(sid):
+        return
+    binding = session_path(sid, home, environment)
+    with runtime_lock(binding):
+        check_manual_resume(sid, home, environment)
+        process = process_info(os.getpid())
+        if process:
+            _write(binding.with_suffix(".opening"), {k: process[k] for k in ("pid", "started_at", "tty")})
 
 
 def session_path(sid: str, home: Path, environment=None) -> Path:
@@ -677,6 +753,34 @@ class AgyIntegration:
             "interrupted" if any(word in reason for word in ("cancel", "interrupt", "user_stop")) else "completed")
         token = f"turn:{record['generation']}"
         return [self._candidate(record, event, token, error=str(stop.get("error") or "")[:1000])]
+
+    def _bind_session(self, record: dict) -> None:
+        sid = record["session_id"]
+        home = cli_home(self.environment)
+        binding = session_path(sid, home, self.environment)
+        with runtime_lock(binding):
+            opening = binding.with_suffix(".opening")
+            if _same_process(_read(opening) or {}, record):
+                opening.unlink(missing_ok=True)
+            # Keep both pane records current, but let only the existing live owner
+            # change the model for future resumes. A pane can switch sessions in place.
+            previous = _read(binding) or {}
+            owner = previous.get("runtime")
+            if owner != self.path.stem and isinstance(owner, str) and re.fullmatch(r"[0-9a-f]{64}", owner):
+                other = _read(self.path.with_name(f"{owner}.json"))
+                if (other and other.get("session_id") == sid and other.get("agy_home") == str(home)
+                        and _live_writer(other, self.reader)):
+                    return
+            model = record["model"]
+            saved = {
+                "version": 1, "session_id": sid, "home": str(home.resolve()), "cwd": record["cwd"],
+                "runtime": self.path.stem,
+                **({"model": model["id"]} if model.get("id") else {}),
+                **({"effort": model["effort"]} if model.get("effort") else {}),
+                **({"route": record["route"]} if record["route"] else {}),
+            }
+            if previous != saved:
+                _write(binding, saved)
 
     def status(self, payload: dict) -> tuple[dict | None, list[dict]]:
         process = self.producer()
@@ -757,17 +861,7 @@ class AgyIntegration:
             events.extend(self._complete(record))
             _write(self.path, record)
             if sid:
-                binding = session_path(sid, cli_home(self.environment), self.environment)
-                with runtime_lock(binding):
-                    _write(binding, {
-                        "version": 1,
-                        "session_id": sid,
-                        "home": str(cli_home(self.environment).resolve()),
-                        "cwd": cwd,
-                        **({"model": model["id"]} if model.get("id") else {}),
-                        **({"effort": model["effort"]} if model.get("effort") else {}),
-                        **({"route": route} if route else {}),
-                    })
+                self._bind_session(record)
             if isinstance(payload.get("quota"), dict) and payload["quota"]:
                 try:
                     from agy_catalog import atomic_write_json, normalize_quota_payload, quota_snapshot_path

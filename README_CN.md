@@ -169,6 +169,9 @@ ai cc                                     # 重复的键会启动重复的工具
 （`ai -r m` 调用 `mcode --session`）。想要更短的命令，可运行一次
 `ln -s "$AIPANE_ROOT/bin/aipane-resume" ~/.local/bin/air`，之后用 `air x` 或 `air d <会话ID>`。
 
+`ai -r a` 会标出已打开的 Antigravity 会话，能定位时一并显示 tmux 窗格坐标，并阻止重复启动。
+[Antigravity 启动器](docs/antigravity-integration.md#manual-resume) 能匹配原配置时，会直接沿用原模型、推理强度和调用路线。
+
 可用布局：
 
 - `auto`：按窗格宽高比自适应网格，并跳过三窗格提示
