@@ -214,10 +214,11 @@ ai() { print -u2 "stale v13 ai"; return 99; }
 codex() { received=("$@"); }
 
 source "$AIPANE_TEST_ROOT/init.zsh"
-if [[ "${_AIPANE_INIT_VERSION:-}" != "14" ]]; then
-  print -u2 -r -- "expected _AIPANE_INIT_VERSION=14 after reload, got ${_AIPANE_INIT_VERSION:-<unset>}"
+if [[ "${_AIPANE_INIT_VERSION:-}" != "16" ]]; then
+  print -u2 -r -- "expected _AIPANE_INIT_VERSION=16 after reload, got ${_AIPANE_INIT_VERSION:-<unset>}"
   exit 1
 fi
+ai all --help >/dev/null
 ai resume --help >/dev/null
 ai r --help >/dev/null
 ai -r --help >/dev/null

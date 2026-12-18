@@ -5,6 +5,7 @@ _aipane_pane_help() {
   cat <<EOH
 Usage:
   ai [--new|-n] [--layout|-l <layout>] <tools_string> [tool_args...]
+  ai [--new|-n] [--layout|-l <layout>] all [--days <N>] [--full] [--refresh] [--include-hidden]
   ai [--new|-n] -r|resume|r <tool> [session-id]
 
 Tools:
@@ -22,9 +23,12 @@ Notes:
   Tool arguments are supported only for single-tool calls.
   Use -- before tool arguments that look like ai options.
   Use -r before the tool key to resume a session. Omit the ID to pick one.
+  Use 'ai all' to pick recently used (or exact) agent + model combos and launch them in panes.
 
 Examples:
   ai cxdg
+  ai all
+  ai --new all
   ai cxp
   ai cxp --layout main-right
   ai -l columns cxp
@@ -190,6 +194,346 @@ _aipane_resume_cli() {
   _aipane_resume_launch ai "$new_window" "$tool" "${rest[@]}"
 }
 
+_aipane_all_help() {
+  cat <<'EOH'
+Usage:
+  ai [--new|-n] [--layout|-l <layout>] all [--days <N>] [--full] [--refresh] [--include-hidden]
+
+Single-screen, history-first launcher across all installed AI CLIs (c/x/d/g/p/k/a/m):
+  - Opens with recently used (agent, route, model) combos ranked by local history
+    (plus one default entry for any installed agent with no recent sessions).
+  - Tab / Shift+Tab multi-selects (Space filters); Enter launches directly.
+  - Ctrl+G toggles 1 most-used combo per installed agent for instant launch.
+  - Ctrl+T switches between recent and full catalog (preserving selections & query).
+  - Ctrl+O manually enters an unlisted `<tool>[:route] <model_id>` combo.
+  - Ctrl+R refreshes catalogs and rescans history; Esc clears/returns/cancels.
+
+Options:
+  -n, --new              Open in a new tmux window (or detached session outside tmux)
+  -l, --layout <layout>  auto, main-left, main-right, columns, rows, or N,M,...
+      --days <N>         History lookback window in days (default: 30)
+      --full             Start directly in the full exact-catalog view
+      --refresh          Refresh remote/CLI model catalogs and rescan history
+      --include-hidden   Include hidden or disabled models from local caches/configs
+  -h, --help             Show this help message
+EOH
+}
+
+# Recognize `all` only before the positional tools string (skipping -l/--layout and --days values).
+_aipane_all_requested() {
+  while (( $# > 0 )); do
+    case "$1" in
+      --) return 1 ;;
+      --layout|-l|--days) shift ;;
+      all) return 0 ;;
+      -*) ;;
+      *) return 1 ;;
+    esac
+    (( $# > 0 )) && shift
+  done
+  return 1
+}
+
+_aipane_max_panes_for_area() {
+  local w="$1" h="$2" cw="${3:-0}" ch="${4:-0}" layout="${5:-}"
+  local min_w="$AIPANE_MIN_PANE_WIDTH" min_h="$AIPANE_MIN_PANE_HEIGHT"
+  local max_c=$(( (w + 1) / (min_w + 1) ))
+  local max_r=$(( (h + 1) / (min_h + 1) ))
+  local best=1 n cols rows
+  local -a parts
+
+  if (( w <= 0 || h <= 0 )); then
+    REPLY=0
+    return 0
+  fi
+
+  case "$layout" in
+    main-left|left|main-right|right)
+      if _aipane_grid_fits "$w" "$h" 2 2; then
+        REPLY=3
+        return 0
+      fi
+      REPLY=-1
+      return 1
+      ;;
+    columns|cols|col)
+      if (( h < min_h || max_c < 1 )); then
+        REPLY=1
+      else
+        REPLY="$max_c"
+      fi
+      return 0
+      ;;
+    rows|row)
+      if (( w < min_w || max_r < 1 )); then
+        REPLY=1
+      else
+        REPLY="$max_r"
+      fi
+      return 0
+      ;;
+  esac
+
+  if [[ "$layout" == *","* ]]; then
+    local sum=0 max_v=0 v
+    parts=("${(@s:,:)layout}")
+    for v in "${parts[@]}"; do
+      (( sum += v ))
+      (( v > max_v )) && max_v="$v"
+    done
+    if (( sum == 1 )) || _aipane_grid_fits "$w" "$h" "${#parts[@]}" "$max_v"; then
+      REPLY="$sum"
+      return 0
+    fi
+    REPLY=-1
+    return 1
+  fi
+
+  if (( max_c < 1 || max_r < 1 )); then
+    REPLY=1
+    return 0
+  fi
+
+  local cap=$(( max_c * max_r ))
+  for (( n = 2; n <= cap; n++ )); do
+    if _aipane_grid_for_pane "$n" "$w" "$h" "$cw" "$ch"; then
+      parts=("${(s: :)REPLY}")
+      cols="${parts[1]}"
+      rows="${parts[2]}"
+      if _aipane_grid_fits "$w" "$h" "$cols" "$rows"; then
+        best="$n"
+      fi
+    fi
+  done
+  REPLY="$best"
+  return 0
+}
+
+_aipane_validate_layout_syntax() {
+  local layout="$1"
+  local -a parts
+  local v sum=0
+  case "$layout" in
+    ""|auto|main-left|left|main-right|right|columns|cols|col|rows|row)
+      return 0
+      ;;
+  esac
+  if [[ "$layout" == *","* ]]; then
+    parts=("${(@s:,:)layout}")
+    for v in "${parts[@]}"; do
+      if [[ "$v" != <-> ]] || (( v <= 0 )); then
+        print -u2 "ai: invalid layout '${layout}' (use positive column counts, e.g. 1,2)"
+        return 2
+      fi
+      (( sum += v ))
+    done
+    return 0
+  fi
+  print -u2 "ai: unknown layout '${layout}' (valid: auto/main-left/main-right/columns/rows or custom like 1,2)"
+  return 2
+}
+
+_aipane_all_cli() {
+  local new_window=0 seen_cmd=0 do_refresh=0 include_hidden=0 open_full=0
+  local layout_spec="" days_spec=""
+
+  while (( $# > 0 )); do
+    case "$1" in
+      --new|-n)
+        new_window=1
+        ;;
+      --refresh)
+        do_refresh=1
+        ;;
+      --include-hidden)
+        include_hidden=1
+        ;;
+      --full)
+        open_full=1
+        ;;
+      --days=*)
+        days_spec="${1#*=}"
+        ;;
+      --days)
+        shift
+        if (( $# == 0 )); then
+          print -u2 "ai: --days requires a positive integer"
+          _aipane_all_help >&2
+          return 2
+        fi
+        days_spec="$1"
+        ;;
+      --help|-h)
+        _aipane_all_help
+        return 0
+        ;;
+      --layout=*)
+        if [[ -n "$layout_spec" ]]; then
+          print -u2 "ai: expected one layout"
+          return 2
+        fi
+        layout_spec="${1#*=}"
+        ;;
+      --layout|-l)
+        if [[ -n "$layout_spec" ]]; then
+          print -u2 "ai: expected one layout"
+          return 2
+        fi
+        shift
+        if (( $# == 0 )); then
+          print -u2 "ai: --layout requires a value"
+          _aipane_all_help >&2
+          return 2
+        fi
+        layout_spec="$1"
+        ;;
+      all)
+        if (( seen_cmd )); then
+          print -u2 "ai: specify 'all' only once"
+          _aipane_all_help >&2
+          return 2
+        fi
+        seen_cmd=1
+        ;;
+      -*)
+        print -u2 -r -- "ai: unknown flag '$1' for all"
+        _aipane_all_help >&2
+        return 2
+        ;;
+      *)
+        print -u2 -r -- "ai: unexpected argument '$1' for all"
+        _aipane_all_help >&2
+        return 2
+        ;;
+    esac
+    shift
+  done
+
+  _aipane_validate_layout_syntax "$layout_spec" || return 2
+  if [[ -n "$days_spec" ]] && { [[ "$days_spec" != <-> ]] || (( days_spec < 1 )); }; then
+    print -u2 -r -- "ai: --days requires a positive integer (got '$days_spec')"
+    return 2
+  fi
+
+  if [[ ! -t 0 || ! -t 1 || ! -t 2 ]]; then
+    print -u2 "ai all: requires an interactive terminal (TTY)"
+    return 2
+  fi
+
+  local max_panes=0
+  if [[ -n "${TMUX:-}" ]]; then
+    local info w=0 h=0 cw=0 ch=0 border_pos="off"
+    local -a info_parts target_opt=()
+    if (( new_window )); then
+      if info="$(tmux display-message -p '#{window_width} #{window_height} #{window_cell_width} #{window_cell_height} #{pane-border-status}' 2>/dev/null)"; then
+        info_parts=("${(s: :)info}")
+        w="${info_parts[1]:-0}"
+        h="${info_parts[2]:-0}"
+        cw="${info_parts[3]:-0}"
+        ch="${info_parts[4]:-0}"
+        border_pos="${info_parts[5]:-off}"
+        if [[ "$border_pos" == "top" || "$border_pos" == "bottom" ]] && (( h > 1 )); then
+          (( h-- ))
+        fi
+      fi
+    else
+      [[ -n "${TMUX_PANE:-}" ]] && target_opt=(-t "$TMUX_PANE")
+      if info="$(tmux display-message "${target_opt[@]}" -p '#{pane_width} #{pane_height} #{window_cell_width} #{window_cell_height} #{window_zoomed_flag}' 2>/dev/null)"; then
+        info_parts=("${(s: :)info}")
+        if [[ "${info_parts[5]:-0}" != "1" ]]; then
+          w="${info_parts[1]:-0}"
+          h="${info_parts[2]:-0}"
+          cw="${info_parts[3]:-0}"
+          ch="${info_parts[4]:-0}"
+        fi
+      fi
+    fi
+    if (( w > 0 && h > 0 )); then
+      if ! _aipane_max_panes_for_area "$w" "$h" "$cw" "$ch" "$layout_spec"; then
+        if (( new_window )); then
+          print -u2 "ai: window (${w}x${h}) is too small for layout '${layout_spec}' (min ${AIPANE_MIN_PANE_WIDTH}x${AIPANE_MIN_PANE_HEIGHT} per pane)"
+        else
+          print -u2 "ai: current pane (${w}x${h}) is too small for layout '${layout_spec}' (min ${AIPANE_MIN_PANE_WIDTH}x${AIPANE_MIN_PANE_HEIGHT} per pane); use --new to create a new window"
+        fi
+        return 1
+      fi
+      max_panes="$REPLY"
+    fi
+  fi
+
+  local -a py_args=(--max-panes "$max_panes")
+  [[ -n "$days_spec" ]] && py_args+=(--days "$days_spec")
+  (( open_full )) && py_args+=(--full)
+  (( do_refresh )) && py_args+=(--refresh)
+  (( include_hidden )) && py_args+=(--include-hidden)
+
+  local selected_raw rc=0
+  selected_raw="$(
+    command env \
+      AIPANE_CLAUDE_LAUNCH_CMD="$AIPANE_CLAUDE_LAUNCH_CMD" \
+      AIPANE_CODEX_LAUNCH_CMD="$AIPANE_CODEX_LAUNCH_CMD" \
+      AIPANE_DSH_LAUNCH_CMD="$AIPANE_DSH_LAUNCH_CMD" \
+      AIPANE_GROK_LAUNCH_CMD="$AIPANE_GROK_LAUNCH_CMD" \
+      AIPANE_PI_LAUNCH_CMD="$AIPANE_PI_LAUNCH_CMD" \
+      AIPANE_KIMI_LAUNCH_CMD="$AIPANE_KIMI_LAUNCH_CMD" \
+      AIPANE_AGY_LAUNCH_CMD="$AIPANE_AGY_LAUNCH_CMD" \
+      AIPANE_MCODE_LAUNCH_CMD="$AIPANE_MCODE_LAUNCH_CMD" \
+      AIPANE_STATE_DIR="${AIPANE_STATE_DIR:-}" \
+      AIPANE_MIN_PANE_WIDTH="$AIPANE_MIN_PANE_WIDTH" \
+      AIPANE_MIN_PANE_HEIGHT="$AIPANE_MIN_PANE_HEIGHT" \
+      python3 "$AIPANE_ROOT/lib/all_launcher.py" "${py_args[@]}"
+  )" || rc=$?
+  if (( rc != 0 )); then
+    return "$rc"
+  fi
+
+  local -a tools=() commands=() sids=() lines=() fields=() item_args=()
+  local rec tool
+  lines=("${(@f)selected_raw}")
+  for rec in "${lines[@]}"; do
+    [[ -z "$rec" ]] && continue
+    fields=("${(@ps:\x1f:)rec}")
+    tool="${fields[1]}"
+    if [[ "$tool" != [cxdgpkam] ]]; then
+      print -u2 -r -- "ai all: invalid tool '${tool}' returned by picker"
+      return 1
+    fi
+    item_args=("${fields[@]:1}")
+    _aipane_prepare_launch "$tool" "${item_args[@]}" || return 1
+    tools+=("$tool")
+    commands+=("$REPLY")
+    sids+=("$REPLY_SID")
+  done
+
+  local pane_count="${#tools[@]}"
+  if (( pane_count == 0 )); then
+    return 130
+  fi
+
+  if (( pane_count == 1 && new_window == 0 )) && [[ -z "$layout_spec" ]]; then
+    _aipane_registry_record "${TMUX_PANE:-}" "${tools[1]}" "${sids[1]}" "${commands[1]}"
+    eval "${commands[1]}"
+    return $?
+  fi
+
+  # Skip the interactive 3-pane layout prompt after the picker;
+  # users can still pass -l/--layout explicitly.
+  if [[ -z "$layout_spec" ]]; then
+    layout_spec="auto"
+  fi
+
+  _aipane_ensure_tmux || return 1
+  local tmux_mode="$REPLY"
+  if [[ "$tmux_mode" == "window" && "$new_window" -eq 0 ]]; then
+    tmux_mode="here"
+  fi
+
+  typeset -ga _aipane_dispatch_tools=("${tools[@]}")
+  typeset -ga _aipane_dispatch_commands=("${commands[@]}")
+  typeset -ga _aipane_dispatch_sids=("${sids[@]}")
+  _aipane_dispatch_tmux_commands "$tmux_mode" "$layout_spec"
+}
+
 _aipane_command_with_args() {
   local base="$1"
   shift
@@ -217,9 +561,9 @@ _aipane_agy_command() {
         _aipane_command_with_args "$AIPANE_AGY_LAUNCH_CMD" "$@"
         return
         ;;
-      -p|-i|-r|--add-dir|--agent|--conversation|--resume|--effort|--input-format|--json-schema|\
+      -p|-i|-r|--add-dir|--agent|--aipane-route|--conversation|--resume|--effort|--input-format|--json-schema|\
       --log-file|--mode|--model|--output-format|--print|--print-timeout|--project|\
-      --prompt|--prompt-interactive|--settings)
+      --prompt|--prompt-interactive|--route|--settings)
         if [[ "${argv[i]}" == *=* ]]; then
           value="${argv[i]#*=}"
         else
@@ -554,16 +898,110 @@ _aipane_pane_build_and_run_tmux() {
   (( rows > 0 )) || true # keep rows in the signature for parity with the old backend
 }
 
+# Launch pre-prepared commands from _aipane_dispatch_{tools,commands,sids} into tmux.
+_aipane_dispatch_tmux_commands() {
+  local _tmux_mode="$1"
+  local _layout_spec="$2"
+  local -a tools=("${_aipane_dispatch_tools[@]}")
+  local -a commands=("${_aipane_dispatch_commands[@]}")
+  local -a sids=("${_aipane_dispatch_sids[@]}")
+  local pane_count="${#tools[@]}"
+  local -a rows_per_col grid_spec_parts
+  local cols rows i
+
+  local _target_w=0 _target_h=0 _cell_w=0 _cell_h=0 _was_zoomed=0 _zoom_pane=""
+  if (( pane_count > 1 )); then
+    if [[ "$_tmux_mode" == "here" ]]; then
+      local -a _target_opt=()
+      [[ -n "${TMUX_PANE:-}" ]] && _target_opt=(-t "$TMUX_PANE")
+      local _here_info _zoom_flag
+      _here_info="$(tmux display-message "${_target_opt[@]}" -p '#{pane_id} #{window_zoomed_flag} #{pane_width} #{pane_height} #{window_cell_width} #{window_cell_height}')" || return 1
+      local -a _here_parts=("${(s: :)_here_info}")
+      _zoom_pane="${_here_parts[1]}"
+      _zoom_flag="${_here_parts[2]}"
+      _target_w="${_here_parts[3]}"
+      _target_h="${_here_parts[4]}"
+      _cell_w="${_here_parts[5]:-0}"
+      _cell_h="${_here_parts[6]:-0}"
+      if [[ "$_zoom_flag" == "1" ]]; then
+        tmux resize-pane -Z -t "$_zoom_pane" || return 1
+        _was_zoomed=1
+        _here_info="$(tmux display-message -t "$_zoom_pane" -p '#{pane_width} #{pane_height}')" || {
+          tmux resize-pane -Z -t "$_zoom_pane" >/dev/null 2>&1 || true
+          return 1
+        }
+        _target_w="${_here_info%% *}"
+        _target_h="${_here_info#* }"
+      fi
+    elif [[ "$_tmux_mode" == "window" ]]; then
+      local _win_info _border_pos
+      if _win_info="$(tmux display-message -p '#{window_width} #{window_height} #{window_cell_width} #{window_cell_height} #{pane-border-status}' 2>/dev/null)"; then
+        local -a _win_parts=("${(s: :)_win_info}")
+        _target_w="${_win_parts[1]:-0}"
+        _target_h="${_win_parts[2]:-0}"
+        _cell_w="${_win_parts[3]:-0}"
+        _cell_h="${_win_parts[4]:-0}"
+        _border_pos="${_win_parts[5]:-off}"
+        if [[ "$_border_pos" == "top" || "$_border_pos" == "bottom" ]] && (( _target_h > 1 )); then
+          (( _target_h-- ))
+        fi
+      fi
+    fi
+  fi
+
+  if ! _aipane_layout_spec_for_count "$pane_count" "${_layout_spec:-auto}" "$_target_w" "$_target_h" "$_cell_w" "$_cell_h"; then
+    (( _was_zoomed )) && tmux resize-pane -Z -t "$_zoom_pane" >/dev/null 2>&1 || true
+    return 1
+  fi
+  grid_spec_parts=("${(s: :)REPLY}")
+  cols="${grid_spec_parts[1]}"
+  rows="${grid_spec_parts[2]}"
+  rows_per_col=("${grid_spec_parts[@]:2}")
+
+  if [[ "$_tmux_mode" == "here" ]] && (( cols > 1 || rows > 1 )); then
+    if ! _aipane_grid_fits "$_target_w" "$_target_h" "$cols" "$rows"; then
+      (( _was_zoomed )) && tmux resize-pane -Z -t "$_zoom_pane" >/dev/null 2>&1 || true
+      print -u2 "ai: current pane (${_target_w}x${_target_h}) is too small for ${cols}x${rows} layout (min ${AIPANE_MIN_PANE_WIDTH}x${AIPANE_MIN_PANE_HEIGHT} per pane); use --new to create a new window"
+      return 1
+    fi
+  fi
+
+  typeset -ga _aipane_result_panes=()
+  if ! _aipane_pane_build_and_run_tmux \
+    "$_tmux_mode" "$pane_count" "$cols" "$rows" \
+    "${rows_per_col[@]}" \
+    "${commands[@]}"; then
+    (( _was_zoomed )) && tmux resize-pane -Z -t "$_zoom_pane" >/dev/null 2>&1 || true
+    return 1
+  fi
+
+  # Record pane→session bindings (pane_ids are column-major, aligned with commands/tools/sids).
+  if (( ${#_aipane_result_panes[@]} == pane_count )); then
+    for (( i = 1; i <= pane_count; i++ )); do
+      _aipane_registry_record "${_aipane_result_panes[i]}" "${tools[i]}" "${sids[i]}" "${commands[i]}"
+    done
+  fi
+
+  if [[ "$_tmux_mode" == "session" ]]; then
+    tmux attach -t "$_aipane_session"
+  fi
+}
+
 ai() {
   local _new_window=0
   local _layout_spec=""
   local tools_str=""
-  local -a tools commands rows_per_col grid_spec_parts tool_args
-  local pane_count cols rows i
+  local -a tools commands tool_args sids
+  local pane_count i
   local ch
 
   if _aipane_resume_requested "$@"; then
     _aipane_resume_cli "$@"
+    return $?
+  fi
+
+  if _aipane_all_requested "$@"; then
+    _aipane_all_cli "$@"
     return $?
   fi
 
@@ -673,90 +1111,14 @@ ai() {
     _tmux_mode="here"
   fi
 
-  local _target_w=0 _target_h=0 _cell_w=0 _cell_h=0 _was_zoomed=0 _zoom_pane=""
-  if (( pane_count > 1 )); then
-    if [[ "$_tmux_mode" == "here" ]]; then
-      local -a _target_opt=()
-      [[ -n "${TMUX_PANE:-}" ]] && _target_opt=(-t "$TMUX_PANE")
-      local _here_info _zoom_flag
-      _here_info="$(tmux display-message "${_target_opt[@]}" -p '#{pane_id} #{window_zoomed_flag} #{pane_width} #{pane_height} #{window_cell_width} #{window_cell_height}')" || return 1
-      local -a _here_parts=("${(s: :)_here_info}")
-      _zoom_pane="${_here_parts[1]}"
-      _zoom_flag="${_here_parts[2]}"
-      _target_w="${_here_parts[3]}"
-      _target_h="${_here_parts[4]}"
-      _cell_w="${_here_parts[5]:-0}"
-      _cell_h="${_here_parts[6]:-0}"
-      if [[ "$_zoom_flag" == "1" ]]; then
-        tmux resize-pane -Z -t "$_zoom_pane" || return 1
-        _was_zoomed=1
-        _here_info="$(tmux display-message -t "$_zoom_pane" -p '#{pane_width} #{pane_height}')" || {
-          tmux resize-pane -Z -t "$_zoom_pane" >/dev/null 2>&1 || true
-          return 1
-        }
-        _target_w="${_here_info%% *}"
-        _target_h="${_here_info#* }"
-      fi
-    elif [[ "$_tmux_mode" == "window" ]]; then
-      local _win_info _border_pos
-      if _win_info="$(tmux display-message -p '#{window_width} #{window_height} #{window_cell_width} #{window_cell_height} #{pane-border-status}' 2>/dev/null)"; then
-        local -a _win_parts=("${(s: :)_win_info}")
-        _target_w="${_win_parts[1]:-0}"
-        _target_h="${_win_parts[2]:-0}"
-        _cell_w="${_win_parts[3]:-0}"
-        _cell_h="${_win_parts[4]:-0}"
-        _border_pos="${_win_parts[5]:-off}"
-        if [[ "$_border_pos" == "top" || "$_border_pos" == "bottom" ]] && (( _target_h > 1 )); then
-          (( _target_h-- ))
-        fi
-      fi
-    fi
-  fi
-
-  if ! _aipane_layout_spec_for_count "$pane_count" "${_layout_spec:-auto}" "$_target_w" "$_target_h" "$_cell_w" "$_cell_h"; then
-    (( _was_zoomed )) && tmux resize-pane -Z -t "$_zoom_pane" >/dev/null 2>&1 || true
-    return 1
-  fi
-  grid_spec_parts=("${(s: :)REPLY}")
-  cols="${grid_spec_parts[1]}"
-  rows="${grid_spec_parts[2]}"
-  rows_per_col=("${grid_spec_parts[@]:2}")
-
-  if [[ "$_tmux_mode" == "here" ]] && (( cols > 1 || rows > 1 )); then
-    if ! _aipane_grid_fits "$_target_w" "$_target_h" "$cols" "$rows"; then
-      (( _was_zoomed )) && tmux resize-pane -Z -t "$_zoom_pane" >/dev/null 2>&1 || true
-      print -u2 "ai: current pane (${_target_w}x${_target_h}) is too small for ${cols}x${rows} layout (min ${AIPANE_MIN_PANE_WIDTH}x${AIPANE_MIN_PANE_HEIGHT} per pane); use --new to create a new window"
-      return 1
-    fi
-  fi
-
-  local -a sids
   for ch in "${tools[@]}"; do
-    if ! _aipane_prepare_launch "$ch" "${tool_args[@]}"; then
-      (( _was_zoomed )) && tmux resize-pane -Z -t "$_zoom_pane" >/dev/null 2>&1 || true
-      return 1
-    fi
+    _aipane_prepare_launch "$ch" "${tool_args[@]}" || return 1
     commands+=("$REPLY")
     sids+=("$REPLY_SID")
   done
 
-  typeset -ga _aipane_result_panes=()
-  if ! _aipane_pane_build_and_run_tmux \
-    "$_tmux_mode" "$pane_count" "$cols" "$rows" \
-    "${rows_per_col[@]}" \
-    "${commands[@]}"; then
-    (( _was_zoomed )) && tmux resize-pane -Z -t "$_zoom_pane" >/dev/null 2>&1 || true
-    return 1
-  fi
-
-  # Record pane→session bindings (pane_ids are column-major, aligned with commands/tools/sids).
-  if (( ${#_aipane_result_panes[@]} == pane_count )); then
-    for (( i = 1; i <= pane_count; i++ )); do
-      _aipane_registry_record "${_aipane_result_panes[i]}" "${tools[i]}" "${sids[i]}" "${commands[i]}"
-    done
-  fi
-
-  if [[ "$_tmux_mode" == "session" ]]; then
-    tmux attach -t "$_aipane_session"
-  fi
+  typeset -ga _aipane_dispatch_tools=("${tools[@]}")
+  typeset -ga _aipane_dispatch_commands=("${commands[@]}")
+  typeset -ga _aipane_dispatch_sids=("${sids[@]}")
+  _aipane_dispatch_tmux_commands "$_tmux_mode" "$_layout_spec"
 }

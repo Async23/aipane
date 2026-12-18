@@ -21,6 +21,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -114,6 +115,21 @@ class PickerPage:
     subtitle_narrow: str = ""
     wide_threshold: int = WIDE_THRESHOLD
     preview_lines: int | None = None
+
+
+@dataclass(frozen=True)
+class MultiSelectResult:
+    """Outcome returned by :func:`select_multi`."""
+
+    action: str  # "accept", "back", "refresh", or a custom key in `extra_actions`
+    keys: tuple[str, ...] = ()
+    current_key: str = ""
+    query: str = ""
+
+
+_MULTI_BACK_EXIT = 10
+_MULTI_REFRESH_EXIT = 11
+_MULTI_EXTRA_EXIT_BASE = 20
 
 
 @dataclass(frozen=True)
@@ -1926,6 +1942,644 @@ def select(
                 current_page,
                 text_resolver=text_resolver,
                 extra_prompt=extra_text_prompt,
+                _upgrade_check=_can_upgrade if can_fzf_env else None,
+            )
+        except _UpgradeToFzf as upgrade:
+            sys.stderr.write("\n")
+            sys.stderr.flush()
+            current_page = page_builder() if page_builder is not None else upgrade.page
+            if not current_page.rows:
+                raise ValueError(f"没有找到可选择的{current_page.item_name}")
+
+
+def _resolve_multi_footer_hints(
+    item_name: str,
+    *,
+    allow_back: bool,
+    allow_refresh: bool,
+    footer_wide: str | None = None,
+    footer_narrow: str | None = None,
+) -> dict[str, str]:
+    esc_label = "Esc 返回" if allow_back else "Esc 取消"
+    ref_part = " · Ctrl+R 刷新" if allow_refresh else ""
+    empty_w = footer_wide or f"Tab 多选 · ↑/↓ 移动 · Enter 确认{ref_part} · {esc_label}"
+    empty_n = footer_narrow or f"Tab 多选 · Enter 确认 · {esc_label}"
+    active_w = f"Tab 多选 · ↑/↓ 移动 · Enter 确认 · Esc 清空 · Ctrl+C 取消"
+    active_n = "Tab 多选 · Esc 清空 · Enter 确认"
+    return {
+        "empty_wide": empty_w,
+        "empty_narrow": empty_n,
+        "active_wide": active_w,
+        "active_narrow": active_n,
+        "flat_empty_wide": empty_w,
+        "flat_empty_narrow": empty_n,
+        "flat_active_wide": active_w,
+        "flat_active_narrow": active_n,
+    }
+
+
+def _sh_count_header_fn(
+    template_wide: str,
+    template_narrow: str,
+    wide_threshold: int,
+    max_count_hint: int | None,
+) -> str:
+    """Build POSIX /bin/sh `_h()` emitting `change-header` with live selection count."""
+    over_suffix = "（超出上限）" if max_count_hint is not None and max_count_hint > 0 else ""
+    sample = template_wide + template_narrow + over_suffix
+    open_d, close_d = "[", "]"
+    for od, cd in _ACTION_DELIMITERS:
+        if od not in sample and cd not in sample:
+            open_d, close_d = od, cd
+            break
+    else:
+        open_d, close_d = "~", "~"
+        template_wide = template_wide.replace("~", "-")
+        template_narrow = template_narrow.replace("~", "-")
+        over_suffix = over_suffix.replace("~", "-")
+
+    def _fmt_branch(tpl: str) -> str:
+        if "__COUNT__" in tpl:
+            pre, post = tpl.split("__COUNT__", 1)
+            return (
+                f'printf "%s%s%s%s%s%s" {_sh_quote("change-header" + open_d)} '
+                f'{_sh_quote(pre)} "$_c" {_sh_quote(post)} "$_ov" {_sh_quote(close_d)}'
+            )
+        return (
+            f'printf "%s%s%s%s" {_sh_quote("change-header" + open_d)} '
+            f'{_sh_quote(tpl)} "$_ov" {_sh_quote(close_d)}'
+        )
+
+    if max_count_hint is not None and max_count_hint > 0:
+        over_sh = f'if [ "$_c" -gt {int(max_count_hint)} ]; then _ov={_sh_quote(over_suffix)}; else _ov=""; fi; '
+    else:
+        over_sh = '_ov=""; '
+    return (
+        "_h() { "
+        '_c="${FZF_SELECT_COUNT:-0}"; '
+        'case "$_c" in ""|*[!0-9]*) _c=0 ;; esac; '
+        f"{over_sh}"
+        f'if [ "${{FZF_COLUMNS:-80}}" -ge {wide_threshold} ]; then '
+        f"{_fmt_branch(template_wide)}; "
+        "else "
+        f"{_fmt_branch(template_narrow)}; "
+        "fi; "
+        "}; "
+    )
+
+
+def _render_count_subtitle(template: str, count: int, max_count_hint: int | None) -> str:
+    text = template.replace("__COUNT__", str(count))
+    if max_count_hint is not None and max_count_hint > 0 and count > max_count_hint:
+        text += "（超出上限）"
+    return text
+
+
+def _dedupe_keys(keys: Iterable[str]) -> tuple[str, ...]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for key in keys:
+        if key and key not in seen:
+            seen.add(key)
+            ordered.append(key)
+    return tuple(ordered)
+
+
+def _multi_preview_script(item_name: str, empty_hint: str = "") -> str:
+    second = empty_hint or "按 Esc 或 Ctrl+U 清空筛选。"
+    return (
+        "if [ -n {1} ]; then printf '%s\\n' {4}; "
+        f"else printf '%s\\n' {_sh_quote('没有匹配的' + item_name)} {_sh_quote(second)}; fi; "
+        ": {q}"
+    )
+
+
+def select_multi_with_fzf(
+    page: PickerPage,
+    *,
+    executable: str,
+    initial_selected: Sequence[str] = (),
+    initial_query: str = "",
+    allow_back: bool = False,
+    allow_refresh: bool = False,
+    extra_actions: Mapping[str, str] | None = None,
+    max_count_hint: int | None = None,
+    subtitle_template_wide: str | None = None,
+    subtitle_template_narrow: str | None = None,
+    footer_wide: str | None = None,
+    footer_narrow: str | None = None,
+    empty_preview_hint: str = "",
+) -> MultiSelectResult:
+    """Multi-select picker backed by fzf 0.70+ (Tab/Shift-Tab toggles; Space filters)."""
+    columns, lines = picker_size()
+    use_color = color_enabled()
+    is_wide = columns >= page.wide_threshold
+    fzf_wide_threshold = page.wide_threshold - FZF_FRAME_WIDTH
+    default_index = max(1, min(page.default_index, len(page.rows)))
+    preview_lines = _fzf_preview_lines(lines, page.preview_lines)
+    height_ceiling = _fzf_height_ceiling(
+        len(page.rows),
+        dynamic=allow_refresh,
+        preview_lines=page.preview_lines,
+    )
+    height_flag = f"--height={height_ceiling}"
+
+    key_to_index = {row.key: idx for idx, row in enumerate(page.rows, 1)}
+    initial_indices: list[int] = []
+    for key in _dedupe_keys(initial_selected):
+        idx = key_to_index.get(key)
+        if idx is not None:
+            initial_indices.append(idx)
+
+    tpl_wide = subtitle_template_wide if subtitle_template_wide is not None else page.subtitle
+    tpl_narrow = (
+        subtitle_template_narrow
+        if subtitle_template_narrow is not None
+        else (page.subtitle_narrow or tpl_wide)
+    )
+    has_live_count = (
+        "__COUNT__" in tpl_wide
+        or "__COUNT__" in tpl_narrow
+        or (max_count_hint is not None and max_count_hint > 0)
+    )
+    initial_header_wide = _render_count_subtitle(tpl_wide, len(initial_indices), max_count_hint)
+    initial_header_narrow = _render_count_subtitle(tpl_narrow, len(initial_indices), max_count_hint)
+    initial_header = initial_header_wide if is_wide else initial_header_narrow
+
+    hints = _resolve_multi_footer_hints(
+        page.item_name,
+        allow_back=allow_back,
+        allow_refresh=allow_refresh,
+        footer_wide=footer_wide,
+        footer_narrow=footer_narrow,
+    )
+    initial_footer = hints["empty_wide"] if is_wide else hints["empty_narrow"]
+    footer_fn = _sh_footer_fn(hints, fzf_wide_threshold)
+    header_fn = (
+        _sh_count_header_fn(tpl_wide, tpl_narrow, fzf_wide_threshold, max_count_hint)
+        if has_live_count
+        else ""
+    )
+
+    load_actions: list[str] = []
+    for idx in initial_indices:
+        load_actions.append(f"pos({idx})+select")
+    load_actions.append(f"pos({default_index})")
+    if has_live_count:
+        load_actions.append(fzf_action("transform", f"{header_fn}_h"))
+    if initial_query:
+        load_actions.append(fzf_action("change-query", initial_query))
+    load_actions.append("unbind(load)")
+    load_bind = f"--bind=load:{'+'.join(load_actions)}"
+
+    try:
+        tty_path: str | None = os.ttyname(sys.stderr.fileno())
+    except (OSError, ValueError):
+        tty_path = None
+    if tty_path:
+        tty_size_sh = (
+            f"_sz=$(stty size < {_sh_quote(tty_path)} 2>/dev/null); "
+            '_l=${_sz%% *}; '
+            'case "$_l" in ""|0|*[!0-9]*) _l="" ;; esac; '
+        )
+    else:
+        tty_size_sh = '_l=""; '
+    preview_tall_lines = (10 + max(1, page.preview_lines)) if page.preview_lines is not None else 18
+    lines_fallback_sh = (
+        'if [ -z "$_l" ]; then '
+        'case "${FZF_LINES:-}" in '
+        '""|*[!0-9]*) ;; '
+        f'*) if [ "$FZF_LINES" -gt 0 ] && {{ [ "$((FZF_LINES + 2))" -lt {height_ceiling} ] '
+        f'|| [ "$((FZF_LINES + 2))" -ge {preview_tall_lines} ]; }}; then '
+        '_l=$((FZF_LINES + 2)); fi ;; '
+        "esac; "
+        "fi; "
+    )
+    if page.preview_lines is not None:
+        desired_preview = max(1, page.preview_lines)
+        pv_sh = (
+            '_pv=""; '
+            'if [ -n "$_l" ]; then '
+            '_max_pv=$((_l - 10)); '
+            'if [ "$_max_pv" -lt 1 ]; then _max_pv=1; fi; '
+            f"_pv={desired_preview}; "
+            'if [ "$_pv" -gt "$_max_pv" ]; then _pv=$_max_pv; fi; '
+            "fi; "
+        )
+    else:
+        pv_sh = (
+            '_pv=""; '
+            'if [ -n "$_l" ]; then '
+            'if [ "$_l" -ge 18 ]; then _pv=3; else _pv=2; fi; '
+            "fi; "
+        )
+    if has_live_count:
+        normal_wide = 'printf "show-header+show-preview+change-with-nth(2)+%s+%s" "$(_h)" "$(_f 0)"'
+        normal_narrow = 'printf "show-header+show-preview+change-with-nth(3)+%s+%s" "$(_h)" "$(_f 0)"'
+    elif page.subtitle_narrow:
+        hdr_wide_q = _sh_quote(fzf_action("change-header", tpl_wide))
+        hdr_narrow_q = _sh_quote(fzf_action("change-header", tpl_narrow))
+        normal_wide = f'printf "show-header+show-preview+change-with-nth(2)+%s+%s" {hdr_wide_q} "$(_f 0)"'
+        normal_narrow = f'printf "show-header+show-preview+change-with-nth(3)+%s+%s" {hdr_narrow_q} "$(_f 0)"'
+    else:
+        normal_wide = 'printf "show-header+show-preview+change-with-nth(2)+%s" "$(_f 0)"'
+        normal_narrow = 'printf "show-header+show-preview+change-with-nth(3)+%s" "$(_f 0)"'
+
+    resize_script = (
+        f"{footer_fn}{header_fn}"
+        f"{tty_size_sh}{lines_fallback_sh}"
+        f'if [ -n "$_l" ] && [ "$_l" -lt {MIN_FZF_LINES} ]; then '
+        f'if [ "${{FZF_COLUMNS:-80}}" -ge {fzf_wide_threshold} ]; then '
+        'printf "%s" "hide-header+hide-preview+change-with-nth(2)+change-footer[]"; '
+        "else "
+        'printf "%s" "hide-header+hide-preview+change-with-nth(3)+change-footer[]"; '
+        "fi; "
+        "else "
+        f"{pv_sh}"
+        f'if [ "${{FZF_COLUMNS:-80}}" -ge {fzf_wide_threshold} ]; then '
+        f"{normal_wide}; "
+        "else "
+        f"{normal_narrow}; "
+        "fi; "
+        'if [ -n "$_pv" ] && [ "$_pv" != "${FZF_PREVIEW_LINES:-}" ]; then '
+        'printf "+change-preview-window(down,%s,wrap,border-top)" "$_pv"; '
+        "fi; "
+        "fi"
+    )
+
+    command = [
+        executable,
+        "--read0",
+        "--print0",
+        "--delimiter=\t",
+        "--with-nth=" + ("2" if is_wide else "3"),
+        "--accept-nth=1",
+        "--header-lines=1",
+        "--no-multi-line",
+        "--multi",
+        "--marker=✓",
+        "--layout=reverse",
+        height_flag,
+        "--border=sharp",
+        f"--border-label={page.border_label}",
+        "--border-label-pos=3",
+        "--padding=0,1",
+        "--header-first",
+        f"--header={initial_header}",
+        "--prompt=搜索 › ",
+        f"--ghost={page.ghost}",
+        "--info=inline-right",
+        "--exact",
+        "--no-sort",
+        "--cycle",
+        "--no-hscroll",
+        "--ellipsis=",
+        "--highlight-line",
+        "--pointer=›",
+        "--gutter= ",
+        f"--footer={initial_footer}",
+        "--footer-border=line",
+        "--preview=" + _multi_preview_script(page.item_name, empty_preview_hint),
+        f"--preview-window=down,{preview_lines},wrap,border-top",
+        "--sync",
+        "--no-tty-default",
+        "--with-shell=/bin/sh -c",
+        load_bind,
+        "--bind=enter:accept-non-empty,double-click:accept-non-empty,ctrl-c:abort,"
+        "ctrl-j:down,ctrl-k:up,ctrl-n:down,ctrl-p:up,tab:toggle+down,shift-tab:toggle+up,"
+        "ctrl-u:clear-query",
+        f"--bind=resize:transform:{resize_script}",
+        f"--bind=change:transform:{footer_fn}_f 0",
+    ]
+    if has_live_count:
+        command.append(f"--bind=multi:transform:{header_fn}_h")
+
+    action_codes: dict[int, str] = {}
+    action_keys: list[tuple[str, int]] = []
+    if allow_refresh:
+        action_codes[_MULTI_REFRESH_EXIT] = "refresh"
+        action_keys.append(("ctrl-r", _MULTI_REFRESH_EXIT))
+    if extra_actions:
+        for offset, (key_name, action_name) in enumerate(extra_actions.items()):
+            code = _MULTI_EXTRA_EXIT_BASE + offset
+            action_codes[code] = action_name
+            action_keys.append((key_name, code))
+
+    needs_snapshot = bool(allow_back or action_codes)
+    tmp_dir_ctx = tempfile.TemporaryDirectory(prefix="aipane-mp-") if needs_snapshot else None
+    saved_keys_file: Path | None = None
+    current_key_file: Path | None = None
+    saved_query_file: Path | None = None
+    try:
+        save_snippet = ""
+        if tmp_dir_ctx is not None:
+            tmp_dir = Path(tmp_dir_ctx.name)
+            saved_keys_file = tmp_dir / "selected"
+            current_key_file = tmp_dir / "current"
+            saved_query_file = tmp_dir / "query"
+            saved_q = _sh_quote(saved_keys_file)
+            cur_q = _sh_quote(current_key_file)
+            qry_q = _sh_quote(saved_query_file)
+            save_snippet = (
+                f'if [ "${{FZF_SELECT_COUNT:-0}}" -gt 0 ]; then printf "%s\\n" {{+1}} > {saved_q}; '
+                f"else : > {saved_q}; fi; "
+                f'printf "%s\\n" {{1}} > {cur_q}; '
+                f'printf "%s" "$FZF_QUERY" > {qry_q}; '
+            )
+
+        if allow_back:
+            command.append(
+                '--bind=esc:transform:if [ -n "$FZF_QUERY" ]; then '
+                "printf '%s' 'clear-query'; "
+                f"else {save_snippet}printf '%s' 'become(exit {_MULTI_BACK_EXIT})'; fi"
+            )
+        else:
+            command.append(
+                '--bind=esc:transform:if [ -n "$FZF_QUERY" ]; then '
+                "printf '%s' 'clear-query'; else printf '%s' 'abort'; fi"
+            )
+
+        for key_name, code in action_keys:
+            command.append(
+                f"--bind={key_name}:transform:{save_snippet}printf '%s' 'become(exit {code})'"
+            )
+
+        def _read_snapshot() -> tuple[tuple[str, ...], str, str]:
+            saved_keys: list[str] = []
+            cur_key = ""
+            saved_query = ""
+            if saved_keys_file is not None and saved_keys_file.is_file():
+                saved_keys = [
+                    line for line in saved_keys_file.read_text(encoding="utf-8").splitlines() if line
+                ]
+            if current_key_file is not None and current_key_file.is_file():
+                lines_out = [
+                    line for line in current_key_file.read_text(encoding="utf-8").splitlines() if line
+                ]
+                if lines_out:
+                    cur_key = lines_out[0]
+            if saved_query_file is not None and saved_query_file.is_file():
+                saved_query = saved_query_file.read_text(encoding="utf-8")
+            return _dedupe_keys(saved_keys), cur_key, saved_query
+
+        if use_color:
+            command.append("--ansi")
+            command.append(
+                "--color=16,fg:-1,bg:-1,fg+:-1:reverse,bg+:-1,"
+                "hl:4:bold,hl+:4:reverse:bold,pointer:4:bold,marker:2:bold,prompt:4:bold,"
+                "header:-1:dim,footer:-1:dim,info:-1:dim,border:4,label:4:bold,gutter:-1,"
+                "preview-fg:-1,preview-bg:-1"
+            )
+        else:
+            command.append("--color=bw")
+
+        pad_width = max(SEARCH_PAD_WIDTH, columns + 40)
+        env = {key: value for key, value in os.environ.items() if not key.startswith("FZF_")}
+        alternate_screen = _on_tmux_main_screen(env)
+        proc: subprocess.Popen[str] | None = None
+        try:
+            with _TerminationGuard():
+                if alternate_screen:
+                    sys.stderr.write("\x1b[?1049h\x1b[H")
+                    sys.stderr.flush()
+                try:
+                    proc = subprocess.Popen(
+                        command,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        text=True,
+                        env=env,
+                    )
+                    stdout, _ = proc.communicate(
+                        input=format_records(page, search_pad_width=pad_width, color=use_color)
+                    )
+                except BaseException:
+                    if proc is not None and proc.poll() is None:
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=1.5)
+                        except (OSError, subprocess.SubprocessError):
+                            try:
+                                proc.kill()
+                                proc.wait(timeout=0.5)
+                            except (OSError, subprocess.SubprocessError):
+                                pass
+                    raise
+                finally:
+                    if alternate_screen:
+                        sys.stderr.write("\x1b[?1049l")
+                        sys.stderr.flush()
+        except _TerminatedSignal as terminated:
+            _redeliver_signal(terminated.signum)
+            raise KeyboardInterrupt
+        returncode = proc.returncode
+        if allow_back and returncode == _MULTI_BACK_EXIT:
+            s_keys, s_cur, s_qry = _read_snapshot()
+            return MultiSelectResult("back", s_keys, s_cur, s_qry)
+        if returncode in action_codes:
+            s_keys, s_cur, s_qry = _read_snapshot()
+            return MultiSelectResult(action_codes[returncode], s_keys, s_cur, s_qry)
+        if returncode in (1, 130, -2):
+            raise KeyboardInterrupt
+        if returncode != 0:
+            raise ValueError(f"{page.item_name}选择器退出（状态 {returncode}）")
+        keys = _dedupe_keys(part for part in stdout.split("\0") if part)
+        if not keys:
+            raise ValueError(f"{page.item_name}选择器没有返回有效选项")
+        return MultiSelectResult("accept", keys)
+    finally:
+        if tmp_dir_ctx is not None:
+            tmp_dir_ctx.cleanup()
+
+
+def select_multi_with_text(
+    page: PickerPage,
+    *,
+    initial_selected: Sequence[str] = (),
+    allow_back: bool = False,
+    allow_refresh: bool = False,
+    text_commands: Mapping[str, str] | None = None,
+    text_command_hints: Sequence[str] = (),
+    max_count_hint: int | None = None,
+    _upgrade_check: Callable[[], bool] | None = None,
+) -> MultiSelectResult:
+    """Readable multi-select fallback for a small/dumb terminal or a missing fzf."""
+    use_resize_reader = (
+        _upgrade_check is not None
+        and sys.stdin.isatty()
+        and sys.stderr.isatty()
+    )
+    valid_keys = {row.key for row in page.rows}
+    selected = _dedupe_keys(key for key in initial_selected if key in valid_keys)
+    selected_set = set(selected)
+
+    def _run(tty_session: _TextTTYSession | None) -> MultiSelectResult:
+        if (
+            tty_session is not None
+            and _upgrade_check is not None
+            and not tty_session.has_pending_input()
+            and _upgrade_check()
+        ):
+            raise _UpgradeToFzf(page)
+        default_index = max(1, min(page.default_index, len(page.rows)))
+        default_row = page.rows[default_index - 1]
+        default_label = display_text(default_row.plain_label or default_row.narrow_summary)
+        limit_note = f"（上限 {max_count_hint}）" if max_count_hint is not None and max_count_hint > 0 else ""
+        print(f"\n{display_text(page.border_label)}{limit_note}", file=sys.stderr)
+        if page.subtitle:
+            print(display_text(page.subtitle), file=sys.stderr)
+        for index, row in enumerate(page.rows, 1):
+            label = display_text(row.plain_label or row.narrow_summary)
+            mark = "x" if row.key in selected_set else " "
+            badge = " · 默认" if index == default_index else ""
+            print(f"  [{mark}] {index:>2}. {label}{badge}", file=sys.stderr)
+        extras: list[str] = list(text_command_hints)
+        if allow_refresh:
+            extras.append("r 刷新")
+        if allow_back:
+            extras.append("b 返回")
+        extras.append("q 取消")
+        enter_hint = f"沿用已选 {len(selected)} 项" if selected else f"选 {default_label}"
+        while True:
+            print(
+                f"序号或名称（空格/逗号多选）· 回车{enter_hint} · {' · '.join(extras)}: ",
+                end="",
+                file=sys.stderr,
+                flush=True,
+            )
+            if tty_session is not None and _upgrade_check is not None:
+                raw, upgraded = tty_session.read_line(_upgrade_check)
+                if upgraded:
+                    raise _UpgradeToFzf(page)
+                assert raw is not None
+            else:
+                raw = sys.stdin.readline()
+            if not raw:
+                raise KeyboardInterrupt
+            value = raw.strip()
+            if value == "\x1b":
+                if allow_back:
+                    return MultiSelectResult("back", selected, default_row.key)
+                raise KeyboardInterrupt
+            lowered = value.casefold()
+            if lowered in ("q", "quit", "exit"):
+                raise KeyboardInterrupt
+            if allow_back and lowered in ("b", "back"):
+                return MultiSelectResult("back", selected, default_row.key)
+            if allow_refresh and lowered in ("r", "refresh"):
+                return MultiSelectResult("refresh", selected, default_row.key)
+            if text_commands and lowered in text_commands:
+                return MultiSelectResult(text_commands[lowered], selected, default_row.key)
+            if not value:
+                return MultiSelectResult("accept", selected if selected else (default_row.key,))
+            tokens = [tok for tok in re.split(r"[\s,]+", value) if tok]
+            picked: list[str] = []
+            failed = False
+            for tok in tokens:
+                if tok.isdecimal() and 1 <= int(tok) <= len(page.rows):
+                    picked.append(page.rows[int(tok) - 1].key)
+                    continue
+                tl = tok.casefold()
+                matched = [
+                    (idx, row)
+                    for idx, row in enumerate(page.rows, 1)
+                    if tl
+                    in strip_ansi(
+                        f"{row.key} {row.wide_summary} {row.narrow_summary} {row.search_text}"
+                    ).casefold()
+                ]
+                if len(matched) == 1:
+                    picked.append(matched[0][1].key)
+                elif matched:
+                    print(f"“{tok}”匹配到多个{page.item_name}，请改用序号：", file=sys.stderr)
+                    for idx, row in matched[:8]:
+                        label = display_text(row.plain_label or row.narrow_summary)
+                        print(f"  {idx:>2}. {label}", file=sys.stderr)
+                    failed = True
+                    break
+                else:
+                    print(f"没有匹配“{tok}”的{page.item_name}，请重新输入。", file=sys.stderr)
+                    failed = True
+                    break
+            if not failed and picked:
+                return MultiSelectResult("accept", _dedupe_keys(picked))
+
+    if not use_resize_reader:
+        return _run(None)
+    try:
+        with _TextTTYSession(sys.stdin.fileno()) as tty_session:
+            return _run(tty_session)
+    except _TerminatedSignal as terminated:
+        _redeliver_signal(terminated.signum)
+        raise KeyboardInterrupt
+
+
+def select_multi(
+    page: PickerPage,
+    *,
+    initial_selected: Sequence[str] = (),
+    initial_query: str = "",
+    allow_back: bool = False,
+    allow_refresh: bool = False,
+    extra_actions: Mapping[str, str] | None = None,
+    text_commands: Mapping[str, str] | None = None,
+    text_command_hints: Sequence[str] = (),
+    max_count_hint: int | None = None,
+    subtitle_template_wide: str | None = None,
+    subtitle_template_narrow: str | None = None,
+    footer_wide: str | None = None,
+    footer_narrow: str | None = None,
+    empty_preview_hint: str = "",
+    page_builder: Callable[[], PickerPage] | None = None,
+) -> MultiSelectResult:
+    """Select one or more rows via fzf --multi, falling back to plain text when needed."""
+    if not page.rows:
+        raise ValueError(f"没有找到可选择的{page.item_name}")
+    executable = shutil.which("fzf")
+    is_tty = (
+        sys.stdin.isatty()
+        and sys.stderr.isatty()
+        and os.environ.get("TERM", "dumb") != "dumb"
+    )
+    can_fzf_env = bool(executable and is_tty)
+
+    def _can_upgrade() -> bool:
+        cols, lns = picker_size()
+        return cols >= MIN_FZF_COLUMNS and lns >= MIN_FZF_LINES
+
+    current_page = page
+    while True:
+        columns, lines = picker_size()
+        if (
+            can_fzf_env
+            and executable is not None
+            and columns >= MIN_FZF_COLUMNS
+            and lines >= MIN_FZF_LINES
+        ):
+            return select_multi_with_fzf(
+                current_page,
+                executable=executable,
+                initial_selected=initial_selected,
+                initial_query=initial_query,
+                allow_back=allow_back,
+                allow_refresh=allow_refresh,
+                extra_actions=extra_actions,
+                max_count_hint=max_count_hint,
+                subtitle_template_wide=subtitle_template_wide,
+                subtitle_template_narrow=subtitle_template_narrow,
+                footer_wide=footer_wide,
+                footer_narrow=footer_narrow,
+                empty_preview_hint=empty_preview_hint,
+            )
+        try:
+            return select_multi_with_text(
+                current_page,
+                initial_selected=initial_selected,
+                allow_back=allow_back,
+                allow_refresh=allow_refresh,
+                text_commands=text_commands,
+                text_command_hints=text_command_hints,
+                max_count_hint=max_count_hint,
                 _upgrade_check=_can_upgrade if can_fzf_env else None,
             )
         except _UpgradeToFzf as upgrade:

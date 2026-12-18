@@ -81,6 +81,7 @@ Add `Cmd` key chords, per-pane input broadcast, multi-line wrapped window tabs w
 | Command / surface | Description |
 |---|---|
 | `ai [--new\|-n] [--layout\|-l <layout>] <tools_string> [tool_args...]` | Launch one AI CLI directly or orchestrate multiple CLIs in tmux panes |
+| `ai [--new\|-n] [--layout\|-l <layout>] all [--days <N>] [--full] [--refresh] [--include-hidden]` | Single-screen history-first launcher: pick recently used (or exact) agent + model combos across installed CLIs and open them in tmux panes |
 | `ai [--new\|-n] -r <tool> [session-id]` | Resume a session of any of the 8 AI CLIs by choosing from a list or passing its ID |
 | `aipane-sessions <list\|find\|read\|yank\|open>` | Query, search, export, copy, or open local sessions across 8 AI CLIs with zero background indexers |
 | `killmcp [options]` | Clean up stale detached/orphaned MCP helper processes |
@@ -162,6 +163,11 @@ ai -r x                                   # choose a Codex session to resume
 ai -r x <session-id>                      # resume a specific Codex session directly
 ai -n -r x <session-id>                   # resume it in a new tmux window/session
 
+ai all                                    # pick recently used agent + model combos and launch in panes
+ai --new all                              # launch picked panes in a new tmux window
+ai all --days 7                           # rank recent combos from the past 7 days (default: 30)
+ai all --full                             # open directly in the full exact-catalog view
+
 ai cxdg                                   # one pane per character
 ai cxp                                    # interactively choose a 3-pane layout
 ai cxp --layout main-right                # skip the 3-pane prompt
@@ -180,6 +186,8 @@ current directory, and the other five tools open their native session pickers (`
 `ai -r a` marks open Antigravity sessions with their tmux coordinates when available and prevents
 duplicate launches. The [Antigravity launcher](docs/antigravity-integration.md#manual-resume)
 reuses the saved model, effort and route when it can match them.
+
+`ai all` opens a single-screen multi-select menu ranked by your local session history from the past 30 days (`--days N`, cached by file mtime under `$AIPANE_STATE_DIR/all/usage-cache.json`), with one default entry appended for any installed agent that has no recent sessions. Each row is a ready-to-launch `(agent, route, model)` pair: press `Tab` to toggle, `Ctrl+G` to toggle one most-used combo per installed agent, `Ctrl+T` (or `--full`) to switch to the full exact catalog while keeping checked items and your search query, `Ctrl+O` to enter an unlisted `<tool>[:route] <model_id>`, `Ctrl+R` (or `--refresh`) to rescan catalogs and history, `Enter` to launch, and `Esc` to clear the filter, return to the recent view, or cancel (`Ctrl+C` cancels immediately). Reasoning effort stays on each harness's own default (or Antigravity's saved per-family variant), single-tool picker state is never modified, and 3-pane launches skip the extra layout prompt in favor of `auto` unless `--layout` is supplied.
 
 Available layouts:
 

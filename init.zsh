@@ -1,11 +1,11 @@
 #!/usr/bin/env zsh
 # aipane entrypoint
 
-if [[ "${_AIPANE_INIT_VERSION:-}" == "14" ]]; then
+if [[ "${_AIPANE_INIT_VERSION:-}" == "16" ]]; then
   return 0
 fi
 typeset -g _AIPANE_INIT_LOADED=1
-typeset -g _AIPANE_INIT_VERSION=14
+typeset -g _AIPANE_INIT_VERSION=16
 
 # Unload the retired cleanup wrapper when an existing shell reloads aipane.
 # Keep unrelated user functions with the same name.

@@ -313,4 +313,85 @@ if ai >/dev/null 2>&1; then
   exit 1
 fi
 
+# `ai all` CLI parsing & non-TTY contracts (no panes spawned on rejection)
+if [[ "$help_output" != *'all [--days <N>] [--full] [--refresh] [--include-hidden]'* ]]; then
+  print -u2 "ai --help did not advertise ai all"
+  exit 1
+fi
+for all_help_case in "all --help" "all -h" "--new all --help" "-l rows all -h"; do
+  local_args=("${(s: :)all_help_case}")
+  if ! sub_help="$(ai "${local_args[@]}" 2>"$TEST_DIR/all-help-err")" ||
+     [[ -z "$sub_help" || -s "$TEST_DIR/all-help-err" ]]; then
+    print -u2 "ai $all_help_case failed"
+    exit 1
+  fi
+done
+for bad_all in "all --bogus" "all all" "all extra" "all --layout" "all --layout bogus" "all --layout 1,0" "-l rows all -l cols" "all --days" "all --days 0" "all --days abc"; do
+  bad_args=("${(s: :)bad_all}")
+  rc=0
+  ai "${bad_args[@]}" >"$TEST_DIR/all-bad-out" 2>"$TEST_DIR/all-bad-err" || rc=$?
+  if (( rc != 2 )) || [[ -s "$TEST_DIR/all-bad-out" ]]; then
+    print -u2 "expected exit 2 and empty stdout for 'ai $bad_all', got rc=$rc"
+    exit 1
+  fi
+done
+rc=0
+ai all </dev/null >"$TEST_DIR/all-notty-out" 2>"$TEST_DIR/all-notty-err" || rc=$?
+if (( rc != 2 )) || [[ -s "$TEST_DIR/all-notty-out" ]]; then
+  print -u2 "expected exit 2 and empty stdout for non-TTY 'ai all', got rc=$rc"
+  exit 1
+fi
+
+# Verify `_aipane_agy_command` treats `--route` and `--aipane-route` as value-taking options.
+saved_home="$HOME"
+saved_pwd="$PWD"
+saved_agy="$AIPANE_AGY_LAUNCH_CMD"
+fake_home="$TEST_DIR/agy-home"
+mkdir -p "$fake_home/parent/.agents/skills" "$fake_home/parent/sub"
+HOME="$fake_home"
+AIPANE_AGY_LAUNCH_CMD="aipane-agy-launch"
+cd "$fake_home/parent/sub"
+_aipane_agy_command --route gcp --model gemini-4-neon-high
+if [[ "$REPLY" != *"--add-dir"*"$fake_home/parent"*"--route gcp --model gemini-4-neon-high" ]]; then
+  print -u2 -r -- "_aipane_agy_command dropped --add-dir for --route gcp: $REPLY"
+  exit 1
+fi
+cd "$saved_pwd"
+HOME="$saved_home"
+AIPANE_AGY_LAUNCH_CMD="$saved_agy"
+
+# Verify `ai x all` and `ai -l all x` do not hijack normal tool launches.
+if _aipane_all_requested x all; then
+  print -u2 "_aipane_all_requested matched 'x all'"
+  exit 1
+fi
+if _aipane_all_requested -l all x; then
+  print -u2 "_aipane_all_requested matched '-l all x'"
+  exit 1
+fi
+if _aipane_all_requested -- all; then
+  print -u2 "_aipane_all_requested matched '-- all'"
+  exit 1
+fi
+if ! _aipane_all_requested -n -l rows all --days 7 --full --refresh; then
+  print -u2 "_aipane_all_requested missed '-n -l rows all --days 7 --full --refresh'"
+  exit 1
+fi
+if ! _aipane_all_requested --days 14 all; then
+  print -u2 "_aipane_all_requested missed '--days 14 all'"
+  exit 1
+fi
+
+# Verify `_aipane_max_panes_for_area` matches `_aipane_grid_fits` for 158x31.
+_aipane_max_panes_for_area 158 31 19 54 ""
+if [[ "$REPLY" != "20" ]]; then
+  print -u2 "expected max panes 20 for 158x31 auto grid, got $REPLY"
+  exit 1
+fi
+_aipane_max_panes_for_area 158 31 19 54 "columns"
+if [[ "$REPLY" != "6" ]]; then
+  print -u2 "expected max panes 6 for 158x31 columns, got $REPLY"
+  exit 1
+fi
+
 print "ai contract tests passed"

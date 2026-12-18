@@ -81,6 +81,7 @@ ai -r x                           # 挑选并恢复 Codex 会话（8 个工具�
 | 命令 / 表面 | 说明 |
 |---|---|
 | `ai [--new\|-n] [--layout\|-l <layout>] <tools_string> [tool_args...]` | 直接启动一个 AI CLI，或在 tmux 窗格中编排多个 CLI |
+| `ai [--new\|-n] [--layout\|-l <layout>] all [--days <N>] [--full] [--refresh] [--include-hidden]` | 基于本机近期历史的单屏多选启动器：快速勾选常用（或手动精确指定）Agent + 模型组合并切分 tmux 窗格启动 |
 | `ai [--new\|-n] -r <tool> [session-id]` | 从列表挑选或直接传入会话 ID，恢复任一工具的会话 |
 | `aipane-sessions <list\|find\|read\|yank\|open>` | 无后台索引查询、检索、导出、复制或在 Markdown 阅读器中打开 8 个 AI CLI 的本地会话 |
 | `killmcp [options]` | 清理过期、已分离或孤立的 MCP 辅助进程 |
@@ -155,6 +156,11 @@ ai -r x                                   # 挑选要恢复的 Codex 会话
 ai -r x <session-id>                      # 直接恢复指定的 Codex 会话
 ai -n -r x <session-id>                   # 在新的 tmux 窗口或会话中恢复
 
+ai all                                    # 按近期历史快速勾选常用 Agent + 模型组合并一并启动
+ai --new all                              # 在新的 tmux 窗口中打开选中的全部窗格
+ai all --days 7                           # 按近 7 天会话历史排序（默认 30 天）
+ai all --full                             # 直接打开全部精确目录视图
+
 ai cxdg                                   # 每个字符对应一个窗格
 ai cxp                                    # 交互选择三窗格布局
 ai cxp --layout main-right                # 跳过三窗格布局选择
@@ -171,6 +177,8 @@ ai cc                                     # 重复的键会启动重复的工具
 
 `ai -r a` 会标出已打开的 Antigravity 会话，能定位时一并显示 tmux 窗格坐标，并阻止重复启动。
 [Antigravity 启动器](docs/antigravity-integration.md#manual-resume) 能匹配原配置时，会直接沿用原模型、推理强度和调用路线。
+
+`ai all` 默认按近 30 天（`--days N` 可调，按文件 mtime 缓存于 `$AIPANE_STATE_DIR/all/usage-cache.json`）的本机真实会话历史，在**单屏**里列出最常用的 `(Agent, 路线, 模型)` 精确组合，并为近 `N` 天未使用的已安装 Agent 各附 1 条默认项。每行可直接启动：`Tab` 多选（空格用于搜索）、`Ctrl+G` 一键勾选/清空每家最常用 1 个、`Ctrl+T`（或 `--full`）切换全部精确目录并保留已勾选项与当前搜索词、`Ctrl+O` 手动输入未入目录的 `<工具键>[:路线] <模型ID>`、`Ctrl+R`（或 `--refresh`）刷新目录与历史、`Enter` 直接启动，`Esc` 依次清空搜索 → 返回常用视图 → 取消（`Ctrl+C` 直接取消）。推理档位沿用各 harness 自身默认配置（Antigravity 取家族记住或默认变体），不改写单工具菜单记忆；未传 `--layout` 且最终恰好 3 格时跳过排版弹窗、直接使用 `auto`。
 
 可用布局：
 
