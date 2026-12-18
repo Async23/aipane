@@ -9,7 +9,7 @@
 | 序号 | 分类 | 技能名称 | 用途说明 | 运行依赖 | 入口 |
 |---:|---|---|---|---|---|
 | 1 | 工作台配套 | `aipane-sessions` | 零索引查询、定位并读取跨 8 个编程 Agent 的本地会话历史与同窗口 tmux pane 交接 | 本机已安装 `aipane-sessions` CLI | [SKILL.md](aipane-sessions/SKILL.md) |
-| 2 | 工作台配套 | `aipane-agent-upgrade` | 动态盘点并原地升级本机 `aipane` 管理的编程 Agent CLI，支持 `--check` 只读核对、`--pre`/`--channel` 轨道控制与真实入口/`aipane-doctor` 集成验收 | Python 3.9+；本机已加载 `ai` 的 `aipane` 工作台与各 Agent 原安装来源 | [SKILL.md](aipane-agent-upgrade/SKILL.md) |
+| 2 | 工作台配套 | `aipane-agent-upgrade` | 原地升级本机 Agent CLI，选中 Pi 时一并更新用户级扩展包。支持 `--check` 只读核对、`--pre`/`--channel` 轨道控制与真实入口/`aipane-doctor` 集成验收 | Python 3.9+；本机已加载 `ai` 的 `aipane` 工作台与各 Agent 原安装来源 | [SKILL.md](aipane-agent-upgrade/SKILL.md) |
 | 3 | 工作台配套 | `aipane-agent-theme` | 直接调用时按系统当前明暗同步全部 tmux 会话中的 `agy` 和 `codex` 主题，无需重启。可限定 Agent、会话、窗口或窗格，指定主题，或用 `--check` 只读检查 | Python 3.9+、`tmux` 和运行中的 `agy` / `codex` CLI。无需 `aipane` 启动器 | [SKILL.md](aipane-agent-theme/SKILL.md) |
 | 4 | 代码与文档治理 | `aipane-semantic-residue-review` | 概念、状态模型或接口契约变更后，全仓审计旧逻辑、旧假设与过期分支残留 | 无（纯文档，可独立复用） | [SKILL.md](aipane-semantic-residue-review/SKILL.md) |
 | 5 | 代码与文档治理 | `aipane-readme-governance` | 约束 README 只承载稳定入口与权威文档索引，避免多处重复维护 | 无（纯文档，可独立复用） | [SKILL.md](aipane-readme-governance/SKILL.md) |
