@@ -3275,6 +3275,807 @@ class SessionReaderTest(unittest.TestCase):
         self.assertIn("> Note: Partial verification", bad_md)
         self.assertIn("BROKEN_CHAIN_REPLY", bad_md)
 
+    def test_last_mode_paired_prompt_layout_timestamps_and_pin_stability(self) -> None:
+        import datetime as dt
+
+        local_tz = dt.datetime.now().astimezone().tzinfo
+        p1_dt = dt.datetime(2026, 12, 11, 16, 40, tzinfo=local_tz)
+        r1_dt = dt.datetime(2026, 12, 11, 16, 42, tzinfo=local_tz)
+        p2_dt = dt.datetime(2026, 12, 11, 16, 45, tzinfo=local_tz)
+
+        sid = "12121212-1111-4121-8121-121212121212"
+        chome = self.home / ".codex"
+        path = chome / "sessions/2026/12/11" / f"rollout-2026-12-11T16-40-00-{sid}.jsonl"
+
+        def _msg(ordinal: int, role: str, text: str, ts: str | None = None) -> dict:
+            btype = "input_text" if role == "user" else "output_text"
+            rec: dict = {
+                "ordinal": ordinal,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": role,
+                    "content": [{"type": btype, "text": text}],
+                },
+            }
+            if ts is not None:
+                rec["timestamp"] = ts
+            return rec
+
+        # 1. Normal P1 -> A1 -> tool_call -> A2 (short prompt expanded, running=False, turns=1)
+        reply_body = "## Reply Heading\n\nFinal answer stays verbatim."
+        write_jsonl(
+            path,
+            [
+                {"ordinal": 0, "type": "session_meta", "timestamp": p1_dt.isoformat(), "payload": {"id": sid}},
+                _msg(1, "user", "Explain paired prompt layout", p1_dt.isoformat()),
+                _msg(2, "assistant", "Intermediate commentary A1", p1_dt.isoformat()),
+                {"ordinal": 3, "type": "response_item", "timestamp": p1_dt.isoformat(), "payload": {"type": "function_call", "name": "exec_command"}},
+                _msg(4, "assistant", reply_body, r1_dt.isoformat()),
+            ],
+        )
+        pane = make_pane(
+            agent="codex",
+            session_id=sid,
+            title="Layout check",
+            active_path=str(path),
+            storage_root=str(chome),
+            activity="idle",
+        )
+        with (
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[pane]),
+            mock.patch.object(mod, "discover_agent_files") as disc_spy,
+            mock.patch.object(mod, "_tmux_display_message"),
+        ):
+            res, code = mod.open_pane_session(
+                target="%329",
+                mode="last",
+                output_dir=self.out_dir,
+                open_viewer=False,
+                display=False,
+                home=self.home,
+                environment=self._base_env(),
+                now=self.now,
+            )
+        self.assertEqual(code, 0)
+        self.assertEqual(disc_spy.call_count, 0)
+        self.assertFalse(res["running"])
+        self.assertEqual(res["turns"], 1)
+        md = Path(res["path"]).read_text(encoding="utf-8")
+        expected_tail = (
+            "\n\n<details open>\n"
+            "<summary>Prompt · 16:40</summary>\n\n"
+            "Explain paired prompt layout\n\n"
+            "</details>\n\n"
+            "---\n\n"
+            f"{reply_body}\n"
+        )
+        self.assertTrue(md.endswith(expected_tail), md)
+        self.assertNotIn("Intermediate commentary A1", md)
+
+        # 2. Exact collapse boundary: 12 lines & 800 chars stay expanded; 13 lines or 801 chars collapse
+        p_12 = "\n".join(f"line {i}" for i in range(1, 13))
+        p_13 = "\n".join(f"line {i}" for i in range(1, 14))
+        p_800 = "a" * 800
+        p_801 = "a" * 801
+        for label, prompt, expect_open, expect_summary in (
+            ("12L", p_12, True, "<summary>Prompt · 16:40</summary>"),
+            ("13L", p_13, False, "<summary>Prompt · 16:40 · 13 lines</summary>"),
+            ("800c", p_800, True, "<summary>Prompt · 16:40</summary>"),
+            ("801c", p_801, False, "<summary>Prompt · 16:40 · 1 line</summary>"),
+        ):
+            write_jsonl(
+                path,
+                [
+                    {"ordinal": 0, "type": "session_meta", "timestamp": p1_dt.isoformat(), "payload": {"id": sid}},
+                    _msg(1, "user", prompt, p1_dt.isoformat()),
+                    _msg(2, "assistant", "Done.", r1_dt.isoformat()),
+                ],
+            )
+            r_b, c_b = self._run_open(pane, mode="last")
+            self.assertEqual(c_b, 0, label)
+            b_md = Path(r_b["path"]).read_text(encoding="utf-8")
+            self.assertIn("<details open>\n" if expect_open else "<details>\n", b_md, label)
+            self.assertIn(expect_summary, b_md, label)
+
+        # 3. Cross-day timestamp uses YYYY-MM-DD HH:MM; missing prompt timestamp omits timestamp
+        prev_day = dt.datetime(2026, 12, 10, 23, 55, tzinfo=local_tz)
+        write_jsonl(
+            path,
+            [
+                {"ordinal": 0, "type": "session_meta", "timestamp": prev_day.isoformat(), "payload": {"id": sid}},
+                _msg(1, "user", "Yesterday question", prev_day.isoformat()),
+                _msg(2, "assistant", "Today answer", r1_dt.isoformat()),
+            ],
+        )
+        r_xd, c_xd = self._run_open(pane, mode="last")
+        self.assertEqual(c_xd, 0)
+        self.assertIn("<summary>Prompt · 2026-12-10 23:55</summary>", Path(r_xd["path"]).read_text(encoding="utf-8"))
+
+        write_jsonl(
+            path,
+            [
+                {"ordinal": 0, "type": "session_meta", "payload": {"id": sid}},
+                _msg(1, "user", "Untimestamped question", None),
+                _msg(2, "assistant", "Untimestamped answer", None),
+            ],
+        )
+        r_nt, c_nt = self._run_open(pane, mode="last")
+        self.assertEqual(c_nt, 0)
+        self.assertIn("<summary>Prompt</summary>", Path(r_nt["path"]).read_text(encoding="utf-8"))
+
+        # 4. In-progress turn P1 -> R1 -> P2: keeps P1 paired with R1, running=True, and stable --pin hash
+        pane_busy = make_pane(
+            agent="codex",
+            session_id=sid,
+            title="Layout check",
+            active_path=str(path),
+            storage_root=str(chome),
+            activity="busy",
+        )
+        base_rows = [
+            {"ordinal": 0, "type": "session_meta", "timestamp": p1_dt.isoformat(), "payload": {"id": sid}},
+            _msg(1, "user", "PROMPT_ONE", p1_dt.isoformat()),
+            _msg(2, "assistant", "REPLY_ONE", r1_dt.isoformat()),
+        ]
+        write_jsonl(path, base_rows)
+        with (
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[pane_busy]),
+            mock.patch.object(mod, "_tmux_display_message"),
+        ):
+            pin1, cp1 = mod.open_pane_session(
+                target="%329", mode="last", pinned=True, output_dir=self.out_dir,
+                open_viewer=False, display=False, home=self.home, environment=self._base_env(), now=self.now,
+            )
+        write_jsonl(path, [*base_rows, _msg(3, "user", "PROMPT_TWO_PENDING", p2_dt.isoformat())])
+        with (
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[pane_busy]),
+            mock.patch.object(mod, "_tmux_display_message"),
+        ):
+            pin2, cp2 = mod.open_pane_session(
+                target="%329", mode="last", pinned=True, output_dir=self.out_dir,
+                open_viewer=False, display=False, home=self.home, environment=self._base_env(), now=self.now,
+            )
+        self.assertEqual((cp1, cp2), (0, 0))
+        self.assertEqual(pin1["path"], pin2["path"])
+        pin_md = Path(pin2["path"]).read_text(encoding="utf-8")
+        self.assertIn("PROMPT_ONE", pin_md)
+        self.assertIn("REPLY_ONE", pin_md)
+        self.assertNotIn("PROMPT_TWO_PENDING", pin_md)
+        self.assertTrue(pin2["running"])
+        # Even with idle pane activity, trailing P2 sets running=True while still pairing P1 with R1
+        r_idle, c_idle = self._run_open(pane, mode="last")
+        self.assertEqual(c_idle, 0)
+        self.assertTrue(r_idle["running"])
+        idle_md = Path(r_idle["path"]).read_text(encoding="utf-8")
+        self.assertIn("PROMPT_ONE", idle_md)
+        self.assertNotIn("PROMPT_TWO_PENDING", idle_md)
+
+        # 5. Consecutive user messages P1a -> P1b -> R1: only P1b is shown
+        write_jsonl(
+            path,
+            [
+                {"ordinal": 0, "type": "session_meta", "timestamp": p1_dt.isoformat(), "payload": {"id": sid}},
+                _msg(1, "user", "FIRST_UNANSWERED", p1_dt.isoformat()),
+                _msg(2, "user", "SECOND_LATEST", p2_dt.isoformat()),
+                _msg(3, "assistant", "REPLY_TO_SECOND", r1_dt.isoformat()),
+            ],
+        )
+        r_con, c_con = self._run_open(pane, mode="last")
+        self.assertEqual(c_con, 0)
+        con_md = Path(r_con["path"]).read_text(encoding="utf-8")
+        self.assertIn("SECOND_LATEST", con_md)
+        self.assertNotIn("FIRST_UNANSWERED", con_md)
+
+        # 6. Assistant-only session keeps exact legacy layout (no <details>, no ---)
+        write_jsonl(
+            path,
+            [
+                {"ordinal": 0, "type": "session_meta", "timestamp": r1_dt.isoformat(), "payload": {"id": sid}},
+                _msg(1, "assistant", "ONLY_ASSISTANT_BODY", r1_dt.isoformat()),
+            ],
+        )
+        r_ao, c_ao = self._run_open(pane, mode="last")
+        self.assertEqual(c_ao, 0)
+        ao_md = Path(r_ao["path"]).read_text(encoding="utf-8")
+        self.assertNotIn("<details", ao_md)
+        self.assertNotIn("\n---\n", ao_md)
+        self.assertTrue(ao_md.endswith("\n\nONLY_ASSISTANT_BODY\n"))
+        self.assertEqual(ao_md.count("\n\n"), 1)
+
+    def test_last_mode_codex_cross_segment_budget_and_fast_path_parity(self) -> None:
+        sid = "34343434-1111-4343-8343-343434343434"
+        rid1 = "34343434-2222-4343-8343-343434343431"
+        rid2 = "34343434-3333-4343-8343-343434343432"
+        chome = self.home / ".codex"
+        seg1 = chome / "sessions/2026/12/14" / f"rollout-2026-12-14T10-00-00-{sid}_{rid1}.jsonl"
+        seg2 = chome / "sessions/2026/12/14" / f"rollout-2026-12-14T10-05-00-{sid}_{rid2}.jsonl"
+
+        # 1. Cross-segment rollover: P1 in seg1, R1 in seg2 -> fallback finds P1 from seg1
+        write_jsonl(
+            seg1,
+            [
+                {"ordinal": 0, "type": "session_meta", "timestamp": "2026-12-14T02:00:00Z", "payload": {"id": sid, "rollout_id": rid1}},
+                {"ordinal": 1, "type": "response_item", "timestamp": "2026-12-14T02:00:01Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "SEG1_PAIRED_PROMPT"}]}},
+            ],
+        )
+        write_jsonl(
+            seg2,
+            [
+                {
+                    "ordinal": 2,
+                    "type": "session_meta",
+                    "timestamp": "2026-12-14T02:05:00Z",
+                    "payload": {
+                        "id": sid,
+                        "rollout_id": rid2,
+                        "history_base": {"rollout_id": rid1, "end_ordinal_exclusive": 2},
+                    },
+                },
+                {"ordinal": 3, "type": "response_item", "timestamp": "2026-12-14T02:05:02Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "SEG2_REPLY"}]}},
+            ],
+        )
+        pane = make_pane(agent="codex", session_id=sid, active_path=str(seg2), storage_root=str(chome))
+        res_x, code_x = self._run_open(pane, mode="last")
+        self.assertEqual(code_x, 0)
+        self.assertFalse(res_x["running"])
+        x_md = Path(res_x["path"]).read_text(encoding="utf-8")
+        self.assertIn("SEG1_PAIRED_PROMPT", x_md)
+        self.assertIn("SEG2_REPLY", x_md)
+
+        # 2. Fast-path budget exceeded between R1 (fits) and P1 (beyond budget) -> falls back & finds P1
+        sid_b = "35353535-1111-4353-8353-353535353535"
+        bpath = chome / "sessions/2026/12/14" / f"rollout-2026-12-14T11-00-00-{sid_b}.jsonl"
+        write_jsonl(
+            bpath,
+            [
+                {"ordinal": 0, "type": "session_meta", "timestamp": "2026-12-14T03:00:00Z", "payload": {"id": sid_b}},
+                {"ordinal": 1, "type": "response_item", "timestamp": "2026-12-14T03:00:01Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "DISTANT_PROMPT_P1"}]}},
+                {"ordinal": 2, "type": "response_item", "timestamp": "2026-12-14T03:00:02Z", "payload": {"type": "function_call", "name": "exec_command", "call_id": "c1"}},
+                {"ordinal": 3, "type": "response_item", "timestamp": "2026-12-14T03:00:03Z", "payload": {"type": "function_call_output", "call_id": "c1", "output": "Z" * 10000}},
+                {"ordinal": 4, "type": "response_item", "timestamp": "2026-12-14T03:00:04Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "FINAL_REPLY_R1"}]}},
+            ],
+        )
+        pane_b = make_pane(agent="codex", session_id=sid_b, active_path=str(bpath), storage_root=str(chome))
+        orig_scan = mod._scan_last_assistant_backward
+        seen_returns: list[object] = []
+
+        def _tiny_scan(agent, path, **kwargs):
+            kwargs["max_scan_bytes"] = 512
+            kwargs["chunk_bytes"] = 256
+            out = orig_scan(agent, path, **kwargs)
+            seen_returns.append(out)
+            return out
+
+        with (
+            mock.patch.object(mod, "_scan_last_assistant_backward", side_effect=_tiny_scan),
+            mock.patch.object(live_sessions, "list_live_panes", return_value=[pane_b]),
+            mock.patch.object(mod, "_tmux_display_message"),
+        ):
+            res_b, code_b = mod.open_pane_session(
+                target="%329", mode="last", output_dir=self.out_dir,
+                open_viewer=False, display=False, home=self.home, environment=self._base_env(), now=self.now,
+            )
+        self.assertEqual(code_b, 0)
+        self.assertEqual(seen_returns, [None])
+        self.assertFalse(res_b["running"])
+        b_md = Path(res_b["path"]).read_text(encoding="utf-8")
+        self.assertIn("DISTANT_PROMPT_P1", b_md)
+        self.assertIn("FINAL_REPLY_R1", b_md)
+
+        # 3. Byte-identical parity between fast path and full-parse fallback for Codex & MCode
+        #    (and trailing filtered noise after R1 must NOT flip running=True)
+        sid_p = "36363636-1111-4363-8363-363636363636"
+        ppath = chome / "sessions/2026/12/14" / f"rollout-2026-12-14T12-00-00-{sid_p}.jsonl"
+        write_jsonl(
+            ppath,
+            [
+                {"ordinal": 0, "type": "session_meta", "timestamp": "2026-12-14T04:00:00Z", "payload": {"id": sid_p}},
+                {
+                    "ordinal": 1,
+                    "type": "response_item",
+                    "timestamp": "2026-12-14T04:00:01Z",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": '<image name=[Image #1] path="/tmp/x.png">\n'},
+                            {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+                            {"type": "input_text", "text": "</image>"},
+                            {"type": "input_text", "text": "[Image #1] Check this"},
+                        ],
+                    },
+                },
+                {"ordinal": 2, "type": "response_item", "timestamp": "2026-12-14T04:00:02Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<skill>\n<name>demo</name>\n</skill>"}]}},
+                {"ordinal": 3, "type": "response_item", "timestamp": "2026-12-14T04:00:03Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "PARITY_REPLY"}]}},
+                {"ordinal": 4, "type": "response_item", "timestamp": "2026-12-14T04:00:04Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": '<hook_prompt hook_run_id="stop:1">noop</hook_prompt>'}]}},
+            ],
+        )
+        pane_p = make_pane(agent="codex", session_id=sid_p, active_path=str(ppath), storage_root=str(chome))
+        r_fast, cf = self._run_open(pane_p, mode="last")
+        fast_bytes = Path(r_fast["path"]).read_bytes()
+        with mock.patch.object(mod, "_scan_last_assistant_backward", return_value=None):
+            r_slow, cs = self._run_open(pane_p, mode="last")
+        slow_bytes = Path(r_slow["path"]).read_bytes()
+        self.assertEqual((cf, cs), (0, 0))
+        self.assertFalse(r_fast["running"])
+        self.assertFalse(r_slow["running"])
+        self.assertEqual(fast_bytes, slow_bytes)
+        self.assertIn("[Image #1] Check this", fast_bytes.decode("utf-8"))
+        self.assertNotIn("/tmp/x.png", fast_bytes.decode("utf-8"))
+        self.assertNotIn("<skill>", fast_bytes.decode("utf-8"))
+
+        # 4. Cross-segment Codex rewind where seg2 truncates seg1 and holds replacement prompt P2
+        #    -> still pairs P1 with KEPT_R1 (not retracted prompt, not pending P2)
+        seg1_r = chome / "sessions/2026/12/14" / f"rollout-2026-12-14T13-00-00-{sid}_{rid1}.jsonl"
+        seg2_r = chome / "sessions/2026/12/14" / f"rollout-2026-12-14T13-05-00-{sid}_{rid2}.jsonl"
+        seg1.unlink()
+        seg2.unlink()
+        write_jsonl(
+            seg1_r,
+            [
+                {"ordinal": 0, "type": "session_meta", "timestamp": "2026-12-14T05:00:00Z", "payload": {"id": sid, "rollout_id": rid1}},
+                {"ordinal": 1, "type": "response_item", "timestamp": "2026-12-14T05:00:01Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "KEPT_P1"}]}},
+                {"ordinal": 2, "type": "response_item", "timestamp": "2026-12-14T05:00:02Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "KEPT_R1"}]}},
+                {"ordinal": 3, "type": "response_item", "timestamp": "2026-12-14T05:00:03Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "RETRACTED_P2"}]}},
+                {"ordinal": 4, "type": "response_item", "timestamp": "2026-12-14T05:00:04Z", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "RETRACTED_R2"}]}},
+            ],
+        )
+        write_jsonl(
+            seg2_r,
+            [
+                {
+                    "ordinal": 3,
+                    "type": "session_meta",
+                    "timestamp": "2026-12-14T05:05:00Z",
+                    "payload": {
+                        "id": sid,
+                        "rollout_id": rid2,
+                        "history_base": {"rollout_id": rid1, "end_ordinal_exclusive": 3},
+                    },
+                },
+                {"ordinal": 4, "type": "response_item", "timestamp": "2026-12-14T05:05:01Z", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "PENDING_P3"}]}},
+            ],
+        )
+        pane_rw = make_pane(agent="codex", session_id=sid, active_path=str(seg2_r), storage_root=str(chome))
+        r_rw, c_rw = self._run_open(pane_rw, mode="last")
+        self.assertEqual(c_rw, 0)
+        self.assertTrue(r_rw["running"])
+        rw_md = Path(r_rw["path"]).read_text(encoding="utf-8")
+        self.assertIn("KEPT_P1", rw_md)
+        self.assertIn("KEPT_R1", rw_md)
+        self.assertNotIn("RETRACTED_P2", rw_md)
+        self.assertNotIn("RETRACTED_R2", rw_md)
+        self.assertNotIn("PENDING_P3", rw_md)
+
+    def test_last_mode_reader_prompt_filtering_cleaning_and_media_boundaries(self) -> None:
+        # 1. Claude: skip noise/sidechain/compact/non-human; normalize <command-message>; empty human boundary
+        cl_sid = "41414141-1111-4414-8414-414141414141"
+        cl_path = self.home / ".claude/projects/-tmp-proj" / f"{cl_sid}.jsonl"
+        write_jsonl(
+            cl_path,
+            [
+                {"type": "user", "uuid": "u0", "parentUuid": None, "timestamp": "2026-12-15T01:00:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "OLD_TURN_PROMPT"}},
+                {"type": "assistant", "uuid": "a0", "parentUuid": "u0", "timestamp": "2026-12-15T01:00:01Z", "message": {"id": "m0", "role": "assistant", "content": [{"type": "text", "text": "OLD_REPLY"}]}},
+                {"type": "user", "uuid": "u1", "parentUuid": "a0", "timestamp": "2026-12-15T01:01:00Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>PR 42</command-args>"}},
+                {"type": "user", "uuid": "u2", "parentUuid": "u1", "timestamp": "2026-12-15T01:01:01Z", "origin": {"kind": "task-notification"}, "message": {"role": "user", "content": "<task-notification><summary>bg done</summary></task-notification>"}},
+                {"type": "user", "uuid": "u3", "parentUuid": "u2", "timestamp": "2026-12-15T01:01:02Z", "message": {"role": "user", "content": "<command-name>/effort</command-name>"}},
+                {"type": "user", "uuid": "u4", "parentUuid": "u3", "timestamp": "2026-12-15T01:01:03Z", "message": {"role": "user", "content": "<local-command-stdout>Set effort</local-command-stdout>"}},
+                {"type": "user", "uuid": "u5", "parentUuid": "u4", "timestamp": "2026-12-15T01:01:04Z", "message": {"role": "user", "content": "<local-command-caveat>caveat</local-command-caveat>"}},
+                {"type": "user", "uuid": "u6", "parentUuid": "u5", "timestamp": "2026-12-15T01:01:05Z", "message": {"role": "user", "content": [{"type": "text", "text": "  [Request interrupted by user]  "}]}},
+                {"type": "user", "uuid": "u6b", "parentUuid": "u6", "timestamp": "2026-12-15T01:01:05Z", "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]}},
+                {"type": "user", "uuid": "u7", "parentUuid": "u6b", "isSidechain": True, "timestamp": "2026-12-15T01:01:06Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "SIDECHAIN_NOISE"}},
+                {"type": "user", "uuid": "u8", "parentUuid": "u7", "isCompactSummary": True, "timestamp": "2026-12-15T01:01:07Z", "origin": {"kind": "human"}, "message": {"role": "user", "content": "COMPACT_SUMMARY_NOISE"}},
+                {"type": "assistant", "uuid": "a1", "parentUuid": "u8", "timestamp": "2026-12-15T01:01:10Z", "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "CLAUDE_CMD_REPLY"}]}},
+            ],
+        )
+        cl_pane = make_pane(agent="claude", current_command="claude", session_id=cl_sid, active_path=str(cl_path))
+        r_cl, c_cl = self._run_open(cl_pane, mode="last")
+        self.assertEqual(c_cl, 0)
+        cl_md = Path(r_cl["path"]).read_text(encoding="utf-8")
+        self.assertIn("\n\n/review PR 42\n\n</details>", cl_md)
+        for bad in ("task-notification", "bg done", "/effort", "Set effort", "caveat", "Request interrupted", "SIDECHAIN_NOISE", "COMPACT_SUMMARY_NOISE", "OLD_TURN_PROMPT"):
+            self.assertNotIn(bad, cl_md)
+
+        # Claude <command-message> without <command-args> normalizes to /cmd; empty <command-name> stays raw
+        write_jsonl(
+            cl_path,
+            [
+                {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": "<command-message>pstack:bro</command-message>\n<command-name>/pstack:bro</command-name>"}},
+                {"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": "NO_ARGS_OK"}},
+            ],
+        )
+        self.assertIn("\n\n/pstack:bro\n\n</details>", Path(self._run_open(cl_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
+
+        raw_cmd = "<command-message>foo</command-message><command-name></command-name><command-args>bar</command-args>"
+        write_jsonl(
+            cl_path,
+            [
+                {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": raw_cmd}},
+                {"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": "RAW_OK"}},
+            ],
+        )
+        r_raw, _ = self._run_open(cl_pane, mode="last")
+        self.assertIn(raw_cmd, Path(r_raw["path"]).read_text(encoding="utf-8"))
+
+        # Claude genuine empty human turn blocks leaking earlier P1 into R2 and stays invisible in --mode session
+        write_jsonl(
+            cl_path,
+            [
+                {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": "EARLIER_TURN_P1"}},
+                {"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": "R1"}},
+                {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": ""}},
+                {"type": "assistant", "message": {"id": "m2", "role": "assistant", "content": "R2_AFTER_EMPTY"}},
+            ],
+        )
+        r_emp, _ = self._run_open(cl_pane, mode="last")
+        emp_md = Path(r_emp["path"]).read_text(encoding="utf-8")
+        self.assertNotIn("EARLIER_TURN_P1", emp_md)
+        self.assertNotIn("<details", emp_md)
+        self.assertNotIn("None", emp_md)
+        self.assertTrue(emp_md.endswith("\n\nR2_AFTER_EMPTY\n"))
+        r_emp_s, _ = self._run_open(cl_pane, mode="session")
+        self.assertEqual(r_emp_s["turns"], 1)
+        emp_s_md = Path(r_emp_s["path"]).read_text(encoding="utf-8")
+        self.assertNotIn("user_boundary", emp_s_md)
+        self.assertNotIn("None", emp_s_md)
+
+        # Claude image-only & document attachment-only placeholders
+        write_jsonl(
+            cl_path,
+            [
+                {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": [{"type": "image", "source": {"type": "base64"}}]}},
+                {"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": "SAW_IMG"}},
+            ],
+        )
+        self.assertIn("\n\n*(image)*\n\n</details>", Path(self._run_open(cl_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
+        write_jsonl(
+            cl_path,
+            [
+                {"type": "user", "origin": {"kind": "human"}, "message": {"role": "user", "content": [{"type": "image"}, {"type": "document"}]}},
+                {"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": "SAW_DOC"}},
+            ],
+        )
+        self.assertIn("\n\n*(attachment)*\n\n</details>", Path(self._run_open(cl_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
+
+        # 2. Codex: skip <skill>/<codex_internal_context>/<hook_prompt>; keep <send_user_message_question_reply>;
+        #    strip <image> wrapper only when media block present; emit *(image)* when media-only
+        cx_sid = "42424242-1111-4424-8424-424242424242"
+        chome = self.home / ".codex"
+        cx_path = chome / "sessions/2026/12/15" / f"rollout-2026-12-15T01-00-00-{cx_sid}.jsonl"
+        q_reply = "<send_user_message_question_reply>\nYes, proceed.\n</send_user_message_question_reply>"
+        write_jsonl(
+            cx_path,
+            [
+                {"ordinal": 0, "type": "session_meta", "payload": {"id": cx_sid}},
+                {"ordinal": 1, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": q_reply}]}},
+                {"ordinal": 2, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<skill>\n<name>s</name>\n</skill>"}]}},
+                {"ordinal": 3, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": '<codex_internal_context source="goal">g</codex_internal_context>'}]}},
+                {"ordinal": 4, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": '<hook_prompt hook_run_id="stop:1">h</hook_prompt>'}]}},
+                {"ordinal": 5, "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "CX_OK"}]}},
+            ],
+        )
+        cx_pane = make_pane(agent="codex", session_id=cx_sid, active_path=str(cx_path), storage_root=str(chome))
+        cx_md = Path(self._run_open(cx_pane, mode="last")[0]["path"]).read_text(encoding="utf-8")
+        self.assertIn(q_reply, cx_md)
+        self.assertNotIn("<skill>", cx_md)
+        self.assertNotIn("codex_internal_context", cx_md)
+        self.assertNotIn("hook_prompt", cx_md)
+
+        # Codex plain prose containing <image> without input_image is preserved
+        write_jsonl(
+            cx_path,
+            [
+                {"ordinal": 0, "type": "session_meta", "payload": {"id": cx_sid}},
+                {"ordinal": 1, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<image>"}, {"type": "input_text", "text": "literal tag"}]}},
+                {"ordinal": 2, "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "CX_PROSE"}]}},
+            ],
+        )
+        self.assertIn("<image>\nliteral tag", Path(self._run_open(cx_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
+
+        # Codex image-only after stripping wrapper emits *(image)*
+        write_jsonl(
+            cx_path,
+            [
+                {"ordinal": 0, "type": "session_meta", "payload": {"id": cx_sid}},
+                {"ordinal": 1, "type": "response_item", "payload": {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": '<image name=[Image #1] path="/tmp/a.png">\n'},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AA"},
+                    {"type": "input_text", "text": "</image>"},
+                ]}},
+                {"ordinal": 2, "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "CX_IMG"}]}},
+            ],
+        )
+        self.assertIn("\n\n*(image)*\n\n</details>", Path(self._run_open(cx_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
+
+        # 3. Kimi: strip inline <system>...</system> without dropping user text; image-only emits *(image)* & dedups
+        km_sid = "session_43434343-1111-4434-8434-434343434343"
+        km_path = self.home / ".kimi-code/sessions/wd" / km_sid / "agents/main/wire.jsonl"
+        write_jsonl(
+            km_path,
+            [
+                {"type": "turn.prompt", "origin": {"kind": "user"}, "input": [
+                    {"type": "text", "text": "before"},
+                    {"type": "text", "text": "<system>Image compressed to fit model limits</system>"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}},
+                    {"type": "text", "text": "after"},
+                ]},
+                {"type": "context.append_message", "message": {"role": "user", "origin": {"kind": "user"}, "content": [
+                    {"type": "text", "text": "<system>Image compressed</system>"},
+                    {"type": "text", "text": "before\nafter"},
+                ]}},
+                {"type": "context.append_message", "message": {"role": "assistant", "content": "KM_OK"}},
+            ],
+        )
+        km_pane = make_pane(agent="kimi", current_command="kimi", session_id=km_sid, active_path=str(km_path))
+        km_md = Path(self._run_open(km_pane, mode="last")[0]["path"]).read_text(encoding="utf-8")
+        self.assertIn("before\nafter", km_md)
+        self.assertNotIn("Image compressed", km_md)
+        self.assertEqual(self._run_open(km_pane, mode="session")[0]["turns"], 1)
+
+        write_jsonl(
+            km_path,
+            [
+                {"type": "turn.prompt", "origin": {"kind": "user"}, "input": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}]},
+                {"type": "context.append_message", "message": {"role": "user", "origin": {"kind": "user"}, "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}]}},
+                {"type": "context.append_message", "message": {"role": "user", "origin": {"kind": "skill_activation"}, "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,BB"}}]}},
+                {"type": "context.append_message", "message": {"role": "assistant", "content": "KM_IMG"}},
+            ],
+        )
+        self.assertIn("\n\n*(image)*\n\n</details>", Path(self._run_open(km_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
+        km_s, _ = self._run_open(km_pane, mode="session")
+        self.assertEqual(km_s["turns"], 1)
+        self.assertEqual(Path(km_s["path"]).read_text(encoding="utf-8").count("*(image)*"), 1)
+
+        # 4. Pi: leading <skill name="foo">...</skill> normalized; mid-message <skill> untouched
+        pi_sid = "44444444-1111-4444-8444-444444444441"
+        pi_path = self.home / ".pi/agent/sessions" / f"2026-12-15_{pi_sid}.jsonl"
+        pi_pane = make_pane(agent="pi", current_command="pi", session_id=pi_sid, active_path=str(pi_path))
+        for raw_u, expected_u in (
+            ('<skill name="foo" location="/p/SKILL.md">\nbody\n</skill>\n\nfix the bug', "/foo\n\nfix the bug"),
+            ('<skill data-name="wrong" name=\'real\' location="/p/SKILL.md">\nbody\n</skill>', "/real"),
+            ('<skill data-name="only" location="/p/SKILL.md">\nbody\n</skill>\n\nkeep tail', "keep tail"),
+            ('<skill name="foo" location="/p/SKILL.md">\nbody\n</skill>', "/foo"),
+            ('<skill location="/p/SKILL.md">\nbody\n</skill>\n\nonly trailing', "only trailing"),
+            ('Check <skill name="foo">inline</skill> tag', 'Check <skill name="foo">inline</skill> tag'),
+        ):
+            write_jsonl(
+                pi_path,
+                [
+                    {"type": "session", "version": 3, "id": pi_sid},
+                    {"type": "message", "id": "u1", "parentId": None, "message": {"role": "user", "content": [{"type": "text", "text": raw_u}]}},
+                    {"type": "message", "id": "a1", "parentId": "u1", "message": {"role": "assistant", "content": [{"type": "text", "text": "PI_OK"}]}},
+                ],
+            )
+            p_md = Path(self._run_open(pi_pane, mode="last")[0]["path"]).read_text(encoding="utf-8")
+            self.assertIn(f"\n\n{expected_u}\n\n</details>", p_md, raw_u)
+
+        # 5. Antigravity: reject non-USER_EXPLICIT, accept omitted source, media-only blocks P1 -> R2 leak
+        ag_sid = "45454545-1111-4454-8454-454545454545"
+        ag_path = self._agy_transcript_path(ag_sid)
+        ag_pane = make_pane(agent="antigravity", current_command="agy", session_id=ag_sid, active_path=str(ag_path))
+        write_jsonl(
+            ag_path,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>AG_P1</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "AG_R1"},
+                {"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST></USER_REQUEST>", "media": [{"mime_type": "image/png", "uri": "file:///a.png"}]},
+                {"step_index": 3, "type": "USER_INPUT", "source": "SYSTEM", "content": "<USER_REQUEST>SYNTH_AG_NOISE</USER_REQUEST>"},
+                {"step_index": 4, "type": "PLANNER_RESPONSE", "content": "AG_R2"},
+            ],
+        )
+        ag_md = Path(self._run_open(ag_pane, mode="last")[0]["path"]).read_text(encoding="utf-8")
+        self.assertIn("\n\n*(image)*\n\n</details>", ag_md)
+        self.assertNotIn("AG_P1", ag_md)
+        self.assertNotIn("SYNTH_AG_NOISE", ag_md)
+
+        write_jsonl(
+            ag_path,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "content": "<USER_REQUEST></USER_REQUEST>", "media": [{"mime_type": "application/pdf", "uri": "file:///a.pdf"}]},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "AG_PDF"},
+            ],
+        )
+        self.assertIn("\n\n*(attachment)*\n\n</details>", Path(self._run_open(ag_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
+
+        # 6. Grok: skip _meta.hostTurn; image-only emits *(image)* without duplicating & blocks P1 -> R2 leak
+        gr_sid = "46464646-1111-4464-8464-464646464646"
+        gr_path = self.home / ".grok/sessions/ws" / gr_sid / "updates.jsonl"
+        gr_pane = make_pane(agent="grok", current_command="grok", session_id=gr_sid, active_path=str(gr_path))
+        write_jsonl(
+            gr_path,
+            [
+                {"params": {"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "GR_P1"}}}},
+                {"params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "GR_R1"}}}},
+                {"params": {"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "image", "mimeType": "image/png", "data": "AA"}}}},
+                {"params": {"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "image", "mimeType": "image/png", "data": "BB"}}}},
+                {"params": {"update": {"sessionUpdate": "user_message_chunk", "_meta": {"hostTurn": True}, "content": {"type": "text", "text": "HOST_INJECTED"}}}},
+                {"params": {"update": {"sessionUpdate": "user_message_chunk", "_meta": {"hideFromScrollback": True}, "content": {"type": "text", "text": "<monitor-event>hidden</monitor-event>"}}}},
+                {"params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "GR_R2"}}}},
+            ],
+        )
+        gr_md = Path(self._run_open(gr_pane, mode="last")[0]["path"]).read_text(encoding="utf-8")
+        self.assertIn("\n\n*(image)*\n\n</details>", gr_md)
+        self.assertNotIn("GR_P1", gr_md)
+        self.assertNotIn("HOST_INJECTED", gr_md)
+        self.assertNotIn("monitor-event", gr_md)
+
+        # Grok image chunk followed by text chunk keeps text without *(image)* prefix
+        write_jsonl(
+            gr_path,
+            [
+                {"params": {"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "image", "mimeType": "image/png", "data": "AA"}}}},
+                {"params": {"update": {"sessionUpdate": "user_message_chunk", "content": {"type": "text", "text": "Describe this"}}}},
+                {"params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "GR_R3"}}}},
+            ],
+        )
+        gr_md2 = Path(self._run_open(gr_pane, mode="last")[0]["path"]).read_text(encoding="utf-8")
+        self.assertIn("\n\nDescribe this\n\n</details>", gr_md2)
+
+        # 7. MCode: zero-length text-only canonicalTextRange (PTC preamble) does NOT block P1;
+        #    actual non-text media block emits *(image)* / *(attachment)*
+        mc_sid = "mvs_47474747474747474747474747474747"
+        mc_root = self.home / "mc-root"
+        mc_dir = mc_root / "v2/sessions/2026/12/15/10-00-00-session_mc"
+        mc_path = mc_dir / "messages.jsonl"
+        mc_dir.mkdir(parents=True, exist_ok=True)
+        (mc_dir / "manifest.json").write_text(json.dumps({"sessionId": mc_sid}), encoding="utf-8")
+        ptc = "PTC is enabled for this turn. Use run_code."
+        ptc_len = len(ptc.encode("utf-16-le")) // 2
+        write_jsonl(
+            mc_path,
+            [
+                {"message_id": "m1", "message": {"role": "user", "timestamp": 1796977500000, "content": [{"type": "text", "text": "MC_REAL_P1"}]}},
+                {"message_id": "m2", "message": {"role": "user", "timestamp": 1796977501000, "canonicalTextRange": {"startOffset": ptc_len, "endOffset": ptc_len}, "content": [{"type": "text", "text": ptc}]}},
+                {"message_id": "m3", "message": {"role": "assistant", "timestamp": 1796977502000, "content": [{"type": "text", "text": "MC_R1"}]}},
+            ],
+        )
+        mc_pane = make_pane(agent="mcode", current_command="mcode", session_id=mc_sid, active_path=str(mc_path), storage_root=str(mc_root))
+        mc_fast = Path(self._run_open(mc_pane, mode="last")[0]["path"]).read_text(encoding="utf-8")
+        with mock.patch.object(mod, "_scan_last_assistant_backward", return_value=None):
+            mc_slow = Path(self._run_open(mc_pane, mode="last")[0]["path"]).read_text(encoding="utf-8")
+        self.assertEqual(mc_fast, mc_slow)
+        self.assertIn("MC_REAL_P1", mc_fast)
+        self.assertNotIn("*(attachment)*", mc_fast)
+
+        write_jsonl(
+            mc_path,
+            [
+                {"message_id": "m1", "message": {"role": "user", "timestamp": 1796977500000, "content": [{"type": "input_image"}]}},
+                {"message_id": "m2", "message": {"role": "assistant", "timestamp": 1796977501000, "content": [{"type": "text", "text": "MC_IMG"}]}},
+            ],
+        )
+        self.assertIn("\n\n*(image)*\n\n</details>", Path(self._run_open(mc_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
+
+        # 8. DSH (uncompressed): image-only emits *(image)* via fast path and matches fallback
+        dsh_sid = "48484848-1111-4484-8484-484848484848"
+        dsh_path = self.home / ".dsh/sessions/--tmp--" / dsh_sid / "session.jsonl"
+        write_jsonl(
+            dsh_path,
+            [
+                {"type": "session", "id": dsh_sid, "createdAt": 1796977500000},
+                {"type": "user/message", "time": 1796977501000, "data": {"source": {"kind": "user"}, "content": [{"type": "image"}]}},
+                {"type": "assistant/message", "time": 1796977502000, "data": {"message": {"role": "assistant", "content": [{"type": "text", "text": "DSH_IMG"}]}}},
+            ],
+        )
+        dsh_pane = make_pane(agent="dsh", current_command="dsh-tui", session_id=dsh_sid, active_path=str(dsh_path))
+        dsh_fast = Path(self._run_open(dsh_pane, mode="last")[0]["path"]).read_text(encoding="utf-8")
+        with mock.patch.object(mod, "_scan_last_assistant_backward", return_value=None):
+            dsh_slow = Path(self._run_open(dsh_pane, mode="last")[0]["path"]).read_text(encoding="utf-8")
+        self.assertEqual(dsh_fast, dsh_slow)
+        self.assertIn("\n\n*(image)*\n\n</details>", dsh_fast)
+
+    def test_last_mode_markdown_sanitization_and_rewind_prompt(self) -> None:
+        # 1. Unclosed 3-backtick, 4-backtick (with inner 3-backtick), and tilde fences;
+        #    <details>/</details> escaped outside fences and preserved verbatim inside fences
+        pane = make_pane(agent="codex", title="Sanitize")
+        prompt = (
+            "## User Heading\n"
+            "---\n"
+            "<details open>and</DETAILS> and <details\n"
+            "open>\n"
+            "```inline span</details>```\n"
+            "````md\n"
+            "```\n"
+            "<details></details>\n"
+            "unclosed 4-tick"
+        )
+        md = mod._render_last_reply_markdown(
+            pane,
+            "SAFE_REPLY",
+            ts="2026-12-15T10:00:00Z",
+            fallback_mtime=None,
+            running=False,
+            prompt_text=prompt,
+            prompt_ts="2026-12-15T09:59:00Z",
+        )
+        self.assertIn("&lt;details open>and&lt;/DETAILS> and &lt;details\nopen>", md)
+        self.assertIn("```inline span&lt;/details>```", md)
+        self.assertIn("````md\n```\n<details></details>\nunclosed 4-tick\n````\n\n</details>\n\n---\n\nSAFE_REPLY\n", md)
+
+        md3 = mod._render_last_reply_markdown(
+            pane, "R", ts="", fallback_mtime=None, running=False, prompt_text="```python\nx = 1"
+        )
+        self.assertIn("```python\nx = 1\n```\n\n</details>\n\n---\n\nR\n", md3)
+
+        mdt = mod._render_last_reply_markdown(
+            pane, "R", ts="", fallback_mtime=None, running=False, prompt_text="~~~sh\necho hi"
+        )
+        self.assertIn("~~~sh\necho hi\n~~~\n\n</details>\n\n---\n\nR\n", mdt)
+
+        # HTML block type-2 comment handling: single-line no stray -->, unclosed multiline closes -->,
+        # fence inside comment ignored, comment inside fence ignored, inline `<!--` ignored, trailing </details> escaped
+        md_c_one = mod._render_last_reply_markdown(
+            pane, "R", ts="", fallback_mtime=None, running=False, prompt_text="<!-- note -->\nkeep"
+        )
+        self.assertIn("<!-- note -->\nkeep\n\n</details>", md_c_one)
+        self.assertEqual(md_c_one.count("-->"), 1)
+
+        md_c_open = mod._render_last_reply_markdown(
+            pane, "R", ts="", fallback_mtime=None, running=False, prompt_text="intro\n   <!-- open comment\n```py\nx = 1"
+        )
+        self.assertIn("intro\n   <!-- open comment\n```py\nx = 1\n-->\n\n</details>\n\n---\n\nR\n", md_c_open)
+
+        md_c_in_fence = mod._render_last_reply_markdown(
+            pane, "R", ts="", fallback_mtime=None, running=False, prompt_text="```html\n<!-- inside fence\n```"
+        )
+        self.assertNotIn("-->", md_c_in_fence)
+
+        md_c_inline = mod._render_last_reply_markdown(
+            pane, "R", ts="", fallback_mtime=None, running=False, prompt_text="intro\n`<!--`\n    <!-- 4-space"
+        )
+        self.assertNotIn("-->", md_c_inline)
+
+        md_c_tail = mod._render_last_reply_markdown(
+            pane, "R", ts="", fallback_mtime=None, running=False, prompt_text="<!-- ok --></details>"
+        )
+        self.assertIn("<!-- ok -->&lt;/details>\n\n</details>", md_c_tail)
+
+        # 2. Claude rewind branch: effective prompt paired, abandoned branch prompt excluded
+        sid = "49494949-1111-4494-8494-494949494949"
+        cpath = self.home / ".claude/projects/-tmp-proj" / f"{sid}.jsonl"
+        write_jsonl(
+            cpath,
+            [
+                {"type": "user", "uuid": "u1", "parentUuid": None, "message": {"role": "user", "content": "ROOT_PROMPT"}},
+                {"type": "assistant", "uuid": "a1", "parentUuid": "u1", "message": {"id": "m1", "role": "assistant", "content": "ROOT_REPLY"}},
+                {"type": "user", "uuid": "u2_old", "parentUuid": "a1", "message": {"role": "user", "content": "ABANDONED_PROMPT"}},
+                {"type": "assistant", "uuid": "a2_old", "parentUuid": "u2_old", "message": {"id": "m2", "role": "assistant", "content": "ABANDONED_REPLY"}},
+                {"type": "user", "uuid": "u2_new", "parentUuid": "a1", "message": {"role": "user", "content": "EFFECTIVE_PROMPT"}},
+                {"type": "assistant", "uuid": "a2_new", "parentUuid": "u2_new", "message": {"id": "m3", "role": "assistant", "content": "EFFECTIVE_REPLY"}},
+            ],
+        )
+        cpane = make_pane(agent="claude", current_command="claude", session_id=sid, active_path=str(cpath))
+        c_md = Path(self._run_open(cpane, mode="last")[0]["path"]).read_text(encoding="utf-8")
+        self.assertIn("EFFECTIVE_PROMPT", c_md)
+        self.assertIn("EFFECTIVE_REPLY", c_md)
+        self.assertNotIn("ABANDONED_PROMPT", c_md)
+        self.assertNotIn("ABANDONED_REPLY", c_md)
+
+        # 3. AGY in-progress rewind: pairs KEPT_P1 with KEPT_R1, excludes superseded P2 & pending P3
+        ag_sid = "4a4a4a4a-1111-44a4-84a4-4a4a4a4a4a4a"
+        ag_path = self._agy_transcript_path(ag_sid)
+        write_jsonl(
+            ag_path,
+            [
+                {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>KEPT_AG_P1</USER_REQUEST>"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "KEPT_AG_R1"},
+                {"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>SUP_AG_P2</USER_REQUEST>"},
+                {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "SUP_AG_R2"},
+                {"step_index": 2, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "<USER_REQUEST>PENDING_AG_P3</USER_REQUEST>"},
+            ],
+        )
+        self._seed_agy_db(ag_sid, [(0, 14, 3), (1, 15, 3), (2, 14, 3)])
+        ag_pane = make_pane(agent="antigravity", current_command="agy", session_id=ag_sid, active_path=str(ag_path))
+        r_ag, c_ag = self._run_open(ag_pane, mode="last")
+        self.assertEqual(c_ag, 0)
+        self.assertTrue(r_ag["running"])
+        ag_md = Path(r_ag["path"]).read_text(encoding="utf-8")
+        self.assertIn("KEPT_AG_P1", ag_md)
+        self.assertIn("KEPT_AG_R1", ag_md)
+        self.assertNotIn("SUP_AG_P2", ag_md)
+        self.assertNotIn("PENDING_AG_P3", ag_md)
+
 
 if __name__ == "__main__":
     unittest.main()

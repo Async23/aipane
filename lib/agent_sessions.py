@@ -2886,6 +2886,377 @@ _READER_LIVE_SLOT_SET = frozenset(_READER_LIVE_SLOT_NAMES.values())
 _READER_PINS_SUBDIR = "pins"
 _READER_FILE_MODE = 0o644
 
+_READER_CLAUDE_NOISE_PREFIXES = (
+    "<task-notification>",
+    "<command-name>",
+    "<local-command-stdout>",
+    "<local-command-caveat>",
+)
+_READER_CLAUDE_INTERRUPTED_TEXTS = frozenset(
+    {
+        "[Request interrupted by user]",
+        "[Request interrupted by user for tool use]",
+    }
+)
+_READER_CLAUDE_COMMAND_MSG_RE = re.compile(
+    r"^\s*<command-message>\s*(.*?)\s*</command-message>\s*"
+    r"<command-name>\s*(.*?)\s*</command-name>\s*"
+    r"(?:<command-args>\s*(.*?)\s*</command-args>\s*)?$",
+    re.S,
+)
+_READER_CODEX_NOISE_PREFIXES = (
+    "<skill>",
+    "<codex_internal_context",
+    "<hook_prompt",
+)
+_READER_CODEX_IMAGE_WRAPPER_RE = re.compile(r"^\s*(?:<image\b[^>]*>|</image>)\s*$")
+_READER_KIMI_SYSTEM_BLOCK_RE = re.compile(r"<system>.*?</system>", re.S)
+_READER_PI_LEADING_SKILL_RE = re.compile(r"^\s*<skill\b([^>]*)>.*?</skill>\s*", re.S)
+_READER_SKILL_NAME_ATTR_RE = re.compile(r'(?:^|\s)name\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
+
+_READER_PROMPT_MAX_EXPANDED_LINES = 12
+_READER_PROMPT_MAX_EXPANDED_CHARS = 800
+_READER_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_READER_HTML_COMMENT_OPEN_RE = re.compile(r"^ {0,3}<!--")
+_READER_DETAILS_TAG_RE = re.compile(r"(?i)<(/?details)(?=\s|>|/|$)")
+
+
+def _reader_media_placeholder(
+    content: Any,
+    *,
+    image_types: frozenset[str],
+    attachment_types: frozenset[str],
+) -> str:
+    """Return '*(image)*', '*(attachment)*', or '' for non-text media blocks."""
+    items: Sequence[Any]
+    if isinstance(content, dict):
+        items = (content,)
+    elif isinstance(content, list):
+        items = content
+    else:
+        return ""
+    saw_image = False
+    saw_other = False
+    for block in items:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype in image_types:
+            saw_image = True
+        elif btype in attachment_types:
+            saw_other = True
+    if saw_other:
+        return "*(attachment)*"
+    if saw_image:
+        return "*(image)*"
+    return ""
+
+
+def _extract_kimi_reader_user_content(content: Any) -> str | None:
+    placeholder = _reader_media_placeholder(
+        content,
+        image_types=frozenset({"image_url", "image"}),
+        attachment_types=frozenset({"file", "document"}),
+    )
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                cleaned = _READER_KIMI_SYSTEM_BLOCK_RE.sub("", item)
+                if cleaned.strip():
+                    parts.append(cleaned)
+            elif isinstance(item, dict):
+                t = item.get("text") or item.get("content")
+                if isinstance(t, str):
+                    cleaned = _READER_KIMI_SYSTEM_BLOCK_RE.sub("", t)
+                    if cleaned.strip():
+                        parts.append(cleaned)
+        txt = "\n".join(parts)
+    else:
+        txt = _READER_KIMI_SYSTEM_BLOCK_RE.sub("", extract_text_from_content(content))
+    if txt.strip():
+        if is_noise_user_text(txt):
+            return None
+        return txt.strip()
+    return placeholder or None
+
+
+def _extract_reader_user_info(agent: str, rec: dict[str, Any]) -> tuple[str, bool] | None:
+    """Extract normalized user prompt text for reader views (`for_reader=True`).
+
+    Returns `(text, False)` for a genuine non-empty prompt or media placeholder,
+    `("", True)` for a genuine empty user-turn boundary, or `None` when the
+    record is not a genuine user prompt or is filtered reader noise.
+    """
+    if agent == "claude":
+        if (
+            rec.get("type") != "user"
+            or rec.get("isMeta")
+            or rec.get("isSidechain")
+            or rec.get("isCompactSummary")
+        ):
+            return None
+        origin = rec.get("origin")
+        origin_kind = origin.get("kind") if isinstance(origin, dict) else None
+        if isinstance(origin, dict) and origin_kind not in (None, "human"):
+            return None
+        msg = rec.get("message")
+        if not isinstance(msg, dict):
+            return None
+        content = msg.get("content")
+        if isinstance(content, dict) and content.get("type") == "tool_result":
+            return None
+        if isinstance(content, list) and any(
+            isinstance(b, dict) and b.get("type") == "tool_result" for b in content
+        ):
+            return None
+        txt = _extract_claude_user_text(content)
+        if txt.strip():
+            if is_noise_user_text(txt):
+                return None
+            stripped = txt.strip()
+            lstripped = txt.lstrip()
+            if origin_kind != "human" and (
+                lstripped.startswith(_READER_CLAUDE_NOISE_PREFIXES)
+                or stripped in _READER_CLAUDE_INTERRUPTED_TEXTS
+            ):
+                return None
+            if lstripped.startswith("<command-message>"):
+                m = _READER_CLAUDE_COMMAND_MSG_RE.match(txt)
+                if m:
+                    cmd_name = m.group(2).strip()
+                    cmd_args = (m.group(3) or "").strip()
+                    if cmd_name:
+                        stripped = f"{cmd_name} {cmd_args}".strip()
+            return (stripped, False)
+        placeholder = _reader_media_placeholder(
+            content,
+            image_types=frozenset({"image"}),
+            attachment_types=frozenset({"document", "file"}),
+        )
+        if placeholder:
+            return (placeholder, False)
+        if origin_kind == "human" or (isinstance(content, str) and content == ""):
+            return ("", True)
+        return None
+
+    if agent == "codex":
+        if rec.get("type") != "response_item":
+            return None
+        p = rec.get("payload")
+        if not isinstance(p, dict) or p.get("type") != "message" or p.get("role") != "user":
+            return None
+        content = p.get("content")
+        placeholder = _reader_media_placeholder(
+            content,
+            image_types=frozenset({"input_image", "image"}),
+            attachment_types=frozenset({"input_file"}),
+        )
+        if placeholder and isinstance(content, list):
+            parts: list[str] = []
+            for block in content:
+                if isinstance(block, str):
+                    parts.append(block)
+                elif isinstance(block, dict):
+                    bt = block.get("text") or block.get("content")
+                    if isinstance(bt, str):
+                        if block.get("type") == "input_text" and _READER_CODEX_IMAGE_WRAPPER_RE.match(bt):
+                            continue
+                        parts.append(bt)
+            txt = "\n".join(parts)
+        else:
+            txt = extract_text_from_content(content)
+        if txt.strip():
+            if is_noise_user_text(txt) or txt.lstrip().startswith(_READER_CODEX_NOISE_PREFIXES):
+                return None
+            return (txt.strip(), False)
+        if placeholder:
+            return (placeholder, False)
+        return None
+
+    if agent == "antigravity":
+        if rec.get("type") != "USER_INPUT":
+            return None
+        src = rec.get("source")
+        if src is not None and src != "USER_EXPLICIT":
+            return None
+        txt = str(rec.get("content") or "")
+        m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", txt, re.S)
+        if m:
+            txt = m.group(1)
+        if txt.strip():
+            if is_noise_user_text(txt):
+                return None
+            return (txt.strip(), False)
+        media = rec.get("media")
+        if isinstance(media, list) and media:
+            if all(
+                isinstance(it, dict)
+                and isinstance(it.get("mime_type"), str)
+                and it["mime_type"].strip().lower().startswith("image/")
+                for it in media
+            ):
+                return ("*(image)*", False)
+            return ("*(attachment)*", False)
+        if media:
+            return ("*(attachment)*", False)
+        return None
+
+    if agent == "pi":
+        if rec.get("type") != "message":
+            return None
+        msg = rec.get("message")
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            return None
+        content = msg.get("content")
+        txt = extract_text_from_content(content)
+        if txt.strip():
+            m = _READER_PI_LEADING_SKILL_RE.match(txt)
+            if m:
+                attrs = m.group(1) or ""
+                nm = _READER_SKILL_NAME_ATTR_RE.search(attrs)
+                raw_name = (nm.group(1) if nm.group(1) is not None else nm.group(2)) if nm else ""
+                skill_name = raw_name.strip()
+                trailing = txt[m.end() :].strip()
+                if skill_name:
+                    prefix = skill_name if skill_name.startswith("/") else f"/{skill_name}"
+                    txt = f"{prefix}\n\n{trailing}" if trailing else prefix
+                else:
+                    txt = trailing
+            if txt.strip():
+                if is_noise_user_text(txt):
+                    return None
+                return (txt.strip(), False)
+        placeholder = _reader_media_placeholder(
+            content,
+            image_types=frozenset({"image", "input_image", "image_url"}),
+            attachment_types=frozenset({"file", "document"}),
+        )
+        if placeholder:
+            return (placeholder, False)
+        return None
+
+    if agent == "dsh":
+        if rec.get("type") != "user/message":
+            return None
+        data = rec.get("data")
+        if not isinstance(data, dict):
+            return None
+        src = data.get("source")
+        if not (isinstance(src, dict) and src.get("kind") == "user"):
+            return None
+        content = data.get("content")
+        txt = extract_text_from_content(content)
+        if txt.strip():
+            if is_noise_user_text(txt):
+                return None
+            return (txt.strip(), False)
+        placeholder = _reader_media_placeholder(
+            content,
+            image_types=frozenset({"image", "input_image", "image_url"}),
+            attachment_types=frozenset({"file", "document"}),
+        )
+        if placeholder:
+            return (placeholder, False)
+        return None
+
+    if agent == "kimi":
+        t = rec.get("type")
+        if t == "context.append_message":
+            msg = rec.get("message")
+            if not isinstance(msg, dict) or msg.get("role") != "user":
+                return None
+            origin = msg.get("origin") if msg.get("origin") is not None else rec.get("origin")
+            if origin is not None and not (isinstance(origin, dict) and origin.get("kind") == "user"):
+                return None
+            cleaned = _extract_kimi_reader_user_content(msg.get("content"))
+            return (cleaned, False) if cleaned else None
+        if t == "turn.prompt":
+            origin = rec.get("origin")
+            if origin is not None and not (isinstance(origin, dict) and origin.get("kind") == "user"):
+                return None
+            cleaned = _extract_kimi_reader_user_content(rec.get("input"))
+            return (cleaned, False) if cleaned else None
+        if rec.get("role") == "user":
+            origin = rec.get("origin")
+            if origin is not None and not (isinstance(origin, dict) and origin.get("kind") == "user"):
+                return None
+            cleaned = _extract_kimi_reader_user_content(rec.get("content"))
+            return (cleaned, False) if cleaned else None
+        return None
+
+    if agent == "mcode":
+        msg = rec.get("message")
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            return None
+        txt = _extract_mcode_user_text(msg)
+        if txt.strip():
+            if is_noise_user_text(txt):
+                return None
+            return (txt.strip(), False)
+        placeholder = _reader_media_placeholder(
+            msg.get("content"),
+            image_types=frozenset({"image", "input_image", "image_url"}),
+            attachment_types=frozenset({"document", "file", "input_file"}),
+        )
+        if placeholder:
+            return (placeholder, False)
+        return None
+
+    return None
+
+
+def _sanitize_reader_details_markdown(text: str) -> str:
+    """Neutralize <details>/</details> and close unclosed fences or HTML block comments."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    out: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    in_html_comment = False
+    for line in lines:
+        if fence_char is not None:
+            stripped = line.rstrip(" \t")
+            lead = len(stripped) - len(stripped.lstrip(" "))
+            rest = stripped[lead:]
+            if lead <= 3 and len(rest) >= fence_len and set(rest) == {fence_char}:
+                fence_char = None
+                fence_len = 0
+            out.append(line)
+            continue
+        if in_html_comment:
+            close_idx = line.find("-->")
+            if close_idx != -1:
+                in_html_comment = False
+                tail = close_idx + 3
+                out.append(line[:tail] + _READER_DETAILS_TAG_RE.sub(r"&lt;\1", line[tail:]))
+            else:
+                out.append(line)
+            continue
+        cm = _READER_HTML_COMMENT_OPEN_RE.match(line)
+        if cm:
+            close_idx = line.find("-->", cm.end())
+            if close_idx == -1:
+                in_html_comment = True
+                out.append(line)
+            else:
+                tail = close_idx + 3
+                out.append(line[:tail] + _READER_DETAILS_TAG_RE.sub(r"&lt;\1", line[tail:]))
+            continue
+        m = _READER_FENCE_OPEN_RE.match(line)
+        if m:
+            marker, info = m.group(1), m.group(2)
+            if marker[0] == "~" or "`" not in info:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                out.append(line)
+                continue
+        out.append(_READER_DETAILS_TAG_RE.sub(r"&lt;\1", line))
+    if fence_char is not None:
+        out.append(fence_char * fence_len)
+    elif in_html_comment:
+        out.append("-->")
+    return "\n".join(out)
+
 
 def _join_text_blocks(parts: Sequence[str], *, strip: bool = True) -> str:
     """Join discrete text blocks without duplicating existing newline boundaries."""
@@ -3056,6 +3427,7 @@ def _parse_timeline_events_with_stats(
     last_claude_mid: str | None = None
     last_claude_state: tuple[bool, bool] | None = None
     grok_chunk_open = False
+    grok_user_is_placeholder = False
     last_grok_state: tuple[bool, bool] | None = None
     last_kimi_part_open = False
     last_kimi_turn_id: str | None = None
@@ -3065,11 +3437,12 @@ def _parse_timeline_events_with_stats(
 
     def _reset_merge_state() -> None:
         nonlocal last_claude_mid, last_claude_state
-        nonlocal grok_chunk_open, last_grok_state
+        nonlocal grok_chunk_open, grok_user_is_placeholder, last_grok_state
         nonlocal last_kimi_part_open, last_kimi_turn_id, last_kimi_prompt_text, last_kimi_state
         last_claude_mid = None
         last_claude_state = None
         grok_chunk_open = False
+        grok_user_is_placeholder = False
         last_grok_state = None
         last_kimi_part_open = False
         last_kimi_turn_id = None
@@ -3232,18 +3605,34 @@ def _parse_timeline_events_with_stats(
                     continue
                 pt = p.get("type")
                 if pt == "message" and p.get("role") in ("user", "assistant"):
-                    txt = extract_text_from_content(p.get("content"))
-                    if p.get("role") == "user" and is_noise_user_text(txt):
-                        continue
-                    if txt.strip():
-                        events.append(
-                            {
-                                "line": idx,
-                                "ts": ts,
-                                "kind": p["role"],
-                                "text": fmt(txt),
-                            }
-                        )
+                    if for_reader and p.get("role") == "user":
+                        uinfo = _extract_reader_user_info("codex", rec)
+                        if uinfo is not None:
+                            utxt, is_boundary = uinfo
+                            if utxt:
+                                events.append(
+                                    {
+                                        "line": idx,
+                                        "ts": ts,
+                                        "kind": "user",
+                                        "text": fmt(utxt),
+                                    }
+                                )
+                            elif is_boundary:
+                                events.append({"line": idx, "ts": ts, "kind": "user_boundary"})
+                    else:
+                        txt = extract_text_from_content(p.get("content"))
+                        if p.get("role") == "user" and is_noise_user_text(txt):
+                            continue
+                        if txt.strip():
+                            events.append(
+                                {
+                                    "line": idx,
+                                    "ts": ts,
+                                    "kind": p["role"],
+                                    "text": fmt(txt),
+                                }
+                            )
                 elif pt in (
                     ("function_call", "custom_tool_call", "web_search_call", "local_shell_call")
                     if for_reader
@@ -3261,19 +3650,35 @@ def _parse_timeline_events_with_stats(
         elif agent == "antigravity":
             t = rec.get("type")
             if t == "USER_INPUT":
-                txt = str(rec.get("content") or "")
-                m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", txt, re.S)
-                if m:
-                    txt = m.group(1)
-                if txt.strip():
-                    events.append(
-                        {
-                            "line": idx,
-                            "ts": ts,
-                            "kind": "user",
-                            "text": fmt(txt),
-                        }
-                    )
+                if for_reader:
+                    uinfo = _extract_reader_user_info("antigravity", rec)
+                    if uinfo is not None:
+                        utxt, is_boundary = uinfo
+                        if utxt:
+                            events.append(
+                                {
+                                    "line": idx,
+                                    "ts": ts,
+                                    "kind": "user",
+                                    "text": fmt(utxt),
+                                }
+                            )
+                        elif is_boundary:
+                            events.append({"line": idx, "ts": ts, "kind": "user_boundary"})
+                else:
+                    txt = str(rec.get("content") or "")
+                    m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", txt, re.S)
+                    if m:
+                        txt = m.group(1)
+                    if txt.strip():
+                        events.append(
+                            {
+                                "line": idx,
+                                "ts": ts,
+                                "kind": "user",
+                                "text": fmt(txt),
+                            }
+                        )
             elif t == "PLANNER_RESPONSE":
                 txt = str(rec.get("content") or "")
                 tcs = rec.get("tool_calls")
@@ -3304,15 +3709,27 @@ def _parse_timeline_events_with_stats(
                 if last_claude_state is not None and last_claude_state != cur_state:
                     last_claude_mid = None
                 last_claude_state = cur_state
-            if t == "user" and not rec.get("isMeta") and (not for_reader or not rec.get("isCompactSummary")):
+            if t == "user" and for_reader:
+                uinfo = _extract_reader_user_info("claude", rec)
+                if uinfo is not None:
+                    utxt, is_boundary = uinfo
+                    last_claude_mid = None
+                    if utxt:
+                        events.append(
+                            {
+                                "line": idx,
+                                "ts": ts,
+                                "kind": "user",
+                                "text": fmt(utxt),
+                            }
+                        )
+                    elif is_boundary:
+                        events.append({"line": idx, "ts": ts, "kind": "user_boundary"})
+            elif t == "user" and not rec.get("isMeta"):
                 msg = rec.get("message")
                 if not isinstance(msg, dict):
                     continue
-                txt = (
-                    _extract_claude_user_text(msg.get("content"))
-                    if for_reader
-                    else extract_text_from_content(msg.get("content"))
-                )
+                txt = extract_text_from_content(msg.get("content"))
                 if txt.strip() and not is_noise_user_text(txt):
                     last_claude_mid = None
                     events.append(
@@ -3384,16 +3801,32 @@ def _parse_timeline_events_with_stats(
                 role = msg.get("role")
                 content = msg.get("content")
                 if role == "user":
-                    txt = extract_text_from_content(content)
-                    if txt.strip() and not is_noise_user_text(txt):
-                        events.append(
-                            {
-                                "line": idx,
-                                "ts": ts,
-                                "kind": "user",
-                                "text": fmt(txt),
-                            }
-                        )
+                    if for_reader:
+                        uinfo = _extract_reader_user_info("pi", rec)
+                        if uinfo is not None:
+                            utxt, is_boundary = uinfo
+                            if utxt:
+                                events.append(
+                                    {
+                                        "line": idx,
+                                        "ts": ts,
+                                        "kind": "user",
+                                        "text": fmt(utxt),
+                                    }
+                                )
+                            elif is_boundary:
+                                events.append({"line": idx, "ts": ts, "kind": "user_boundary"})
+                    else:
+                        txt = extract_text_from_content(content)
+                        if txt.strip() and not is_noise_user_text(txt):
+                            events.append(
+                                {
+                                    "line": idx,
+                                    "ts": ts,
+                                    "kind": "user",
+                                    "text": fmt(txt),
+                                }
+                            )
                 elif role == "assistant":
                     txt = (
                         _extract_non_thinking_text(content)
@@ -3427,18 +3860,34 @@ def _parse_timeline_events_with_stats(
             if not isinstance(data, dict):
                 continue
             if t == "user/message":
-                src = data.get("source")
-                if isinstance(src, dict) and src.get("kind") == "user":
-                    txt = extract_text_from_content(data.get("content"))
-                    if txt.strip() and not is_noise_user_text(txt):
-                        events.append(
-                            {
-                                "line": idx,
-                                "ts": ts,
-                                "kind": "user",
-                                "text": fmt(txt),
-                            }
-                        )
+                if for_reader:
+                    uinfo = _extract_reader_user_info("dsh", rec)
+                    if uinfo is not None:
+                        utxt, is_boundary = uinfo
+                        if utxt:
+                            events.append(
+                                {
+                                    "line": idx,
+                                    "ts": ts,
+                                    "kind": "user",
+                                    "text": fmt(utxt),
+                                }
+                            )
+                        elif is_boundary:
+                            events.append({"line": idx, "ts": ts, "kind": "user_boundary"})
+                else:
+                    src = data.get("source")
+                    if isinstance(src, dict) and src.get("kind") == "user":
+                        txt = extract_text_from_content(data.get("content"))
+                        if txt.strip() and not is_noise_user_text(txt):
+                            events.append(
+                                {
+                                    "line": idx,
+                                    "ts": ts,
+                                    "kind": "user",
+                                    "text": fmt(txt),
+                                }
+                            )
             elif t == "assistant/message":
                 raw_msg = data.get("message")
                 msg = raw_msg if isinstance(raw_msg, dict) else data
@@ -3512,24 +3961,71 @@ def _parse_timeline_events_with_stats(
             su = upd.get("sessionUpdate")
             if su in ("rewind_marker", "compaction_checkpoint"):
                 grok_chunk_open = False
+                grok_user_is_placeholder = False
                 last_grok_state = None
             elif su in ("user_message_chunk", "agent_message_chunk"):
                 if last_grok_state is not None and last_grok_state != cur_state:
                     grok_chunk_open = False
-                last_grok_state = cur_state
-                txt = extract_text_from_content(upd.get("content"))
+                    grok_user_is_placeholder = False
                 kind = "user" if su == "user_message_chunk" else "assistant"
-                if full:
+                if for_reader and kind == "user":
+                    meta = upd.get("_meta")
+                    if isinstance(meta, dict) and (meta.get("hostTurn") or meta.get("hideFromScrollback")):
+                        grok_chunk_open = False
+                        grok_user_is_placeholder = False
+                        continue
+                last_grok_state = cur_state
+                raw_content = upd.get("content")
+                txt = extract_text_from_content(raw_content)
+                placeholder = (
+                    _reader_media_placeholder(
+                        raw_content,
+                        image_types=frozenset({"image"}),
+                        attachment_types=frozenset({"file", "document"}),
+                    )
+                    if (for_reader and kind == "user" and not txt.strip())
+                    else ""
+                )
+                if placeholder:
+                    if (
+                        grok_chunk_open
+                        and events
+                        and events[-1]["kind"] == "user"
+                        and same_last_state
+                    ):
+                        if grok_user_is_placeholder and placeholder == "*(attachment)*":
+                            events[-1]["text"] = placeholder
+                        if ts and not events[-1]["ts"]:
+                            events[-1]["ts"] = ts
+                    else:
+                        events.append(
+                            {
+                                "line": idx,
+                                "ts": ts,
+                                "kind": "user",
+                                "text": placeholder,
+                            }
+                        )
+                        grok_chunk_open = True
+                        grok_user_is_placeholder = True
+                elif full:
                     if (
                         grok_chunk_open
                         and events
                         and events[-1]["kind"] == kind
                         and same_last_state
                     ):
-                        events[-1]["text"] += txt
+                        if kind == "user" and grok_user_is_placeholder:
+                            if txt.strip() and not is_noise_user_text(txt):
+                                events[-1]["text"] = txt
+                                grok_user_is_placeholder = False
+                        else:
+                            events[-1]["text"] += txt
                         if for_reader and ts and not events[-1]["ts"]:
                             events[-1]["ts"] = ts
                     elif txt.strip():
+                        if for_reader and kind == "user" and is_noise_user_text(txt):
+                            continue
                         events.append(
                             {
                                 "line": idx,
@@ -3539,6 +4035,7 @@ def _parse_timeline_events_with_stats(
                             }
                         )
                         grok_chunk_open = True
+                        grok_user_is_placeholder = False
                 elif txt.strip():
                     if (
                         grok_chunk_open
@@ -3546,11 +4043,17 @@ def _parse_timeline_events_with_stats(
                         and events[-1]["kind"] == kind
                         and same_last_state
                     ):
-                        if len(events[-1]["text"]) < 300:
+                        if kind == "user" and grok_user_is_placeholder:
+                            if not is_noise_user_text(txt):
+                                events[-1]["text"] = clean_preview(txt, 300)
+                                grok_user_is_placeholder = False
+                        elif len(events[-1]["text"]) < 300:
                             events[-1]["text"] = clean_preview(
                                 events[-1]["text"] + txt, 300
                             )
                     else:
+                        if for_reader and kind == "user" and is_noise_user_text(txt):
+                            continue
                         events.append(
                             {
                                 "line": idx,
@@ -3560,8 +4063,10 @@ def _parse_timeline_events_with_stats(
                             }
                         )
                         grok_chunk_open = True
+                        grok_user_is_placeholder = False
             elif su == "tool_call":
                 grok_chunk_open = False
+                grok_user_is_placeholder = False
                 last_grok_state = cur_state
                 events.append(
                     {
@@ -3593,40 +4098,47 @@ def _parse_timeline_events_with_stats(
                     role = msg.get("role")
                     if role in ("user", "assistant"):
                         if for_reader and role == "user":
-                            origin = (
-                                msg.get("origin")
-                                if msg.get("origin") is not None
-                                else rec.get("origin")
-                            )
-                            if origin is not None and not (
-                                isinstance(origin, dict) and origin.get("kind") == "user"
-                            ):
+                            uinfo = _extract_reader_user_info("kimi", rec)
+                            if uinfo is None:
                                 continue
-                        txt = (
-                            _extract_non_thinking_text(msg.get("content"))
-                            if (for_reader and role == "assistant")
-                            else extract_text_from_content(msg.get("content"))
-                        )
-                        if txt.strip() and (role != "user" or not is_noise_user_text(txt)):
-                            formatted = fmt(txt)
-                            if (
-                                for_reader
-                                and role == "user"
-                                and last_kimi_prompt_text is not None
-                                and events
-                                and events[-1]["kind"] == "user"
-                                and events[-1]["text"] == formatted
-                                and same_last_state
-                            ):
+                            utxt, is_boundary = uinfo
+                            if utxt:
+                                formatted = fmt(utxt)
+                                if (
+                                    last_kimi_prompt_text is not None
+                                    and events
+                                    and events[-1]["kind"] == "user"
+                                    and events[-1]["text"] == formatted
+                                    and same_last_state
+                                ):
+                                    last_kimi_prompt_text = None
+                                else:
+                                    last_kimi_prompt_text = None
+                                    events.append(
+                                        {
+                                            "line": idx,
+                                            "ts": ts,
+                                            "kind": "user",
+                                            "text": formatted,
+                                        }
+                                    )
+                            elif is_boundary:
                                 last_kimi_prompt_text = None
-                            else:
+                                events.append({"line": idx, "ts": ts, "kind": "user_boundary"})
+                        else:
+                            txt = (
+                                _extract_non_thinking_text(msg.get("content"))
+                                if (for_reader and role == "assistant")
+                                else extract_text_from_content(msg.get("content"))
+                            )
+                            if txt.strip() and (role != "user" or not is_noise_user_text(txt)):
                                 last_kimi_prompt_text = None
                                 events.append(
                                     {
                                         "line": idx,
                                         "ts": ts,
                                         "kind": role,
-                                        "text": formatted,
+                                        "text": fmt(txt),
                                     }
                                 )
             elif t == "context.append_loop_event":
@@ -3690,11 +4202,11 @@ def _parse_timeline_events_with_stats(
             elif for_reader and t == "turn.prompt":
                 last_kimi_part_open = False
                 last_kimi_turn_id = None
-                origin = rec.get("origin")
-                if origin is None or (isinstance(origin, dict) and origin.get("kind") == "user"):
-                    txt = extract_text_from_content(rec.get("input"))
-                    if txt.strip() and not is_noise_user_text(txt):
-                        formatted = fmt(txt)
+                uinfo = _extract_reader_user_info("kimi", rec)
+                if uinfo is not None:
+                    utxt, is_boundary = uinfo
+                    if utxt:
+                        formatted = fmt(utxt)
                         events.append(
                             {
                                 "line": idx,
@@ -3704,6 +4216,9 @@ def _parse_timeline_events_with_stats(
                             }
                         )
                         last_kimi_prompt_text = formatted
+                    elif is_boundary:
+                        last_kimi_prompt_text = None
+                        events.append({"line": idx, "ts": ts, "kind": "user_boundary"})
             elif for_reader and t in ("turn.ended", "agent.turn.ended", "agent.turn.started"):
                 last_kimi_part_open = False
                 last_kimi_turn_id = None
@@ -3714,16 +4229,32 @@ def _parse_timeline_events_with_stats(
                     last_kimi_part_open = False
                     last_kimi_turn_id = None
                     last_kimi_prompt_text = None
-                    txt = extract_text_from_content(rec.get("content"))
-                    if txt.strip() and (not for_reader or role != "user" or not is_noise_user_text(txt)):
-                        events.append(
-                            {
-                                "line": idx,
-                                "ts": ts,
-                                "kind": role,
-                                "text": fmt(txt),
-                            }
-                        )
+                    if for_reader and role == "user":
+                        uinfo = _extract_reader_user_info("kimi", rec)
+                        if uinfo is not None:
+                            utxt, is_boundary = uinfo
+                            if utxt:
+                                events.append(
+                                    {
+                                        "line": idx,
+                                        "ts": ts,
+                                        "kind": "user",
+                                        "text": fmt(utxt),
+                                    }
+                                )
+                            elif is_boundary:
+                                events.append({"line": idx, "ts": ts, "kind": "user_boundary"})
+                    else:
+                        txt = extract_text_from_content(rec.get("content"))
+                        if txt.strip():
+                            events.append(
+                                {
+                                    "line": idx,
+                                    "ts": ts,
+                                    "kind": role,
+                                    "text": fmt(txt),
+                                }
+                            )
 
         elif agent == "mcode":
             msg = rec.get("message")
@@ -3740,16 +4271,32 @@ def _parse_timeline_events_with_stats(
                 elif isinstance(msg_ts, str):
                     ts = msg_ts
             if role == "user":
-                txt = _extract_mcode_user_text(msg)
-                if txt.strip() and not is_noise_user_text(txt):
-                    events.append(
-                        {
-                            "line": idx,
-                            "ts": ts,
-                            "kind": "user",
-                            "text": fmt(txt),
-                        }
-                    )
+                if for_reader:
+                    uinfo = _extract_reader_user_info("mcode", rec)
+                    if uinfo is not None:
+                        utxt, is_boundary = uinfo
+                        if utxt:
+                            events.append(
+                                {
+                                    "line": idx,
+                                    "ts": ts,
+                                    "kind": "user",
+                                    "text": fmt(utxt),
+                                }
+                            )
+                        elif is_boundary:
+                            events.append({"line": idx, "ts": ts, "kind": "user_boundary"})
+                else:
+                    txt = _extract_mcode_user_text(msg)
+                    if txt.strip() and not is_noise_user_text(txt):
+                        events.append(
+                            {
+                                "line": idx,
+                                "ts": ts,
+                                "kind": "user",
+                                "text": fmt(txt),
+                            }
+                        )
             elif role == "assistant":
                 content = msg.get("content")
                 txt = _extract_mcode_assistant_text(content)
@@ -5318,6 +5865,8 @@ def yank_pane_session(
 @dataclass
 class _ReaderRecordInfo:
     has_user: bool = False
+    user_text: str = ""
+    user_boundary: bool = False
     has_assistant: bool = False
     assistant_text: str = ""
     has_tool_call: bool = False
@@ -5337,6 +5886,19 @@ class _LastAssistantResult:
     ts: str
     running_from_log: bool
     source_path: Path
+    prompt_text: str | None = None
+    prompt_ts: str = ""
+
+
+def _reader_user_record_info(uinfo: tuple[str, bool] | None, ts: str) -> _ReaderRecordInfo | None:
+    if uinfo is None:
+        return None
+    utxt, is_boundary = uinfo
+    if utxt:
+        return _ReaderRecordInfo(has_user=True, user_text=utxt, ts=ts)
+    if is_boundary:
+        return _ReaderRecordInfo(user_boundary=True, ts=ts)
+    return None
 
 
 def _classify_reader_record(agent: str, rec: dict[str, Any]) -> _ReaderRecordInfo | None:
@@ -5352,9 +5914,7 @@ def _classify_reader_record(agent: str, rec: dict[str, Any]) -> _ReaderRecordInf
         if pt == "message":
             role = p.get("role")
             if role == "user":
-                txt = extract_text_from_content(p.get("content"))
-                if txt.strip() and not is_noise_user_text(txt):
-                    return _ReaderRecordInfo(has_user=True, ts=ts)
+                return _reader_user_record_info(_extract_reader_user_info("codex", rec), ts)
             elif role == "assistant":
                 txt = extract_text_from_content(p.get("content"))
                 if txt.strip():
@@ -5366,12 +5926,7 @@ def _classify_reader_record(agent: str, rec: dict[str, Any]) -> _ReaderRecordInf
     if agent == "antigravity":
         t = rec.get("type")
         if t == "USER_INPUT":
-            txt = str(rec.get("content") or "")
-            m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", txt, re.S)
-            if m:
-                txt = m.group(1)
-            if txt.strip():
-                return _ReaderRecordInfo(has_user=True, ts=ts)
+            return _reader_user_record_info(_extract_reader_user_info("antigravity", rec), ts)
         elif t == "PLANNER_RESPONSE":
             txt = str(rec.get("content") or "")
             tcs = rec.get("tool_calls")
@@ -5389,13 +5944,8 @@ def _classify_reader_record(agent: str, rec: dict[str, Any]) -> _ReaderRecordInf
 
     if agent == "claude":
         t = rec.get("type")
-        if t == "user" and not rec.get("isMeta") and not rec.get("isCompactSummary"):
-            msg = rec.get("message")
-            if isinstance(msg, dict):
-                txt = _extract_claude_user_text(msg.get("content"))
-                if txt.strip() and not is_noise_user_text(txt):
-                    return _ReaderRecordInfo(has_user=True, ts=ts)
-            return None
+        if t == "user":
+            return _reader_user_record_info(_extract_reader_user_info("claude", rec), ts)
         if t == "assistant":
             msg = rec.get("message")
             if not isinstance(msg, dict):
@@ -5427,9 +5977,7 @@ def _classify_reader_record(agent: str, rec: dict[str, Any]) -> _ReaderRecordInf
         role = msg.get("role")
         content = msg.get("content")
         if role == "user":
-            txt = extract_text_from_content(content)
-            if txt.strip() and not is_noise_user_text(txt):
-                return _ReaderRecordInfo(has_user=True, ts=ts)
+            return _reader_user_record_info(_extract_reader_user_info("pi", rec), ts)
         elif role == "assistant":
             txt = _extract_non_thinking_text(content)
             has_tc = isinstance(content, list) and any(
@@ -5452,11 +6000,7 @@ def _classify_reader_record(agent: str, rec: dict[str, Any]) -> _ReaderRecordInf
         if not isinstance(data, dict):
             return None
         if t == "user/message":
-            src = data.get("source")
-            if isinstance(src, dict) and src.get("kind") == "user":
-                txt = extract_text_from_content(data.get("content"))
-                if txt.strip() and not is_noise_user_text(txt):
-                    return _ReaderRecordInfo(has_user=True, ts=ts)
+            return _reader_user_record_info(_extract_reader_user_info("dsh", rec), ts)
         elif t == "assistant/message":
             raw_msg = data.get("message")
             msg = raw_msg if isinstance(raw_msg, dict) else data
@@ -5487,18 +6031,7 @@ def _classify_reader_record(agent: str, rec: dict[str, Any]) -> _ReaderRecordInf
             if isinstance(msg, dict):
                 role = msg.get("role")
                 if role == "user":
-                    origin = (
-                        msg.get("origin")
-                        if msg.get("origin") is not None
-                        else rec.get("origin")
-                    )
-                    if origin is not None and not (
-                        isinstance(origin, dict) and origin.get("kind") == "user"
-                    ):
-                        return None
-                    txt = extract_text_from_content(msg.get("content"))
-                    if txt.strip() and not is_noise_user_text(txt):
-                        return _ReaderRecordInfo(has_user=True, ts=ts)
+                    return _reader_user_record_info(_extract_reader_user_info("kimi", rec), ts)
                 elif role == "assistant":
                     txt = _extract_non_thinking_text(msg.get("content"))
                     if txt.strip():
@@ -5530,18 +6063,21 @@ def _classify_reader_record(agent: str, rec: dict[str, Any]) -> _ReaderRecordInf
                     return _ReaderRecordInfo(has_tool_call=True, ts=ts)
             return None
         if t == "turn.prompt":
-            origin = rec.get("origin")
-            is_user_origin = origin is None or (isinstance(origin, dict) and origin.get("kind") == "user")
-            txt = extract_text_from_content(rec.get("input")) if is_user_origin else ""
-            has_prompt = bool(txt.strip() and not is_noise_user_text(txt))
-            return _ReaderRecordInfo(is_kimi_boundary=True, kimi_prompt_user=has_prompt, ts=ts)
+            uinfo = _extract_reader_user_info("kimi", rec)
+            if uinfo is not None:
+                return _ReaderRecordInfo(
+                    is_kimi_boundary=True,
+                    kimi_prompt_user=bool(uinfo[0]),
+                    user_text=uinfo[0],
+                    user_boundary=uinfo[1],
+                    ts=ts,
+                )
+            return _ReaderRecordInfo(is_kimi_boundary=True, ts=ts)
         if t in ("turn.ended", "agent.turn.ended", "agent.turn.started"):
             return _ReaderRecordInfo(is_kimi_boundary=True, ts=ts)
         role = rec.get("role")
         if role == "user":
-            txt = extract_text_from_content(rec.get("content"))
-            if txt.strip() and not is_noise_user_text(txt):
-                return _ReaderRecordInfo(has_user=True, ts=ts)
+            return _reader_user_record_info(_extract_reader_user_info("kimi", rec), ts)
         elif role == "assistant":
             txt = extract_text_from_content(rec.get("content"))
             if txt.strip():
@@ -5554,9 +6090,7 @@ def _classify_reader_record(agent: str, rec: dict[str, Any]) -> _ReaderRecordInf
             return None
         role = msg.get("role")
         if role == "user":
-            txt = _extract_mcode_user_text(msg)
-            if txt.strip() and not is_noise_user_text(txt):
-                return _ReaderRecordInfo(has_user=True, ts=ts)
+            return _reader_user_record_info(_extract_reader_user_info("mcode", rec), ts)
         elif role == "assistant":
             content = msg.get("content")
             txt = _extract_mcode_assistant_text(content)
@@ -5608,7 +6142,23 @@ def _scan_last_assistant_backward(
     kimi_collecting_parts = False
     kimi_turn_id: str | None = None
     group_closed = False
-    hit_budget = False
+    prompt_resolved = False
+    prompt_text: str | None = None
+    prompt_ts = ""
+
+    def _record_prompt(info: _ReaderRecordInfo) -> bool:
+        nonlocal prompt_resolved, prompt_text, prompt_ts
+        if (info.has_user or info.kimi_prompt_user) and info.user_text:
+            prompt_resolved = True
+            prompt_text = info.user_text
+            prompt_ts = info.ts
+            return True
+        if info.user_boundary:
+            prompt_resolved = True
+            prompt_text = None
+            prompt_ts = ""
+            return True
+        return False
 
     def _handle_line(raw: bytes) -> bool:
         nonlocal saw_trailing_activity, result_ts, claude_target_mid
@@ -5649,34 +6199,38 @@ def _scan_last_assistant_backward(
                     kimi_turn_id = info.kimi_turn_id or None
                     return False
                 group_closed = True
-                return True
+                return _record_prompt(info)
             if info.has_user or info.has_tool_call or info.kimi_prompt_user:
                 saw_trailing_activity = True
             return False
 
-        if claude_target_mid is not None:
+        if not group_closed and claude_target_mid is not None:
             if info.is_claude_assistant:
                 if info.claude_msg_id == claude_target_mid:
                     if info.has_tool_call:
+                        claude_target_mid = None
                         group_closed = True
-                        return True
+                        return _record_prompt(info)
                     if info.has_assistant:
                         collected_rev.append(info.assistant_text)
                         if not result_ts and info.ts:
                             result_ts = info.ts
                     return False
+                claude_target_mid = None
                 group_closed = True
-                return True
-            if info.has_user or info.has_tool_call:
+                return _record_prompt(info)
+            if info.has_user or info.user_boundary or info.has_tool_call:
+                claude_target_mid = None
                 group_closed = True
-                return True
+                return _record_prompt(info)
             return False
 
-        if kimi_collecting_parts:
+        if not group_closed and kimi_collecting_parts:
             if info.is_kimi_part:
                 if kimi_turn_id and info.kimi_turn_id and info.kimi_turn_id != kimi_turn_id:
+                    kimi_collecting_parts = False
                     group_closed = True
-                    return True
+                    return _record_prompt(info)
                 if not kimi_turn_id and info.kimi_turn_id:
                     kimi_turn_id = info.kimi_turn_id
                 if info.has_assistant:
@@ -5687,16 +6241,19 @@ def _scan_last_assistant_backward(
             if (
                 info.has_tool_call
                 or info.has_user
+                or info.user_boundary
                 or info.has_assistant
                 or info.is_kimi_boundary
                 or info.kimi_prompt_user
             ):
+                kimi_collecting_parts = False
                 group_closed = True
-                return True
+                return _record_prompt(info)
             return False
 
-        group_closed = True
-        return True
+        if not group_closed:
+            group_closed = True
+        return _record_prompt(info)
 
     scanned = 0
     pos = end_pos
@@ -5706,7 +6263,6 @@ def _scan_last_assistant_backward(
         with path.open("rb") as fh:
             while pos > 0 and not done:
                 if scanned >= max_scan_bytes:
-                    hit_budget = True
                     break
                 step = min(chunk_bytes, pos, max_scan_bytes - scanned)
                 pos -= step
@@ -5724,11 +6280,7 @@ def _scan_last_assistant_backward(
     except OSError:
         return None
 
-    if not collected_rev:
-        return None
-    if hit_budget and not group_closed and (claude_target_mid is not None or kimi_collecting_parts):
-        # Multi-record Claude/Kimi reply may have earlier parts before the scan budget;
-        # fall back to full parsing to guarantee completeness.
+    if not collected_rev or not prompt_resolved:
         return None
 
     text = _join_text_blocks(list(reversed(collected_rev)))
@@ -5739,6 +6291,8 @@ def _scan_last_assistant_backward(
         ts=result_ts,
         running_from_log=saw_trailing_activity,
         source_path=path,
+        prompt_text=prompt_text,
+        prompt_ts=prompt_ts,
     )
 
 
@@ -5748,6 +6302,8 @@ def _extract_last_assistant_from_events(
     last_idx: int | None = None
     for i in range(len(tagged_events) - 1, -1, -1):
         ev, _ = tagged_events[i]
+        if ev.get("superseded") or ev.get("unverified"):
+            continue
         if ev.get("kind") == "assistant" and str(ev.get("text") or "").strip():
             last_idx = i
             break
@@ -5755,14 +6311,33 @@ def _extract_last_assistant_from_events(
         return None
     ev, src_path = tagged_events[last_idx]
     running_from_log = any(
-        later_ev.get("kind") in ("user", "tool_call")
+        not later_ev.get("superseded")
+        and not later_ev.get("unverified")
+        and later_ev.get("kind") in ("user", "tool_call")
         for later_ev, _ in tagged_events[last_idx + 1 :]
     )
+    prompt_text: str | None = None
+    prompt_ts = ""
+    for i in range(last_idx - 1, -1, -1):
+        pev, _ = tagged_events[i]
+        if pev.get("superseded") or pev.get("unverified"):
+            continue
+        pkind = pev.get("kind")
+        if pkind == "user":
+            ptxt = str(pev.get("text") or "").strip()
+            if ptxt:
+                prompt_text = ptxt
+                prompt_ts = str(pev.get("ts") or "")
+                break
+        elif pkind == "user_boundary":
+            break
     return _LastAssistantResult(
         text=str(ev.get("text") or "").strip(),
         ts=str(ev.get("ts") or ""),
         running_from_log=running_from_log,
         source_path=src_path,
+        prompt_text=prompt_text,
+        prompt_ts=prompt_ts,
     )
 
 
@@ -6011,6 +6586,8 @@ def _render_last_reply_markdown(
     fallback_mtime: float | None,
     running: bool,
     degraded_notice: str | None = None,
+    prompt_text: str | None = None,
+    prompt_ts: str = "",
 ) -> str:
     tag = item.agent_alias or item.agent
     short_sid = _short_sid_display(item.session_id)
@@ -6026,7 +6603,42 @@ def _render_last_reply_markdown(
     header = "> " + " · ".join(parts)
     if degraded_notice:
         header = f"{header}\n\n> Note: {degraded_notice}"
-    return f"{header}\n\n{text.strip()}\n"
+    reply_body = text.strip()
+    prompt_stripped = (prompt_text or "").strip()
+    if not prompt_stripped:
+        return f"{header}\n\n{reply_body}\n"
+
+    normalized_prompt = prompt_stripped.replace("\r\n", "\n").replace("\r", "\n")
+    prompt_lines = normalized_prompt.split("\n")
+    collapsed = (
+        len(prompt_lines) > _READER_PROMPT_MAX_EXPANDED_LINES
+        or len(normalized_prompt) > _READER_PROMPT_MAX_EXPANDED_CHARS
+    )
+    summary_parts = ["Prompt"]
+    prompt_dt = _parse_timestamp_local(prompt_ts)
+    if prompt_dt is not None:
+        reply_dt = _parse_timestamp_local(ts)
+        if reply_dt is None and fallback_mtime is not None:
+            reply_dt = _parse_timestamp_local(fallback_mtime)
+        if reply_dt is not None and prompt_dt.date() != reply_dt.date():
+            summary_parts.append(prompt_dt.strftime("%Y-%m-%d %H:%M"))
+        else:
+            summary_parts.append(prompt_dt.strftime("%H:%M"))
+    if collapsed:
+        line_word = "line" if len(prompt_lines) == 1 else "lines"
+        summary_parts.append(f"{len(prompt_lines)} {line_word}")
+    summary = " · ".join(summary_parts)
+    open_attr = "" if collapsed else " open"
+    sanitized_prompt = _sanitize_reader_details_markdown(normalized_prompt)
+    return (
+        f"{header}\n\n"
+        f"<details{open_attr}>\n"
+        f"<summary>{summary}</summary>\n\n"
+        f"{sanitized_prompt}\n\n"
+        f"</details>\n\n"
+        f"---\n\n"
+        f"{reply_body}\n"
+    )
 
 
 def _render_folded_events_block(
@@ -6576,6 +7188,8 @@ def open_pane_session(
             fallback_mtime=fallback_mtime,
             running=running,
             degraded_notice=degraded_notice,
+            prompt_text=last_res.prompt_text,
+            prompt_ts=last_res.prompt_ts,
         )
         turns_count = 1
     else:
@@ -8309,7 +8923,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--mode",
         choices=("last", "session"),
         default="last",
-        help="Export last assistant reply or full session conversation (default: last)",
+        help="Export paired last prompt and assistant reply, or full session conversation (default: last)",
     )
     p_open.add_argument(
         "--pin",

@@ -176,10 +176,24 @@ customize idle border colours via `@aipane-pane-border-idle` and
 ### Open AI replies in a Markdown viewer
 
 Use `Cmd+Opt+O` (`prefix O`) to export the active pane's latest AI assistant
-reply to a fixed live slot (`aipane-last.md`) and open or refresh it in an
-external viewer, or `Cmd+Opt+Shift+O` (`prefix R`) to open or refresh the full
-session conversation (`aipane-session.md`). Reusing one fixed slot per mode
-prevents reader windows from piling up across turns and panes.
+reply—paired with the preceding user prompt when present—to a fixed live slot
+(`aipane-last.md`) and open or refresh it in an external viewer, or
+`Cmd+Opt+Shift+O` (`prefix R`) to open or refresh the full session conversation
+(`aipane-session.md`). Reusing one fixed slot per mode prevents reader windows
+from piling up across turns and panes.
+
+In `--mode last` (both **Open Last Reply** and **Pin Last Reply**), the latest
+genuine user prompt before the displayed reply on the effective trunk appears
+above the reply in a collapsible `<details>` block—expanded up to 12 lines and
+800 characters, collapsed when longer—followed by `---` and the verbatim reply.
+While a newer turn is still running (`P1 → R1 → P2`), the displayed reply `R1`
+stays paired with `P1` rather than the unanswered `P2`. Synthetic or injected
+user-role wrappers are filtered or cleaned (for example, Codex `<skill>` and
+internal context blocks, Claude `<task-notification>` and local commands, Kimi
+inline `<system>` notes, and Pi leading `<skill>` expansions). Media-only
+prompts render as `*(image)*` or `*(attachment)*` instead of falling back to an
+earlier turn, and replies with no preceding prompt (such as assistant-only
+sessions) omit the prompt block.
 
 When you want to keep a reply for side-by-side comparison or annotation, press
 `Cmd+Opt+K` (`prefix K`)—or choose **Pin Last Reply** (`p`) from the pane top
