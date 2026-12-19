@@ -385,6 +385,196 @@ class AgyCatalogUnitTests(unittest.TestCase):
                         elif cols < 78 or route != "plan" or not quota:
                             self.assertNotIn("待刷新", summary)
 
+    def test_resolve_identifier_handles_agy_161_renames_and_rejects_broad_version_stripping(self):
+        v161_tsv = "\n".join([
+            "gemini-4-neon-xhigh\tGemini Neon (XHigh)",
+            "gemini-4-neon-high\tGemini Neon (High)",
+            "gemini-4-carbon-high\tGemini Carbon (High)",
+            "gemini-4-carbon-medium\tGemini Carbon (Medium)",
+            "gemini-4-hydrogen-xhigh\tGemini Hydrogen (XHigh)",
+            "gemini-4-argon-high\tGemini Argon (High)",
+            "gemini-helium-xhigh\tGemini Helium (XHigh)",
+            "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+            "gemini-pro-orchestrator\tOrchestrator (Carbon)",
+            "gemini-3.8-flash-high\tGemini 3.8 Flash (High)",
+            "gemini-3.5-flash\tGemini 3.5 Flash (High)",
+            "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+        ]) + "\n"
+        cat_161 = agy_catalog.build_catalog(agy_catalog.parse_models_output(v161_tsv), route="plan")
+        cat_160 = agy_catalog.build_catalog(agy_catalog.parse_models_output(PLAN_MODELS_TSV), route="plan")
+
+        for raw, expected_slug in (
+            ("Gemini 4 Neon (XHigh)", "gemini-4-neon-xhigh"),
+            ("Gemini 4 Neon (Extra)", "gemini-4-neon-xhigh"),
+            ("Gemini Neon (XHigh)", "gemini-4-neon-xhigh"),
+            ("gemini-4-neon-xhigh", "gemini-4-neon-xhigh"),
+            ("Gemini 4 Carbon (High)", "gemini-4-carbon-high"),
+            ("Gemini 4 Hydrogen (XHigh)", "gemini-4-hydrogen-xhigh"),
+            ("Gemini 4 Argon (High)", "gemini-4-argon-high"),
+            ("Gemini Helium (XHigh)", "gemini-helium-xhigh"),
+            ("Claude Opus 5.5 (High)", "claude-opus-5-5-high"),
+            ("Gemini 3.8 Flash (High)", "gemini-3.8-flash-high"),
+        ):
+            with self.subTest(raw=raw):
+                resolved = cat_161.resolve_identifier(raw)
+                self.assertIsNotNone(resolved)
+                self.assertEqual(resolved.slug, expected_slug)
+
+        # Reverse direction: 1.6.1 label resolves against pre-1.6.1 cached catalog.
+        self.assertEqual(cat_160.resolve_identifier("Gemini Neon (XHigh)").slug, "gemini-4-neon-xhigh")
+        self.assertEqual(cat_160.resolve_identifier("Gemini Carbon (High)").slug, "gemini-4-carbon-high")
+
+        # Family + effort lookups bridge pre-rename and post-rename family names.
+        self.assertEqual(cat_161.resolve_family_and_effort("Gemini 4 Carbon", "high").slug, "gemini-4-carbon-high")
+        self.assertEqual(cat_160.resolve_family_and_effort("Gemini Carbon", "high").slug, "gemini-4-carbon-high")
+
+        # Broad version stripping must NEVER equate distinct model versions or custom models.
+        for bad in (
+            "Gemini 3.7 Flash (High)",
+            "Gemini 3 Flash (High)",
+            "Claude Opus 4.5 (High)",
+            "Gemini 4 Helium (XHigh)",
+            "Orchestrator",
+            "my-custom-model",
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(cat_161.resolve_identifier(bad))
+
+    def test_model_encodes_effort_and_fallback_catalog_defaults(self):
+        gcp_cat = agy_catalog.build_catalog(agy_catalog.parse_models_output(GCP_MODELS_TSV), route="gcp")
+        plan_cat = agy_catalog.build_catalog(
+            [
+                ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+                ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+            ],
+            route="plan",
+        )
+        for encoded in (
+            "Gemini Neon (XHigh)",
+            "Gemini 4 Neon (XHigh)",
+            "gemini-4-neon-xhigh",
+            "gemini-3.1-pro-low-thinking",
+            "gemini-3.5-flash",
+        ):
+            with self.subTest(encoded=encoded):
+                self.assertTrue(agy_catalog.model_encodes_effort(encoded, catalog=gcp_cat))
+        for unencoded in (
+            "gemini-4-neon",
+            "gemini-pro-orchestrator",
+            "Orchestrator (Neon)",
+            "Orchestrator (Carbon)",
+            "my-custom-model",
+        ):
+            with self.subTest(unencoded=unencoded):
+                self.assertFalse(agy_catalog.model_encodes_effort(unencoded, catalog=gcp_cat))
+                self.assertFalse(agy_catalog.model_encodes_effort(unencoded, catalog=plan_cat))
+        self.assertEqual(
+            agy_launch.canonicalize_explicit_model_args("gemini-3.5-flash", "high", catalog=gcp_cat),
+            ["--model", "gemini-3.5-flash"],
+        )
+        fb = agy_catalog.fallback_catalog("plan")
+        self.assertEqual((fb.variants[0].slug, fb.variants[0].display_name), ("gemini-4-neon-high", "Gemini Neon (High)"))
+        fb_neon = agy_catalog.fallback_catalog("plan", settings_model="Gemini Neon (XHigh)")
+        self.assertEqual(fb_neon.variants[0].slug, "gemini-4-neon-xhigh")
+
+    def test_agy_models_equivalent_catalog_and_offline_boundaries(self):
+        v161_tsv = "\n".join([
+            "gemini-4-neon-xhigh\tGemini Neon (XHigh)",
+            "gemini-4-neon-high\tGemini Neon (High)",
+            "gemini-4-carbon-high\tGemini Carbon (High)",
+            "gemini-4-hydrogen-xhigh\tGemini Hydrogen (XHigh)",
+            "gemini-helium-xhigh\tGemini Helium (XHigh)",
+            "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+            "gemini-pro-orchestrator\tOrchestrator (Carbon)",
+            "gemini-3.8-flash-high\tGemini 3.8 Flash (High)",
+            "gemini-3.5-flash\tGemini 3.5 Flash (High)",
+            "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+        ]) + "\n"
+        cat_161 = agy_catalog.build_catalog(agy_catalog.parse_models_output(v161_tsv), route="plan")
+        with tempfile.TemporaryDirectory() as empty_dir:
+            empty_env = {"AIPANE_STATE_DIR": empty_dir}
+            # Equivalent pairs (with catalog and offline).
+            for exp, obs, eff_e, eff_o in (
+                ("Gemini 4 Neon (XHigh)", "Gemini Neon (XHigh)", "xhigh", "xhigh"),
+                ("gemini-4-neon-xhigh", "Gemini Neon (XHigh)", "xhigh", "xhigh"),
+                ("Gemini 4 Carbon (High)", "Gemini Carbon (High)", "high", "high"),
+                ("Gemini 4 Hydrogen (XHigh)", "Gemini Hydrogen (XHigh)", "xhigh", "xhigh"),
+                ("Gemini 4 Argon (High)", "Gemini Argon (High)", "high", "high"),
+                ("Gemini 4 Carbon", "Gemini Carbon (High)", "high", "high"),
+                ("Gemini Neon (XHigh)", "Gemini Neon (XHigh)", "", "xhigh"),
+                ("Orchestrator (Neon)", "Orchestrator (Neon)", "", "high"),
+                ("my-custom-model", "my-custom-model", "", ""),
+                ("my-custom-model", "my-custom-model", "", "high"),
+            ):
+                with self.subTest(eq=(exp, obs, eff_e, eff_o)):
+                    self.assertTrue(agy_catalog.agy_models_equivalent(
+                        exp, obs, expected_effort=eff_e, observed_effort=eff_o, catalog=cat_161,
+                    ))
+                    self.assertTrue(agy_catalog.agy_models_equivalent(
+                        exp, obs, expected_effort=eff_e, observed_effort=eff_o, environment=empty_env,
+                    ))
+            self.assertTrue(agy_catalog.agy_models_equivalent(
+                "gemini-pro-orchestrator", "Orchestrator (Carbon)", catalog=cat_161,
+            ))
+            self.assertTrue(agy_catalog.agy_models_equivalent(
+                "gemini-pro-orchestrator-neon", "Orchestrator (Neon)",
+                expected_effort="", observed_effort="high", catalog=cat_161,
+            ))
+            # Non-equivalent pairs MUST fail closed both with catalog and offline.
+            for exp, obs, eff_e, eff_o in (
+                ("Gemini 4 Neon (XHigh)", "Gemini Helium (XHigh)", "xhigh", "xhigh"),
+                ("Gemini 4 Neon (XHigh)", "Gemini Neon (High)", "xhigh", "high"),
+                ("Gemini 4 Neon (High)", "Gemini Neon (High)", "xhigh", "high"),
+                ("Gemini 4 Neon (High)", "Gemini 4 Neon (High)", "xhigh", "high"),
+                ("Gemini Neon", "Gemini Neon", "xhigh", "high"),
+                ("Gemini Neon", "Gemini Neon", "xhigh", ""),
+                ("Gemini Neon (XHigh)", "Gemini Neon (XHigh)", "", "high"),
+                ("Gemini 4 Neon", "Gemini Neon (XHigh)", "", "xhigh"),
+                ("Orchestrator (Neon)", "Orchestrator (Carbon)", "", ""),
+                ("Orchestrator (Neon)", "Orchestrator (Neon)", "high", "low"),
+                ("Orchestrator (Neon)", "Orchestrator (Neon)", "high", ""),
+                ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", "high", "low"),
+                ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", "high", ""),
+                ("Orchestrator", "Orchestrator (Carbon)", "", ""),
+                ("Gemini 3.8 Flash (High)", "Gemini 3.5 Flash (High)", "high", "high"),
+                ("Gemini 3.8 Flash (High)", "Gemini 3.7 Flash (High)", "high", "high"),
+                ("Claude Opus 5.5 (High)", "Claude Opus 4.5 (High)", "high", "high"),
+                ("my-custom-model", "my-custom-model", "high", "low"),
+                ("my-custom-model", "my-custom-model", "high", ""),
+                ("my-custom-model", "Gemini Neon (XHigh)", "", "xhigh"),
+            ):
+                with self.subTest(neq=(exp, obs, eff_e, eff_o)):
+                    self.assertFalse(agy_catalog.agy_models_equivalent(
+                        exp, obs, expected_effort=eff_e, observed_effort=eff_o, catalog=cat_161,
+                    ))
+                    self.assertFalse(agy_catalog.agy_models_equivalent(
+                        exp, obs, expected_effort=eff_e, observed_effort=eff_o, environment=empty_env,
+                    ))
+            # Fixed-effort unsuffixed catalog variant must reject conflicting observed effort.
+            self.assertFalse(agy_catalog.agy_models_equivalent(
+                "gemini-3.5-flash", "gemini-3.5-flash",
+                expected_effort="", observed_effort="low", catalog=cat_161,
+            ))
+
+    def test_load_cached_catalog_memoized_invalidates_on_inode_change_with_same_mtime_and_size(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"AIPANE_STATE_DIR": tmp}
+            path = agy_catalog.catalog_cache_path("plan", env)
+            cat_a = agy_catalog.build_catalog([("gemini-4-neon-high", "Gemini Neon (High)")], route="plan", fetched_at=100.0)
+            cat_b = agy_catalog.build_catalog([("gemini-4-aqua-high", "Gemini Aqua (High)")], route="plan", fetched_at=100.0)
+            agy_catalog.save_cached_catalog(cat_a, environment=env)
+            stat_a = path.stat()
+            first = agy_catalog.load_cached_catalog_memoized("plan", environment=env)
+            self.assertEqual(first.variants[0].slug, "gemini-4-neon-high")
+            # Atomically replace with equal byte length and identical mtime_ns (new inode).
+            agy_catalog.save_cached_catalog(cat_b, environment=env)
+            os.utime(path, ns=(stat_a.st_atime_ns, stat_a.st_mtime_ns))
+            stat_b = path.stat()
+            self.assertEqual((stat_b.st_mtime_ns, stat_b.st_size), (stat_a.st_mtime_ns, stat_a.st_size))
+            self.assertNotEqual(stat_b.st_ino, stat_a.st_ino)
+            second = agy_catalog.load_cached_catalog_memoized("plan", environment=env)
+            self.assertEqual(second.variants[0].slug, "gemini-4-aqua-high")
+
 
 class AgyLauncherEndToEndTests(unittest.TestCase):
     def setUp(self):
@@ -737,6 +927,129 @@ class AgyLauncherEndToEndTests(unittest.TestCase):
         self.assertEqual(native["settings"]["gcp"], {"project": "demo-gcp-proj", "location": "global"})
         self.assertEqual(native["args"][native["args"].index("--model") + 1], "claude-opus-5-5-max")
         self.assertIsNone(native["auto_resume"])
+
+    def test_auto_resume_and_explicit_model_resolve_renamed_gemini4_online_offline_and_custom(self):
+        v161_plan = "\n".join([
+            "gemini-4-neon-xhigh\tGemini Neon (XHigh)",
+            "gemini-4-carbon-high\tGemini Carbon (High)",
+            "gemini-helium-xhigh\tGemini Helium (XHigh)",
+            "gemini-4-hydrogen-xhigh\tGemini Hydrogen (XHigh)",
+            "gemini-pro-orchestrator\tOrchestrator (Carbon)",
+        ]) + "\n"
+        self.plan_models.write_text(v161_plan, encoding="utf-8")
+        # Simulate upgrading the agy binary on disk (invalidating cached binary_signature).
+        self.fake_agy.write_text(FAKE_AGY + "# upgraded to 1.6.1\n", encoding="utf-8")
+        self.fake_agy.chmod(0o755)
+
+        first = self.run_direct(
+            ["--mode", "auto", "--model", "Gemini 4 Neon (XHigh)", "--conversation", SID],
+            AIPANE_AUTO_RESUME="1",
+            AIPANE_AGY_ROUTE="plan",
+        )
+        self.assertEqual(first["args"][first["args"].index("--model") + 1], "gemini-4-neon-xhigh")
+        self.assertNotIn("--effort", first["args"])
+        self.assertEqual(self.models_log.read_text().splitlines(), ["plan"])
+
+        # Second pane immediately reuses the refreshed cache without calling `agy models` again.
+        second = self.run_direct(
+            ["--mode", "auto", "--model", "Gemini 4 Carbon (High)", "--conversation", SID],
+            AIPANE_AUTO_RESUME="1",
+            AIPANE_AGY_ROUTE="plan",
+        )
+        self.assertEqual(second["args"][second["args"].index("--model") + 1], "gemini-4-carbon-high")
+        self.assertEqual(self.models_log.read_text().splitlines(), ["plan"])
+
+        # Custom / unrecognized models pass through verbatim.
+        custom = self.run_direct(["--model", "gemini-api://example.invalid/models/custom-v1"])
+        self.assertEqual(
+            custom["args"][custom["args"].index("--model") + 1],
+            "gemini-api://example.invalid/models/custom-v1",
+        )
+
+        # Offline cold start (no cache + `agy models` fails): narrow Gemini 4 fallback still emits slugs,
+        # while custom/non-Gemini-4 models stay untouched.
+        agy_catalog.catalog_cache_path("plan", self.env()).unlink()
+        offline_neon = self.run_direct(
+            ["--model", "Gemini 4 Neon (XHigh)", "--effort", "xhigh", "--conversation", SID],
+            AIPANE_AUTO_RESUME="1",
+            FAKE_AGY_FAIL_MODELS="1",
+        )
+        self.assertEqual(offline_neon["args"][offline_neon["args"].index("--model") + 1], "gemini-4-neon-xhigh")
+        self.assertNotIn("--effort", offline_neon["args"])
+        offline_argon = self.run_direct(
+            ["--model", "Gemini 4 Argon (High)"],
+            FAKE_AGY_FAIL_MODELS="1",
+        )
+        self.assertEqual(offline_argon["args"][offline_argon["args"].index("--model") + 1], "gemini-4-argon-high")
+        offline_custom = self.run_direct(
+            ["--model", "my-custom-model"],
+            FAKE_AGY_FAIL_MODELS="1",
+        )
+        self.assertEqual(offline_custom["args"][offline_custom["args"].index("--model") + 1], "my-custom-model")
+
+    def test_fetch_live_catalog_double_checked_lock_avoids_thundering_herd(self):
+        import threading
+
+        slow_agy = self.home / ".local/bin/agy-slow"
+        slow_agy.write_text(
+            "#!/usr/bin/env python3\nimport os, sys, time\nfrom pathlib import Path\n"
+            "with open(os.environ['FAKE_AGY_MODELS_LOG'], 'a', encoding='utf-8') as fh:\n"
+            "    fh.write('hit\\n')\n"
+            "time.sleep(0.2)\n"
+            "sys.stdout.write(Path(os.environ['FAKE_AGY_PLAN_MODELS']).read_text(encoding='utf-8'))\n",
+            encoding="utf-8",
+        )
+        slow_agy.chmod(0o755)
+        env = self.env(AIPANE_AGY_BIN=str(slow_agy))
+        agy_catalog.catalog_cache_path("plan", env).unlink(missing_ok=True)
+        results: list[agy_catalog.Catalog] = []
+        errors: list[Exception] = []
+        barrier = threading.Barrier(4)
+
+        def worker():
+            try:
+                barrier.wait(timeout=3)
+                results.append(agy_catalog.fetch_live_catalog(
+                    slow_agy,
+                    route="plan",
+                    env=env,
+                    environment_for_cache=env,
+                    persist=True,
+                    reuse_fresh_cache=True,
+                ))
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=8)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 4)
+        self.assertEqual(self.models_log.read_text().splitlines(), ["hit"])
+
+    def test_manual_resume_reuses_pre_161_saved_model_against_161_catalog(self):
+        v161_plan = "\n".join([
+            "gemini-4-neon-xhigh\tGemini Neon (XHigh)",
+            "gemini-helium-xhigh\tGemini Helium (XHigh)",
+        ]) + "\n"
+        env = self.env()
+        sig = agy_catalog.binary_signature(self.fake_agy)
+        agy_catalog.save_cached_catalog(
+            agy_catalog.build_catalog(
+                agy_catalog.parse_models_output(v161_plan),
+                route="plan",
+                fetched_at=time.time(),
+                binary_sig=sig,
+                source="cache",
+            ),
+            environment=env,
+        )
+        self.save_session(model="Gemini 4 Neon (XHigh)", effort="xhigh", route="plan")
+        native = self.resume_without_prompt(["--conversation", SID])
+        self.assertEqual(native["args"][-4:], ["--model", "gemini-4-neon-xhigh", "--conversation", SID])
+        self.assertNotIn("--effort", native["args"])
 
     def test_three_way_reconciliation_respects_native_slash_model_change_only(self):
         # Step 1: user picks Carbon Medium in text fallback -> saved with last_seen_settings_model = Neon XHigh.

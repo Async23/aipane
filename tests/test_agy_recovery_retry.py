@@ -46,9 +46,19 @@ def report_fixture():
         _write(integration.path, {**record, **scenario["record"]})
     with launches.open("a") as stream:
         print(json.dumps([args.conversation, args.model, args.mode, str(Path.cwd()), record["pid"]]), file=stream)
-    border = "─" * 80
+    border_prefix = scenario.get("border_prefix", "")
+    border = border_prefix + ("─" * 80)
+    if scenario.get("raw_screen") is not None:
+        raw_screen = scenario["raw_screen"]
+        hide = "\033[?25l" if scenario.get("hide_cursor") else ""
+        row_col = scenario.get("cursor_pos", "1;1")
+        print(f"\033[2J\033[H{hide}{raw_screen}\033[{row_col}H", end="", flush=True)
+        return
     prompt = scenario.get("prompt", ">")
-    rendered = f"{border}\r\n{prompt}\r\n{border}\r\nSession: {SID}"
+    if scenario.get("swarm_bar"):
+        rendered = f"{border}\r\n{prompt}\r\n{border}\r\n{scenario['swarm_bar']}\r\n{border}\r\nSession: {SID}"
+    else:
+        rendered = f"{border}\r\n{prompt}\r\n{border}\r\nSession: {SID}"
     if scenario.get("modal"):
         rendered += "\r\n> /exit (quit)   Exit the CLI"
     # Native agy leaves a visible cursor immediately after the prompt marker.
@@ -340,6 +350,218 @@ int main(int argc, char **argv) {
 
     def test_slash_menu_is_left_running(self):
         self.assert_left_running(status=self.wrong, modal=True)
+
+    def test_pending_retry_recovers_pane_with_single_row_swarm_bar(self):
+        # Verbatim Solarized Dark Swarm bar from agy 1.6.1 (1:12.1).
+        swarm_bar = (
+            "\x1b[39m  \x1b[38;2;181;137;0m●\x1b[39m Swarm(Polish bi…)  "
+            "\x1b[38;2;147;161;161mlive-verifier: …\x1b[38;2;131;148;150m · 9 posts · "
+            "\x1b[38;2;38;139;210malt+s\x1b[38;2;131;148;150m board · "
+            "\x1b[38;2;38;139;210malt+x\x1b[38;2;131;148;150m dismiss"
+        )
+        self.scenario(
+            status=self.wrong,
+            border_prefix="\x1b[38;2;7;54;66m",
+            prompt="\x1b[38;2;38;139;210m>\x1b[39m",
+            swarm_bar=swarm_bar,
+        )
+        self.assertEqual(self.recover(1).returncode, 1)
+        self.assert_recovered(self.recover(1, pending=True))
+
+    def test_pending_retry_refuses_short_helium_banner_pane_with_clear_diagnostic(self):
+        subprocess.run([*self.tmux, "resize-window", "-x", "39", "-y", "7"], check=True)
+        banner = "\r\n".join([
+            "     \x1b[38;2;88;110;117minstead.\x1b[39m",
+            "",
+            "",
+            " \x1b[38;2;181;137;0m┃\x1b[39m \x1b[1mIntroducing Gemini Helium\x1b[0m",
+            " \x1b[38;2;181;137;0m┃\x1b[39m The next evolution of Gemini",
+            " \x1b[38;2;181;137;0m┃\x1b[39m models for efficient, fast tasks.",
+            " \x1b[38;2;181;137;0m┃\x1b[39m \x1b[38;2;101;123;131mesc to dismiss\x1b[39m",
+        ])
+        self.assert_left_running(
+            status=self.wrong,
+            raw_screen=banner,
+            hide_cursor=True,
+            cursor_pos="7;18",
+        )
+        state = json.loads((self.home / "state/restore-pending.json").read_text())
+        self.assertIn("Antigravity input prompt is not visible", state["items"][0]["last_error"])
+        self.assertIn("39x7", state["items"][0]["last_error"])
+
+
+class AgyPromptCheckTests(unittest.TestCase):
+    """Deterministic unit tests for Tmux.agy_prompt_check using verbatim agy 1.6.1 ANSI fixtures."""
+
+    def _run_check(
+        self,
+        *,
+        rows: list[str],
+        width: int,
+        y: int,
+        cursor_flag: int = 1,
+        cursor_x: int = 2,
+        cmd: str = "agy",
+        in_mode: int = 0,
+        sync: int = 0,
+        input_off: int = 0,
+        shell_pid: str = "91824",
+    ) -> tuple[str, str]:
+        from recovery import Tmux
+
+        tmux = Tmux(dict(os.environ))
+        header = f"{cmd} {in_mode} {cursor_flag} {cursor_x} {y} {width} {shell_pid} {sync} {input_off}"
+        stdout = "\n".join([header, *rows]) + "\n"
+        tmux.run = lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, stdout, "")
+        return tmux.agy_prompt_check("%1", input_off=bool(input_off))
+
+    def test_accepts_verbatim_light_and_dark_swarm_bar_captures_and_best_of_n_hint(self):
+        light_border = "\x1b[38;2;238;232;213m"
+        dark_border = "\x1b[38;2;7;54;66m"
+        cases = (
+            (
+                "0:8.1-light-done-with-auto-hint",
+                158,
+                light_border,
+                "\x1b[38;2;38;139;210m>\x1b[39m \x1b[38;2;101;123;131mAuto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[39m",
+                "\x1b[39m  \x1b[38;2;133;153;0m●\x1b[39m Swarm(赵翔宇深挖与薪资xQc推断)  \x1b[38;2;88;110;117mDone\x1b[38;2;101;123;131m · 72 posts · \x1b[38;2;38;139;210malt+s\x1b[38;2;101;123;131m board · \x1b[38;2;38;139;210malt+x\x1b[38;2;101;123;131m dismiss\x1b[39m",
+            ),
+            (
+                "0:8.1-dark-bare-prompt",
+                158,
+                dark_border,
+                "\x1b[38;2;38;139;210m>\x1b[39m",
+                "\x1b[39m  \x1b[38;2;133;153;0m●\x1b[39m Swarm(赵翔宇深挖与薪资xQc推断)  \x1b[38;2;147;161;161mDone\x1b[38;2;131;148;150m · 72 posts · \x1b[38;2;38;139;210malt+s\x1b[38;2;131;148;150m board · \x1b[38;2;38;139;210malt+x\x1b[38;2;131;148;150m dismiss\x1b[39m",
+            ),
+            (
+                "1:12.1-dark-amber-no-trailing-reset",
+                79,
+                dark_border,
+                "\x1b[38;2;38;139;210m>\x1b[39m",
+                "\x1b[39m  \x1b[38;2;181;137;0m●\x1b[39m Swarm(Polish bi…)  \x1b[38;2;147;161;161mlive-verifier: …\x1b[38;2;131;148;150m · 9 posts · \x1b[38;2;38;139;210malt+s\x1b[38;2;131;148;150m board · \x1b[38;2;38;139;210malt+x\x1b[38;2;131;148;150m dismiss",
+            ),
+            (
+                "1:13.2-light-cjk-preview",
+                158,
+                light_border,
+                "\x1b[38;2;38;139;210m>\x1b[39m",
+                "\x1b[39m  \x1b[38;2;181;137;0m●\x1b[39m Swarm(理清李名弈角色与立场)  \x1b[38;2;88;110;117mwechat-scout: @coordinator [done] 【切片 1：本机微信全量线索】只读调查完成。 ### 1. …\x1b[38;2;101;123;131m · 8 posts · \x1b[38;2;38;139;210malt+s\x1b[38;2;101;123;131m board · \x1b[38;2;38;139;210malt+x\x1b[38;2;101;123;131m dismiss",
+            ),
+            (
+                "1:22.1-dark-amber-75w",
+                75,
+                dark_border,
+                "\x1b[38;2;38;139;210m>\x1b[39m",
+                "\x1b[39m  \x1b[38;2;181;137;0m●\x1b[39m Swarm(Reorg…)  \x1b[38;2;147;161;161mvault-archive: …\x1b[38;2;131;148;150m · 6 posts · \x1b[38;2;38;139;210malt+s\x1b[38;2;131;148;150m board · \x1b[38;2;38;139;210malt+x\x1b[38;2;131;148;150m dismiss",
+            ),
+            (
+                "untitled-1-post-best-of-n-hint",
+                80,
+                dark_border,
+                "\x1b[38;2;38;139;210m>\x1b[39m \x1b[38;2;101;123;131mBest-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)\x1b[39m",
+                "\x1b[39m  \x1b[38;2;133;153;0m●\x1b[39m Swarm()  \x1b[38;2;147;161;161mDone\x1b[38;2;131;148;150m · 1 post · \x1b[38;2;38;139;210malt+s\x1b[38;2;131;148;150m board",
+            ),
+            (
+                "narrow-truncated-swarm-title",
+                26,
+                dark_border,
+                "\x1b[38;2;38;139;210m>\x1b[39m",
+                "\x1b[39m  \x1b[38;2;181;137;0m●\x1b[39m Swarm(Long task title…",
+            ),
+        )
+        for name, width, bprefix, prompt, swarm_bar in cases:
+            with self.subTest(case=name):
+                border = bprefix + ("─" * width)
+                rows = [
+                    " ┃ esc to dismiss",
+                    border,
+                    prompt,
+                    border,
+                    swarm_bar,
+                    border,
+                    "status line 1",
+                    "status line 2",
+                ]
+                pid, err = self._run_check(rows=rows, width=width, y=2)
+                self.assertEqual((pid, err), ("91824", ""))
+
+    def test_rejects_spoofed_swarm_bar_active_workers_and_quoted_history(self):
+        width = 80
+        dark_border = "\x1b[38;2;7;54;66m" + ("─" * width)
+        plain_border = "─" * width
+        native_swarm = (
+            "\x1b[39m  \x1b[38;2;133;153;0m●\x1b[39m Swarm(Task)  "
+            "\x1b[38;2;147;161;161mDone\x1b[38;2;131;148;150m · 3 posts · "
+            "\x1b[38;2;38;139;210malt+s\x1b[38;2;131;148;150m board · "
+            "\x1b[38;2;38;139;210malt+x\x1b[38;2;131;148;150m dismiss\x1b[39m"
+        )
+        plain_swarm = "  ● Swarm(Task)  Done · 3 posts · alt+s board · alt+x dismiss"
+        prompt = "\x1b[38;2;38;139;210m>\x1b[39m"
+
+        # 1. Pasted multiline draft with plain border + plain Swarm bar inside colored editor.
+        pid, err = self._run_check(
+            rows=["", dark_border, prompt, plain_border, plain_swarm, dark_border, "status"],
+            width=width, y=2,
+        )
+        self.assertEqual((pid, err), ("", "could not confirm an empty Antigravity input prompt"))
+
+        # 2. Uncolored fixture borders + plain pasted Swarm bar (no native SGR around ●).
+        pid, err = self._run_check(
+            rows=["", plain_border, ">", plain_border, plain_swarm, plain_border, "status"],
+            width=width, y=2,
+        )
+        self.assertEqual((pid, err), ("", "could not confirm an empty Antigravity input prompt"))
+
+        # 3. Multi-row active Swarm (running worker row below Swarm bar before closing border).
+        pid, err = self._run_check(
+            rows=[
+                "", dark_border, prompt, dark_border, native_swarm,
+                "  \x1b[38;2;38;139;210m⠋\x1b[39m worker-1  running tool",
+                dark_border, "status",
+            ],
+            width=width, y=2,
+        )
+        self.assertEqual((pid, err), ("", "could not confirm an empty Antigravity input prompt"))
+
+        # 4. Quoted prompt + colored Swarm bar scrolled up in history (real prompt borders below y+3).
+        pid, err = self._run_check(
+            rows=[
+                "", dark_border, prompt, dark_border, native_swarm, dark_border,
+                "assistant output", dark_border, prompt, dark_border, "status",
+            ],
+            width=width, y=2,
+        )
+        self.assertEqual((pid, err), ("", "could not confirm an empty Antigravity input prompt"))
+
+    def test_rejects_short_helium_banner_captures_with_invisible_prompt_diagnostic(self):
+        # Verbatim 0:1.4 (25x7) and 1:11.6 (39x7) captures from agy 1.6.1.
+        pane_0_1_4 = [
+            "     \x1b[38;2;88;110;117m(XHigh)\" instead.\x1b[39m",
+            "",
+            "",
+            " \x1b[38;2;181;137;0m┃\x1b[39m \x1b[1mIntroducing Gemini\x1b[0m",
+            " \x1b[38;2;181;137;0m┃\x1b[39m \x1b[1mHelium\x1b[0m",
+            " \x1b[38;2;181;137;0m┃\x1b[39m The next evolution",
+            " \x1b[38;2;181;137;0m┃\x1b[39m of Gemini models for",
+        ]
+        pid, err = self._run_check(rows=pane_0_1_4, width=25, y=6, cursor_flag=0, cursor_x=23)
+        self.assertEqual(pid, "")
+        self.assertIn("Antigravity input prompt is not visible", err)
+        self.assertIn("25x7", err)
+
+        pane_1_11_6 = [
+            "     \x1b[38;2;88;110;117minstead.\x1b[39m",
+            "",
+            "",
+            " \x1b[38;2;181;137;0m┃\x1b[39m \x1b[1mIntroducing Gemini Helium\x1b[0m",
+            " \x1b[38;2;181;137;0m┃\x1b[39m The next evolution of Gemini",
+            " \x1b[38;2;181;137;0m┃\x1b[39m models for efficient, fast tasks.",
+            " \x1b[38;2;181;137;0m┃\x1b[39m \x1b[38;2;101;123;131mesc to dismiss\x1b[39m",
+        ]
+        pid, err = self._run_check(rows=pane_1_11_6, width=39, y=6, cursor_flag=0, cursor_x=17)
+        self.assertEqual(pid, "")
+        self.assertIn("Antigravity input prompt is not visible", err)
+        self.assertIn("39x7", err)
 
 
 if __name__ == "__main__":

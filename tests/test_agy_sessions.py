@@ -798,6 +798,139 @@ class AntigravityTests(unittest.TestCase):
                     ["--sandbox", "--add-dir", str(self.root), *flag],
                 )
 
+    def test_resume_command_omits_effort_for_variant_slugs_and_resolves_local_catalog(self):
+        import agy_catalog
+        home = self.durable_session()
+        for model, effort in (
+            ("gemini-4-neon-xhigh", "xhigh"),
+            ("gemini-3.1-pro-low-thinking", "low"),
+        ):
+            with self.subTest(model=model):
+                cmd = agy.resume_command(SID, str(self.cwd), {
+                    "agy_home": str(home), "agy_model": model, "agy_effort": effort,
+                })
+                self.assertNotIn("--effort", shlex.split(cmd))
+                self.assertIn(model, shlex.split(cmd))
+
+        # When local cached catalog exists for active CLI home, display names resolve to stable slugs
+        # and fixed-effort unsuffixed slugs like gemini-3.5-flash also suppress --effort.
+        with patch.dict(os.environ, self.env):
+            agy_catalog.save_cached_catalog(
+                agy_catalog.build_catalog(
+                    [
+                        ("gemini-4-neon-xhigh", "Gemini Neon (XHigh)"),
+                        ("gemini-3.5-flash", "Gemini 3.5 Flash (High)"),
+                    ],
+                    route="plan",
+                    fetched_at=100.0,
+                ),
+                environment=self.env,
+            )
+            cmd = agy.resume_command(SID, str(self.cwd), {
+                "agy_home": str(home), "agy_model": "Gemini 4 Neon (XHigh)",
+                "agy_effort": "xhigh", "agy_route": "plan",
+            })
+            tokens = shlex.split(cmd)
+            self.assertEqual(tokens[tokens.index("--model") + 1], "gemini-4-neon-xhigh")
+            self.assertNotIn("--effort", tokens)
+
+            flash_cmd = agy.resume_command(SID, str(self.cwd), {
+                "agy_home": str(home), "agy_model": "gemini-3.5-flash",
+                "agy_effort": "high", "agy_route": "plan",
+            })
+            self.assertNotIn("--effort", shlex.split(flash_cmd))
+
+    def test_recovery_executor_verifies_renamed_gemini4_and_rejects_helium_fallback(self):
+        import agy_catalog
+        import recovery
+
+        class FakeTmux:
+            def __init__(self):
+                self.commands = ["python3", "agy", "agy", "agy"]
+                self.index = 0
+                self.activity = type("A", (), {"inspect": lambda _s, _t: None})()
+
+            def current_command(self, _target):
+                value = self.commands[min(self.index, len(self.commands) - 1)]
+                self.index += 1
+                return value
+
+            def pane_identity(self, _target):
+                return ("%1", "/tmp/agy-test", "111")
+
+            def run(self, *args, **_kw):
+                return subprocess.CompletedProcess(args, 0, "/dev/ttys999\n", "")
+
+            def capture_failure(self, _target):
+                return "failed"
+
+        base_item = {
+            "target": "s:1.1", "tool": "agy", "kind": "resume", "restorable": True,
+            "cwd": str(self.cwd), "sid": SID,
+            "command": f"AIPANE_AUTO_RESUME=1 aipane-agy-launch --conversation {SID}",
+            "agy_home": str(agy.cli_home(self.env)),
+            "agy_model": "Gemini 4 Neon (XHigh)",
+            "agy_effort": "xhigh",
+            "agy_mode": "auto",
+            "agy_agent": "",
+            "agy_route": "plan",
+        }
+        executor = recovery.RestoreExecutor({
+            **self.env,
+            "AI_RESTORE_VERIFY_TIMEOUT": "0.5",
+            "AI_RESTORE_VERIFY_STABILITY": "0.01",
+            "AI_RESTORE_POLL_INTERVAL": "0.01",
+        })
+        reader = partial(agy.current_session, reader=lambda _pid: self.process)
+        with patch.object(agy, "current_session", wraps=reader):
+            # 1. Renamed 1.6.1 label verifies offline (without catalog).
+            self.status(model={"id": "Gemini Neon (XHigh)", "display_name": "Gemini Neon (XHigh)", "effort": "xhigh"})
+            executor.tmux = FakeTmux()
+            verified, failures, blocked = executor.verify_round([
+                recovery.Attempt(item=dict(base_item), grok_offset=None, existing_process=False, verify_timeout=0.5, sent=True)
+            ])
+            self.assertEqual((len(verified), failures, blocked), (1, {}, {}))
+
+            # 2. Renamed 1.6.1 label also verifies with 1.6.1 cached catalog.
+            agy_catalog.save_cached_catalog(
+                agy_catalog.build_catalog(
+                    [("gemini-4-neon-xhigh", "Gemini Neon (XHigh)"), ("gemini-helium-xhigh", "Gemini Helium (XHigh)")],
+                    route="plan", fetched_at=100.0,
+                ),
+                environment=self.env,
+            )
+            executor.tmux = FakeTmux()
+            verified, failures, blocked = executor.verify_round([
+                recovery.Attempt(item=dict(base_item), grok_offset=None, existing_process=False, verify_timeout=0.5, sent=True)
+            ])
+            self.assertEqual((len(verified), failures, blocked), (1, {}, {}))
+
+            # 3. Silent fallback to Gemini Helium (XHigh) MUST NOT verify.
+            self.status(model={"id": "Gemini Helium (XHigh)", "display_name": "Gemini Helium (XHigh)", "effort": "xhigh"})
+            executor.tmux = FakeTmux()
+            verified, failures, _ = executor.verify_round([
+                recovery.Attempt(item=dict(base_item), grok_offset=None, existing_process=False, verify_timeout=0.08, sent=True)
+            ])
+            self.assertEqual(len(verified), 0)
+            self.assertEqual(len(failures), 1)
+
+            # 4. Same display label with conflicting observed effort must NOT match even when expected effort is "".
+            self.status(model={"id": "Gemini Neon (XHigh)", "display_name": "Gemini Neon (XHigh)", "effort": "high"})
+            current = executor.agy_session(base_item)
+            self.assertIsNotNone(current)
+            self.assertFalse(executor.agy_config_matches(
+                {**base_item, "agy_model": "Gemini Neon (XHigh)", "agy_effort": ""},
+                current,
+            ))
+            # Non-effort-encoding Orchestrator with unspecified expected effort still accepts observed effort.
+            self.status(model={"id": "Orchestrator (Neon)", "display_name": "Orchestrator (Neon)", "effort": "high"})
+            orch_current = executor.agy_session(base_item)
+            self.assertIsNotNone(orch_current)
+            self.assertTrue(executor.agy_config_matches(
+                {**base_item, "agy_model": "Orchestrator (Neon)", "agy_effort": ""},
+                orch_current,
+            ))
+
 
 if __name__ == "__main__":
     unittest.main()

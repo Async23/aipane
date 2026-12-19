@@ -30,6 +30,8 @@ from agy_catalog import (
     is_cache_stale,
     load_cached_catalog,
     load_quota_snapshot,
+    model_encodes_effort,
+    offline_gemini4_slug,
     quota_group_for_model,
     quota_snapshot_path,
     state_dir,
@@ -586,6 +588,7 @@ def get_catalog_for_route(
             env=route_env,
             environment_for_cache=base_env,
             persist=True,
+            reuse_fresh_cache=not force_refresh,
         )
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         if cached is not None:
@@ -1793,22 +1796,94 @@ def run_interactive_picker(
 def canonicalize_explicit_model_args(
     model: str | None,
     effort: str | None,
+    *,
+    catalog: Catalog | None = None,
 ) -> list[str]:
-    """Emit legal agy --model/--effort args respecting v1.5.13 validation rules.
+    """Emit legal agy --model/--effort args respecting v1.5.13+ validation rules.
 
-    Verified empirically: passing --effort alongside a display name that already
-    encodes effort (e.g. 'Gemini 4 Neon (XHigh)') fails even when effort matches.
+    Verified empirically: passing --effort alongside a display name or variant slug
+    that already encodes effort fails even when effort matches.
     """
     args: list[str] = []
     if model:
         args.extend(["--model", model])
-        if effort and not agy_sessions.FIXED_VARIANT_SUFFIX.search(model):
-            # Also avoid redundant --effort when model is already a variant slug ending in -<effort>.
-            if not re.search(r"-(low|medium|high|xhigh|max)(-thinking)?$", model, re.I):
-                args.extend(["--effort", effort])
+        if effort and not model_encodes_effort(model, catalog=catalog):
+            args.extend(["--effort", effort])
     elif effort:
         args.extend(["--effort", effort])
     return args
+
+
+def _resolve_model_candidate(
+    catalog: Catalog,
+    model: str,
+    effort: str | None,
+) -> tuple[ModelVariant | None, str | None]:
+    variant = catalog.resolve_identifier(model)
+    if variant is not None:
+        return variant, (None if variant.effort else effort)
+    canonical_effort = _canonical_effort_lock(effort)
+    if canonical_effort:
+        match = catalog.resolve_family_and_effort(model, canonical_effort)
+        if match is None:
+            match = catalog.resolve_identifier(f"{model}-{canonical_effort}")
+        if match is not None and match.effort == canonical_effort:
+            return match, None
+    return None, effort
+
+
+def resolve_explicit_model_for_launch(
+    model: str | None,
+    effort: str | None,
+    *,
+    binary: Path,
+    route_cfg: RouteConfig,
+    base_env: dict[str, str],
+    allow_live_refresh: bool = True,
+) -> tuple[str | None, str | None, Catalog | None]:
+    """Resolve an explicit or auto-recovered model identifier to a stable catalog slug."""
+    if not model or not isinstance(model, str):
+        return model, effort, None
+    stripped = model.strip()
+    if not stripped:
+        return None, effort, None
+
+    sig = binary_signature(binary)
+    catalog = load_cached_catalog(route_cfg.name, environment=base_env)
+    sig_changed = bool(catalog is not None and sig and catalog.binary_signature != sig)
+    variant, next_effort = (
+        _resolve_model_candidate(catalog, stripped, effort)
+        if catalog is not None
+        else (None, effort)
+    )
+
+    if allow_live_refresh and (
+        catalog is None
+        or sig_changed
+        or (variant is None and is_cache_stale(catalog, sig))
+    ):
+        route_env, extra_args = build_route_environment(route_cfg, base_env)
+        try:
+            catalog = fetch_live_catalog(
+                binary,
+                route=route_cfg.name,
+                extra_args=extra_args,
+                env=route_env,
+                environment_for_cache=base_env,
+                persist=True,
+                reuse_fresh_cache=True,
+            )
+            variant, next_effort = _resolve_model_candidate(catalog, stripped, effort)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+
+    if variant is not None:
+        return variant.slug, next_effort, catalog
+
+    synthesized = offline_gemini4_slug(stripped, effort)
+    if synthesized is not None:
+        return synthesized, None, catalog
+    return stripped, effort, catalog
 
 
 def _maybe_quarantine_shadowed_db(session_id: str | None, env: dict[str, str]) -> None:
@@ -1850,6 +1925,7 @@ def launch(argv: list[str], *, launcher_script: Path, env: dict[str, str] | None
                 env=route_env,
                 environment_for_cache=base_env,
                 persist=True,
+                reuse_fresh_cache=True,
             )
         except (OSError, ValueError, subprocess.SubprocessError):
             return 1
@@ -1915,9 +1991,23 @@ def launch(argv: list[str], *, launcher_script: Path, env: dict[str, str] | None
             route_name = "plan"
         route_cfg = routes[route_name]
         chosen_model = parsed.model
+        chosen_effort = parsed.effort
         if automatic_recovery and chosen_model is None and saved.model:
             chosen_model = saved.model
-        model_args = canonicalize_explicit_model_args(chosen_model, parsed.effort)
+            if chosen_effort is None and saved.effort:
+                chosen_effort = saved.effort
+        resolved_model, resolved_effort, resolved_catalog = resolve_explicit_model_for_launch(
+            chosen_model,
+            chosen_effort,
+            binary=binary,
+            route_cfg=route_cfg,
+            base_env=base_env,
+        )
+        model_args = canonicalize_explicit_model_args(
+            resolved_model,
+            resolved_effort,
+            catalog=resolved_catalog,
+        )
     else:
         if manual_sid:
             agy_sessions.check_manual_resume(manual_sid, cli_home(base_env), base_env)

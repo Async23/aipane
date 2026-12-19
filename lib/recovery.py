@@ -63,6 +63,42 @@ AUTO_RESUME_PREFIX = "AIPANE_AUTO_RESUME=1 "
 AGY_INPUT_OWNER = "@aipane-recovery-input-owner"
 AGY_INPUT_STATE = ("#{pid}/#{pane_id}/#{pane_pid}/#{pane_current_command}/#{pane_in_mode}/"
                    "#{pane_synchronized}/#{pane_input_off}/#{" + AGY_INPUT_OWNER + "}")
+UNIQUE_SESSION_TOOLS = frozenset({"codex", "agy", "mcode"})
+_SGR_RE = re.compile(r"\x1b\[[0-9;:]*m")
+_SGR_PARAM_RE = re.compile(r"\x1b\[([0-9;:]*)m")
+_TRAILING_RESET_SGR_RE = re.compile(r"(?:\x1b\[(?:0|39)m)+$")
+_SWARM_BAR_PREFIX_RE = re.compile(
+    r"^(?:\x1b\[[0-9;:]*m)*  \x1b\[([0-9;:]+)m●\x1b\[[0-9;:]*m Swarm\("
+)
+_SWARM_BAR_MARKER_RE = re.compile(
+    r"(?:\b\d+\s+posts?\b|\balt\+s\b|\bboard\b|\bdismiss\b|…$)"
+)
+
+
+def _is_color_sgr(params: str) -> bool:
+    return bool(params) and params not in {"0", "39", "49"}
+
+
+def _normalize_border_ansi(row: str) -> str:
+    return _TRAILING_RESET_SGR_RE.sub("", row)
+
+
+def _is_native_swarm_bar(raw_row: str) -> bool:
+    """Verify a native single-row agy Swarm footer (never plain pasted draft text)."""
+    match = _SWARM_BAR_PREFIX_RE.match(raw_row)
+    if not match or not _is_color_sgr(match.group(1)):
+        return False
+    plain = _SGR_RE.sub("", raw_row)
+    if not plain.startswith("  ● Swarm("):
+        return False
+    tail_raw = raw_row[match.end():]
+    tail_plain = plain[len("  ● Swarm("):]
+    if ")  " in tail_plain:
+        _, _, after_title = tail_plain.partition(")  ")
+        if not _SWARM_BAR_MARKER_RE.search(after_title):
+            return False
+        return any(_is_color_sgr(item.group(1)) for item in _SGR_PARAM_RE.finditer(tail_raw))
+    return tail_plain.endswith("…") or tail_plain.endswith("…)")
 
 
 class RestoreExecutionError(RuntimeError):
@@ -348,44 +384,64 @@ class Tmux:
         completed = self.run("capture-pane", "-p", "-t", target)
         return completed.stdout if completed.returncode == 0 else ""
 
-    def agy_prompt_shell_pid(self, target: str, *, input_off: bool = False) -> str:
-        """Return the enclosing shell PID only at the native editor's empty prompt."""
+    def agy_prompt_check(self, target: str, *, input_off: bool = False) -> tuple[str, str]:
+        """Return (enclosing shell PID, "") only at the native editor's empty prompt."""
         # One tmux command queue reads the cursor and screen. History can quote
         # an entire prompt, so only the active, single-line editor counts.
+        default_error = "could not confirm an empty Antigravity input prompt"
         fmt = ("#{pane_current_command} #{pane_in_mode} #{cursor_flag} #{cursor_x} "
                "#{cursor_y} #{pane_width} #{pane_pid} #{pane_synchronized} #{pane_input_off}")
         result = self.run("display-message", "-p", "-t", target, fmt, ";",
                           "capture-pane", "-e", "-p", "-t", target)
         rows = result.stdout.splitlines()
         fields = rows.pop(0).split() if rows else []
-        if (result.returncode or len(fields) != 9 or fields[:4] != ["agy", "0", "1", "2"]
-                or fields[7:] != ["0", str(int(input_off))]):
-            return ""
-        if not all(field.isdigit() for field in fields[4:]):
-            return ""
-        y, width = int(fields[4]), int(fields[5])
-        if not 0 < y < len(rows) - 1:
-            return ""
-        sgr = re.compile(r"\x1b\[[0-9;:]*m")
+        if (result.returncode or len(fields) != 9
+                or fields[0] != "agy" or fields[1] != "0"
+                or fields[7:] != ["0", str(int(input_off))]
+                or not all(field.isdigit() for field in fields[2:7])):
+            return "", default_error
+        cursor_flag, cursor_x, y, width = (int(fields[2]), int(fields[3]), int(fields[4]), int(fields[5]))
         border = "─" * width
-        if any(sgr.sub("", rows[i]) != border for i in (y - 1, y + 1)):
-            return ""
-        if any(sgr.sub("", row) == border for row in rows[y + 2:]):
-            return ""
-        prompt = sgr.sub("", rows[y])
+        if cursor_flag == 0 and (len(rows) < 3 or not any(_SGR_RE.sub("", row) == border for row in rows)):
+            return "", (
+                f"Antigravity input prompt is not visible (pane is {width}x{len(rows)} "
+                "or covered by a banner/overlay; resize/zoom the pane or dismiss the banner and retry)"
+            )
+        if cursor_flag != 1 or cursor_x != 2 or not 0 < y < len(rows) - 1:
+            return "", default_error
+        if any(_SGR_RE.sub("", rows[i]) != border for i in (y - 1, y + 1)):
+            return "", default_error
+        top_border = _normalize_border_ansi(rows[y - 1])
+        if _normalize_border_ansi(rows[y + 1]) != top_border:
+            return "", default_error
+        after_start = y + 2
+        if (y + 3 < len(rows)
+                and _SGR_RE.sub("", rows[y + 3]) == border
+                and _normalize_border_ansi(rows[y + 3]) == top_border
+                and _is_native_swarm_bar(rows[y + 2])):
+            after_start = y + 4
+        if any(_SGR_RE.sub("", row) == border for row in rows[after_start:]):
+            return "", default_error
+        prompt = _SGR_RE.sub("", rows[y])
         if prompt == ">":
-            return fields[6]
+            return fields[6], ""
         # A copied mode hint in an editable draft has the input's color.
         # Native hint text has its own color, beginning after the prompt space.
         hint = prompt.removeprefix("> ")
         if hint == prompt or not re.search(r" \x1b\[[0-9;:]+m", rows[y]):
-            return ""
+            return "", default_error
         for known in ("Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
                       "Plan mode: research & plan only (shift+tab to cycle)",
-                      "Accept-edits mode: file edits auto-approved (shift+tab to cycle)"):
+                      "Accept-edits mode: file edits auto-approved (shift+tab to cycle)",
+                      "Best-of-N mode: parallel arms, /model to pick models (shift+tab to cycle)"):
             if hint == known or (hint.endswith("...") and "mode: " in hint and known.startswith(hint[:-3])):
-                return fields[6]
-        return ""
+                return fields[6], ""
+        return "", default_error
+
+    def agy_prompt_shell_pid(self, target: str, *, input_off: bool = False) -> str:
+        """Return the enclosing shell PID only at the native editor's empty prompt."""
+        shell_pid, _ = self.agy_prompt_check(target, input_off=input_off)
+        return shell_pid
 
     @contextmanager
     def hold_agy_input(self, item: dict, shell_pid: str):
@@ -910,15 +966,25 @@ class RestoreExecutor:
                     agent = arg.removeprefix("--agent=")
         return agent
 
-    @staticmethod
-    def agy_config_matches(item: dict[str, Any], current: dict) -> bool:
+    def agy_config_matches(self, item: dict[str, Any], current: dict) -> bool:
+        from agy_catalog import agy_models_equivalent
         from agy_sessions import recovery_metadata
         metadata = recovery_metadata(current)
         agent = RestoreExecutor._agy_expected_agent(item)
         if agent is not None and current.get("agent_name") != agent:
             return False
+        expected_model = item.get("agy_model", "")
+        if expected_model and not agy_models_equivalent(
+            expected_model,
+            metadata.get("agy_model", ""),
+            expected_effort=item.get("agy_effort", ""),
+            observed_effort=metadata.get("agy_effort", ""),
+            route=item.get("agy_route", "") or metadata.get("agy_route", ""),
+            environment=self.environment,
+        ):
+            return False
         return all(not item.get(key) or metadata.get(key) == item[key]
-                   for key in AGY_RECOVERY_FIELDS if key not in {"agy_home", "agy_agent"})
+                   for key in AGY_RECOVERY_FIELDS if key not in {"agy_home", "agy_agent", "agy_model"})
 
     @staticmethod
     def _item_pane_key(item: dict[str, Any]) -> tuple[str, str, str]:
@@ -927,14 +993,22 @@ class RestoreExecutor:
             return str(guard["socket_path"]), str(guard["server_pid"]), str(guard["pane_id"])
         return pane_key(item)
 
-    @staticmethod
-    def _agy_matches_pending_intent(item: dict[str, Any], prior: dict[str, Any]) -> bool:
-        return (
-            ("agy_agent" in item) == ("agy_agent" in prior)
-            and RestoreExecutor._agy_expected_agent(item) == RestoreExecutor._agy_expected_agent(prior)
-            and all(item.get(key, "") == prior.get(key, "")
-                    for key in AGY_RECOVERY_FIELDS if key != "agy_home")
-        )
+    def _agy_matches_pending_intent(self, item: dict[str, Any], prior: dict[str, Any]) -> bool:
+        from agy_catalog import agy_models_equivalent
+        if (("agy_agent" in item) != ("agy_agent" in prior)
+                or RestoreExecutor._agy_expected_agent(item) != RestoreExecutor._agy_expected_agent(prior)):
+            return False
+        if not agy_models_equivalent(
+            item.get("agy_model", ""),
+            prior.get("agy_model", ""),
+            expected_effort=item.get("agy_effort", ""),
+            observed_effort=prior.get("agy_effort", ""),
+            route=item.get("agy_route", "") or prior.get("agy_route", ""),
+            environment=self.environment,
+        ):
+            return False
+        return all(item.get(key, "") == prior.get(key, "")
+                   for key in AGY_RECOVERY_FIELDS if key not in {"agy_home", "agy_model"})
 
     def agy_ready(self, item: dict[str, Any]) -> bool:
         current = self.agy_session(item)
@@ -975,9 +1049,9 @@ class RestoreExecutor:
         target = item["pane_id"]
         if session_writers(item["sid"], current["agy_home"], self.environment) - {current["pid"]}:
             return None, "Antigravity conversation is also open in another process"
-        shell_pid = self.tmux.agy_prompt_shell_pid(target)
+        shell_pid, prompt_error = self.tmux.agy_prompt_check(target)
         if not shell_pid:
-            return None, "could not confirm an empty Antigravity input prompt"
+            return None, prompt_error
         shell = process_info(int(shell_pid))
         if (not shell or not shell["executable"] or shell["executable"].lower() not in SHELL_COMMANDS
                 or shell["tty"] != current.get("tty") or shell["foreground"]):
@@ -1559,7 +1633,33 @@ class RestoreExecutor:
             preserve_identity=False,
         )
         pending_by_id = {item["recovery_id"]: item for item in pending}
-        selected = {item["target"]: item for item in pending if item["pane_id"] in {p["pane_id"] for p in exact_items}}
+        exact_keys = {pane_key(item) for item in exact_items}
+        exact_sessions = {
+            session_identity(item, self.environment)
+            for item in exact_items
+            if item.get("restorable") is True and item["tool"] in UNIQUE_SESSION_TOOLS and item.get("sid")
+        }
+        superseded_resolutions: dict[str, tuple[str, str]] = {}
+        for item in list(pending_by_id.values()):
+            if (
+                pane_key(item) in exact_keys
+                or item["tool"] not in UNIQUE_SESSION_TOOLS
+                or not item.get("sid")
+                or session_identity(item, self.environment) not in exact_sessions
+            ):
+                continue
+            expected_identity = (item.get("pane_id"), item.get("socket_path"), item.get("server_pid"))
+            is_live = bool(
+                all(expected_identity)
+                and self.tmux.pane_identity(item["pane_id"]) == expected_identity
+            )
+            if not is_live:
+                pending_by_id.pop(item["recovery_id"], None)
+                superseded_resolutions[item["recovery_id"]] = (
+                    "superseded",
+                    "replaced by a newly confirmed restart of the same session in a newer pane",
+                )
+        selected = {item["target"]: item for item in pending_by_id.values() if pane_key(item) in exact_keys}
         exact_ids = {item["recovery_id"] for item in selected.values()}
         for planned in exact_items:
             item = selected[planned["target"]]
@@ -1569,7 +1669,10 @@ class RestoreExecutor:
             item["server_pid"] = guard["server_pid"]
 
         # Durable intent must exist before the first destructive tmux operation.
-        self.store.save(list(pending_by_id.values()))
+        self.store.save(
+            list(pending_by_id.values()),
+            resolutions=superseded_resolutions or None,
+        )
         disabled_windows = self.tmux.disable_synchronized_windows(exact_items)
         self.assert_exact_guards(exact_items, prior_pending=prior_pending)
 

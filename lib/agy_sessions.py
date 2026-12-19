@@ -26,11 +26,16 @@ import time
 import uuid
 from urllib.parse import unquote, urlparse
 
+from agy_catalog import (
+    FIXED_VARIANT_SUFFIX,
+    load_cached_catalog_memoized,
+    model_encodes_effort,
+)
+
 SID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 MODES = {"auto", "plan", "accept-edits"}
 EFFORTS = {"low", "medium", "high", "xhigh", "max"}
 ROUTES = {"plan", "gcp"}
-FIXED_VARIANT_SUFFIX = re.compile(r"\((low|medium|high|xhigh|extra|max)\)$", re.I)
 AGY_RECOVERY_FIELDS = ("agy_home", "agy_model", "agy_effort", "agy_mode", "agy_agent", "agy_route")
 
 
@@ -473,26 +478,58 @@ def session_exists(sid: str, cwd: str, home: Path, *, allow_shadowed: bool = Fal
         return False
 
 
+def _cached_catalog_for_resume(home: Path, route: str, raw_model: str):
+    """Consult the local route catalog only when agy_home matches the active CLI home."""
+    try:
+        if home.resolve() != cli_home().resolve():
+            return None, None
+    except OSError:
+        return None, None
+    routes = [route] if route in ROUTES else ["plan", "gcp"]
+    first_catalog = None
+    for candidate in routes:
+        catalog = load_cached_catalog_memoized(candidate)
+        if catalog is None:
+            continue
+        if first_catalog is None:
+            first_catalog = catalog
+        variant = catalog.resolve_identifier(raw_model)
+        if variant is not None:
+            return catalog, variant
+    return first_catalog, None
+
+
 def resume_command(sid: str, cwd: str, metadata: dict, base="agy") -> str:
     home = Path(metadata.get("agy_home") or cli_home())
     args = shlex.split(base)
     if not session_exists(sid, cwd, home, allow_shadowed=uses_agy_launcher(args)):
         raise ValueError("Antigravity session is missing, internal, or belongs to another workspace")
+    raw_model = metadata.get("agy_model")
+    if raw_model:
+        if not isinstance(raw_model, str) or len(raw_model) > 256 or any(ord(c) < 32 for c in raw_model):
+            raise ValueError("invalid Antigravity agy_model")
+    catalog, variant = (
+        _cached_catalog_for_resume(home, str(metadata.get("agy_route") or ""), raw_model)
+        if raw_model
+        else (None, None)
+    )
+    resolved_model = variant.slug if variant is not None else raw_model
     for flag, key, allowed in [("--effort", "agy_effort", EFFORTS), ("--mode", "agy_mode", MODES)]:
         value = metadata.get(key)
         if value:
             if value not in allowed:
                 raise ValueError(f"invalid Antigravity {key}")
-            if key == "agy_effort" and FIXED_VARIANT_SUFFIX.search(str(metadata.get("agy_model", ""))):
+            if key == "agy_effort" and model_encodes_effort(resolved_model, catalog=catalog):
                 # Model variants whose selector ID already encodes effort reject --effort.
                 continue
             args.extend([flag, value])
-    for flag, key in [("--model", "agy_model"), ("--agent", "agy_agent")]:
-        value = metadata.get(key)
-        if value:
-            if not isinstance(value, str) or len(value) > 256 or any(ord(c) < 32 for c in value):
-                raise ValueError(f"invalid Antigravity {key}")
-            args.extend([flag, value])
+    if resolved_model:
+        args.extend(["--model", resolved_model])
+    agent_value = metadata.get("agy_agent")
+    if agent_value:
+        if not isinstance(agent_value, str) or len(agent_value) > 256 or any(ord(c) < 32 for c in agent_value):
+            raise ValueError("invalid Antigravity agy_agent")
+        args.extend(["--agent", agent_value])
     return shlex.join([*args, "--conversation", sid])
 
 

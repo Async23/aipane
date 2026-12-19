@@ -287,6 +287,141 @@ esac
                 with self.assertRaisesRegex(RestoreExecutionError, "Antigravity selected session changed"):
                     executor.execute_restart([planned], str(self.dump))
 
+    def test_execute_restart_supersedes_dead_duplicate_sid_pending_without_dropping_live_pane(self):
+        from recovery_plan import ensure_unique_sessions
+
+        dead_old = {
+            **self.intent,
+            "target": "hotline:1.1",
+            "pane_id": "%805",
+            "last_error": "pane identity changed since recovery was planned",
+        }
+        other_sid = "22222222-3333-4444-8555-666666666666"
+        live_other_pane = {
+            **self.intent,
+            "target": "other:1.1",
+            "pane_id": "%77",
+            "sid": other_sid,
+            "command": f"AIPANE_AUTO_RESUME=1 agy --conversation {other_sid}",
+        }
+        claude_sid = "33333333-4444-4555-8666-777777777777"
+        dead_claude_same_sid = {
+            "target": "work:1.1",
+            "pane_id": "%806",
+            "socket_path": SERVER[0],
+            "server_pid": SERVER[1],
+            "tool": "claude",
+            "kind": "resume",
+            "restorable": True,
+            "cwd": str(self.cwd),
+            "sid": claude_sid,
+            "command": f"claude --resume {claude_sid}",
+            "created_at": self.intent["created_at"],
+            "updated_at": self.intent["created_at"],
+            "attempts": 1,
+            "last_error": "pane disappeared",
+            "source_dump": str(self.dump),
+        }
+        self.store.save([dead_old, live_other_pane, dead_claude_same_sid])
+        # Inject a foreign-server dead record sharing the exact same agy SID.
+        foreign_same_sid = {
+            **dead_old,
+            "pane_id": "%905",
+            "socket_path": "/tmp/foreign-tmux",
+            "server_pid": "99999",
+            "recovery_id": "foreign-same-sid",
+        }
+        seeded = json.loads(self.pending.read_text())
+        seeded["items"].append(foreign_same_sid)
+        self.pending.write_text(json.dumps(seeded))
+
+        planned_new = {
+            **self.intent,
+            "target": "hotline:1.1",
+            "pane_id": "%1",
+            "guard": {
+                "pane_id": "%1", "socket_path": SERVER[0], "server_pid": SERVER[1],
+                "pane_pid": "999", "current_command": "agy",
+                "activity_marker": "", "activity_reporter": "",
+                "activity_updated_at": "", "activity_record": "",
+            },
+        }
+        planned_claude = {
+            "target": "work:2.1",
+            "pane_id": "%2",
+            "socket_path": SERVER[0],
+            "server_pid": SERVER[1],
+            "tool": "claude",
+            "kind": "resume",
+            "restorable": True,
+            "cwd": str(self.cwd),
+            "sid": claude_sid,
+            "command": f"claude --resume {claude_sid}",
+            "guard": {
+                "pane_id": "%2", "socket_path": SERVER[0], "server_pid": SERVER[1],
+                "pane_pid": "998", "current_command": "claude",
+                "activity_marker": "", "activity_reporter": "",
+                "activity_updated_at": "", "activity_record": "",
+            },
+        }
+        executor = RestoreExecutor(self.env)
+        executor.store.server = SERVER
+        process = {"pid": 999, "started_at": datetime(2020, 1, 2, 3, 4, 5).timestamp(),
+                   "foreground": True, "tty": "ttys999", "executable": "agy"}
+        reader = partial(agy_sessions.current_session, reader=lambda _pid: process)
+
+        def fake_pane_identity(target):
+            if target in {"%1", "hotline:1.1"}:
+                return ("%1", SERVER[0], SERVER[1])
+            if target in {"%2", "work:2.1"}:
+                return ("%2", SERVER[0], SERVER[1])
+            if target == "%77":
+                return ("%77", SERVER[0], SERVER[1])
+            return None  # %805, %806, %905 are dead
+
+        with patch.object(agy_sessions, "current_session", wraps=reader), \
+             patch.object(executor, "agy_config_matches", return_value=True), \
+             patch.object(executor, "native_claude_matches", return_value=True), \
+             patch.object(executor.tmux, "guard_matches", return_value=True), \
+             patch.object(executor.tmux, "pane_identity", side_effect=fake_pane_identity), \
+             patch.object(executor.tmux, "foreground_processes", return_value=[(999, "agy")]), \
+             patch.object(agy_sessions, "session_writers", return_value={999}), \
+             patch.object(executor.tmux, "disable_synchronized_windows", return_value=[]), \
+             patch.object(executor.tmux, "respawn", return_value=""), \
+             patch.object(executor, "wait_for_shell", return_value=True), \
+             patch.object(executor.tmux, "clear_activity", return_value=""), \
+             patch.object(executor, "execute_candidates", return_value=(0, 2, 0, ["hotline:1.1: pane disappeared"])):
+            report = executor.execute_restart([planned_new, planned_claude], str(self.dump))
+
+        self.assertEqual((report.pending, report.retained_pending), (2, 2))
+        payload = json.loads(self.pending.read_text())
+        # Dead owned agy duplicate %805 is superseded; live %77, dead multi-writer claude %806,
+        # and foreign-server agy %905 are ALL preserved untouched.
+        self.assertEqual(sorted(item["pane_id"] for item in payload["items"]), ["%1", "%2", "%77", "%806", "%905"])
+        superseded = [entry for entry in payload["history"] if entry["pane_id"] == "%805"]
+        self.assertEqual(len(superseded), 1)
+        self.assertEqual(superseded[0]["resolution"], "superseded")
+        # Pending retry validation (`ensure_unique_sessions`) succeeds cleanly on owned pending items!
+        ensure_unique_sessions(executor.store.load(time.time()))
+
+        # Negative guard: if a DIFFERENT pane with the same SID is STILL LIVE, do NOT silently supersede it.
+        live_same_sid = {**dead_old, "pane_id": "%77", "target": "other:1.1"}
+        self.store.save([live_same_sid])
+        with patch.object(agy_sessions, "current_session", wraps=reader), \
+             patch.object(executor, "agy_config_matches", return_value=True), \
+             patch.object(executor.tmux, "guard_matches", return_value=True), \
+             patch.object(executor.tmux, "pane_identity", side_effect=fake_pane_identity), \
+             patch.object(executor.tmux, "foreground_processes", return_value=[(999, "agy")]), \
+             patch.object(agy_sessions, "session_writers", return_value={999}), \
+             patch.object(executor.tmux, "disable_synchronized_windows", return_value=[]), \
+             patch.object(executor.tmux, "respawn", return_value=""), \
+             patch.object(executor, "wait_for_shell", return_value=True), \
+             patch.object(executor.tmux, "clear_activity", return_value=""), \
+             patch.object(executor, "execute_candidates", return_value=(0, 1, 0, [])):
+            executor.execute_restart([planned_new], str(self.dump))
+        payload_live = json.loads(self.pending.read_text())
+        self.assertEqual(sorted(item["pane_id"] for item in payload_live["items"]), ["%1", "%77", "%905"])
+
 
 if __name__ == "__main__":
     unittest.main()

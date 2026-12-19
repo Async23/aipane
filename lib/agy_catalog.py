@@ -37,8 +37,120 @@ EFFORT_ALIASES = {
     "max": "max",
 }
 PAREN_SUFFIX_RE = re.compile(r"^(?P<family>.+?)\s*\((?P<tag>[^()]+)\)\s*$")
+FIXED_VARIANT_SUFFIX = re.compile(r"\((low|medium|high|xhigh|extra|max)\)$", re.I)
+FIXED_SLUG_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)(-thinking)?$", re.I)
+_GEMINI4_DROP4_RE = re.compile(
+    r"^gemini\s+4\s+(neon|carbon|hydrogen|argon)(?P<rest>\b.*)?$",
+    re.I,
+)
+_GEMINI4_ADD4_RE = re.compile(
+    r"^gemini\s+(neon|carbon|hydrogen|argon)(?P<rest>\b.*)?$",
+    re.I,
+)
+_GEMINI4_NAMED_RE = re.compile(
+    r"^gemini(?:\s+4)?\s+(neon|carbon|hydrogen|argon)"
+    r"(?:\s*\((?P<effort>low|medium|high|xhigh|extra)\))?$",
+    re.I,
+)
+_GEMINI4_SLUG_RE = re.compile(
+    r"^gemini-4-(neon|carbon|hydrogen|argon)"
+    r"(?:-(?P<effort>low|medium|high|xhigh|extra))?$",
+    re.I,
+)
+_EXTRA_PAREN_RE = re.compile(r"\(\s*extra\s*\)$", re.I)
 DEFAULT_CACHE_TTL_SECONDS = 1800.0
 QUOTA_STALE_SECONDS = 7200.0
+_CATALOG_MEMO: dict[Path, tuple[int, int, int, int, Catalog | None]] = {}
+
+
+def _canonical_effort_token(value: str | None) -> str:
+    if not value or not isinstance(value, str):
+        return ""
+    lowered = value.strip().casefold()
+    return EFFORT_ALIASES.get(lowered, lowered)
+
+
+def slugify_model_name(value: str) -> str:
+    """Convert a display label to its hyphenated slug form (normalizing (Extra) -> xhigh)."""
+    normalized = _EXTRA_PAREN_RE.sub("(xhigh)", value.strip())
+    return re.sub(r"[^a-z0-9.]+", "-", normalized.casefold()).strip("-")
+
+
+def normalize_gemini4_alias(value: str) -> str:
+    """Drop the retired `4` from Gemini 4 named tiers only (Neon/Carbon/Hydrogen/Argon)."""
+    stripped = value.strip()
+    match = _GEMINI4_DROP4_RE.match(stripped)
+    if match:
+        rest = _EXTRA_PAREN_RE.sub("(XHigh)", match.group("rest") or "")
+        return f"Gemini {match.group(1)}{rest}"
+    if _EXTRA_PAREN_RE.search(stripped):
+        return _EXTRA_PAREN_RE.sub("(XHigh)", stripped)
+    return stripped
+
+
+def _gemini4_with_4_alias(value: str) -> str | None:
+    stripped = value.strip()
+    match = _GEMINI4_ADD4_RE.match(stripped)
+    if not match:
+        return None
+    rest = _EXTRA_PAREN_RE.sub("(XHigh)", match.group("rest") or "")
+    return f"Gemini 4 {match.group(1)}{rest}"
+
+
+def offline_gemini4_slug(model: str | None, effort: str | None = None) -> str | None:
+    """Synthesize a version-stable slug offline for Gemini 4 named tiers only."""
+    if not model or not isinstance(model, str):
+        return None
+    match = _GEMINI4_NAMED_RE.match(model.strip())
+    if not match:
+        return None
+    tier = match.group(1).casefold()
+    embedded = _canonical_effort_token(match.group("effort"))
+    if embedded:
+        return f"gemini-4-{tier}-{embedded}"
+    eff = _canonical_effort_token(effort)
+    if eff in {"low", "medium", "high", "xhigh"}:
+        return f"gemini-4-{tier}-{eff}"
+    return None
+
+
+def canonical_offline_model_key(model: str | None, effort: str = "") -> str | None:
+    """Return a canonical identity key offline for Gemini 4 named tiers only."""
+    if not model or not isinstance(model, str):
+        return None
+    stripped = model.strip()
+    if not stripped:
+        return None
+    match = _GEMINI4_NAMED_RE.match(stripped) or _GEMINI4_SLUG_RE.match(stripped)
+    if not match:
+        return None
+    tier = match.group(1).casefold()
+    embedded = _canonical_effort_token(match.group("effort"))
+    explicit = _canonical_effort_token(effort)
+    if embedded and explicit and embedded != explicit:
+        return None
+    resolved_effort = embedded or explicit
+    if resolved_effort:
+        if resolved_effort not in {"low", "medium", "high", "xhigh"}:
+            return None
+        return f"gemini-4-{tier}-{resolved_effort}"
+    return f"gemini-4-{tier}"
+
+
+def model_encodes_effort(model: str | None, *, catalog: Catalog | None = None) -> bool:
+    """Return True when passing --effort alongside --model would conflict in agy."""
+    if not model or not isinstance(model, str):
+        return False
+    stripped = model.strip()
+    if not stripped:
+        return False
+    if FIXED_VARIANT_SUFFIX.search(stripped) or FIXED_SLUG_SUFFIX.search(stripped):
+        return True
+    if catalog is not None:
+        variant = catalog.resolve_identifier(stripped)
+        if variant is not None and bool(variant.effort):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -77,16 +189,41 @@ class Catalog:
         return {item.name: item for item in self.families}
 
     def resolve_identifier(self, value: str | None) -> ModelVariant | None:
-        """Resolve a slug or display name (case-insensitive) to a catalog variant."""
+        """Resolve a slug, display name, or renamed Gemini 4 label to a catalog variant."""
         if not value or not isinstance(value, str):
             return None
         needle = value.strip()
         if not needle:
             return None
         lowered = needle.casefold()
+        # 1. Exact case-insensitive match on slug or display_name.
         for item in self.variants:
             if item.slug.casefold() == lowered or item.display_name.casefold() == lowered:
                 return item
+        # 2. Slugified match against item.slug (e.g. "Gemini 4 Neon (XHigh)" -> "gemini-4-neon-xhigh").
+        slugified = slugify_model_name(needle)
+        if slugified:
+            for item in self.variants:
+                if item.slug.casefold() == slugified:
+                    return item
+            if "." in slugified:
+                dashed = slugified.replace(".", "-")
+                matches = [item for item in self.variants if item.slug.casefold() == dashed]
+                if len(matches) == 1:
+                    return matches[0]
+        # 3. Narrow Gemini 4 named-tier alias (Neon/Carbon/Hydrogen/Argon) & (Extra)->(XHigh).
+        aliased = normalize_gemini4_alias(needle)
+        aliased_lower = aliased.casefold()
+        if aliased_lower != lowered:
+            for item in self.variants:
+                if item.display_name.casefold() == aliased_lower:
+                    return item
+        with4 = _gemini4_with_4_alias(needle)
+        if with4 is not None:
+            with4_lower = with4.casefold()
+            for item in self.variants:
+                if item.display_name.casefold() == with4_lower:
+                    return item
         return None
 
     def resolve_family_and_effort(self, family_name: str, effort: str | None = None) -> ModelVariant | None:
@@ -94,6 +231,14 @@ class Catalog:
         if family is None:
             lowered = family_name.strip().casefold()
             family = next((f for f in self.families if f.name.casefold() == lowered), None)
+        if family is None:
+            aliased = normalize_gemini4_alias(family_name).casefold()
+            family = next((f for f in self.families if f.name.casefold() == aliased), None)
+        if family is None:
+            with4 = _gemini4_with_4_alias(family_name)
+            if with4 is not None:
+                with4_lower = with4.casefold()
+                family = next((f for f in self.families if f.name.casefold() == with4_lower), None)
         if family is None:
             return None
         if effort:
@@ -312,6 +457,105 @@ def is_cache_stale(
     return (current_time - catalog.fetched_at) >= ttl
 
 
+def load_cached_catalog_memoized(
+    route: str,
+    *,
+    environment: dict[str, str] | None = None,
+) -> Catalog | None:
+    """Stat-memoized cached catalog reader for fast, zero-subprocess polling loops."""
+    path = catalog_cache_path(route, environment)
+    try:
+        info = path.stat()
+    except OSError:
+        _CATALOG_MEMO.pop(path, None)
+        return None
+    key = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+    cached_entry = _CATALOG_MEMO.get(path)
+    if cached_entry is not None and cached_entry[:4] == key:
+        return cached_entry[4]
+    catalog = load_cached_catalog(route, environment=environment)
+    _CATALOG_MEMO[path] = (*key, catalog)
+    return catalog
+
+
+def _resolve_variant_for_equivalence(
+    catalog: Catalog,
+    model: str,
+    effort: str,
+) -> ModelVariant | None:
+    variant = catalog.resolve_identifier(model)
+    canon_effort = _canonical_effort_token(effort)
+    if variant is not None:
+        if canon_effort and variant.effort and variant.effort != canon_effort:
+            return None
+        return variant
+    if canon_effort:
+        candidate = catalog.resolve_family_and_effort(model, canon_effort)
+        if candidate is not None and candidate.effort == canon_effort:
+            return candidate
+    return None
+
+
+def agy_models_equivalent(
+    expected: str,
+    observed: str,
+    *,
+    expected_effort: str = "",
+    observed_effort: str = "",
+    route: str = "",
+    environment: dict[str, str] | None = None,
+    catalog: Catalog | None = None,
+) -> bool:
+    """Check whether two Antigravity model identifiers name the same model variant."""
+    exp = expected.strip() if isinstance(expected, str) else ""
+    obs = observed.strip() if isinstance(observed, str) else ""
+    exp_eff = _canonical_effort_token(expected_effort)
+    obs_eff = _canonical_effort_token(observed_effort)
+    if exp_eff and obs_eff and exp_eff != obs_eff:
+        return False
+    if not exp or not obs:
+        return exp == obs and not (exp_eff and not obs_eff)
+
+    def _load_catalogs() -> list[Catalog]:
+        if catalog is not None:
+            return [catalog]
+        routes = [route] if route in {"plan", "gcp"} else ["plan", "gcp"]
+        return [
+            loaded
+            for candidate_route in routes
+            if (loaded := load_cached_catalog_memoized(candidate_route, environment=environment)) is not None
+        ]
+
+    if exp == obs:
+        match = FIXED_VARIANT_SUFFIX.search(exp) or FIXED_SLUG_SUFFIX.search(exp)
+        embedded_eff = _canonical_effort_token(match.group(1)) if match else ""
+        if not embedded_eff:
+            for candidate_catalog in _load_catalogs():
+                variant = candidate_catalog.resolve_identifier(exp)
+                if variant is not None and variant.effort:
+                    embedded_eff = variant.effort
+                    break
+        if embedded_eff:
+            if (exp_eff and exp_eff != embedded_eff) or (obs_eff and obs_eff != embedded_eff):
+                return False
+            return True
+        return not (exp_eff and not obs_eff)
+
+    for candidate_catalog in _load_catalogs():
+        v_exp = _resolve_variant_for_equivalence(candidate_catalog, exp, exp_eff)
+        v_obs = _resolve_variant_for_equivalence(candidate_catalog, obs, obs_eff)
+        if v_exp is not None and v_obs is not None:
+            if v_exp.slug != v_obs.slug:
+                return False
+            if not v_exp.effort and exp_eff and not obs_eff:
+                return False
+            return True
+
+    key_exp = canonical_offline_model_key(exp, exp_eff)
+    key_obs = canonical_offline_model_key(obs, obs_eff)
+    return key_exp is not None and key_exp == key_obs
+
+
 def fetch_live_catalog(
     binary: Path,
     *,
@@ -321,6 +565,8 @@ def fetch_live_catalog(
     timeout: float = 12.0,
     environment_for_cache: dict[str, str] | None = None,
     persist: bool = True,
+    reuse_fresh_cache: bool = False,
+    ttl: float = DEFAULT_CACHE_TTL_SECONDS,
 ) -> Catalog:
     """Invoke `<agy> [extra_args...] models` under a single-flight lock and cache."""
     lock_path = catalog_cache_path(route, environment_for_cache).with_suffix(".lock")
@@ -331,6 +577,11 @@ def fetch_live_catalog(
         except OSError:
             pass
         fcntl.flock(lock_stream, fcntl.LOCK_EX)
+        sig = binary_signature(binary)
+        if reuse_fresh_cache:
+            cached = load_cached_catalog(route, environment=environment_for_cache)
+            if cached is not None and not is_cache_stale(cached, sig, ttl=ttl):
+                return cached
         command = [str(binary), *(extra_args or []), "models"]
         completed = subprocess.run(
             command,
@@ -351,7 +602,7 @@ def fetch_live_catalog(
             rows,
             route=route,
             fetched_at=time.time(),
-            binary_sig=binary_signature(binary),
+            binary_sig=sig,
             source="live",
         )
         if persist:
@@ -402,11 +653,11 @@ def fallback_catalog(
         value = raw.strip()
         if not value:
             continue
-        slug = re.sub(r"[^a-z0-9.+-]+", "-", value.lower()).strip("-")
+        slug = offline_gemini4_slug(value) or re.sub(r"[^a-z0-9.+-]+", "-", value.lower()).strip("-")
         if slug and not any(item[0] == slug for item in candidates):
             candidates.append((slug, value))
     if not candidates:
-        candidates.append(("gemini-4-neon-high", "Gemini 4 Neon (High)"))
+        candidates.append(("gemini-4-neon-high", "Gemini Neon (High)"))
     return build_catalog(
         candidates,
         route=route,
