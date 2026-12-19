@@ -1894,6 +1894,189 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                         os.kill(child_pid, signal.SIGKILL)
                         os.waitpid(child_pid, 0)
 
+    def test_aipane_sessions_nonzero_exit_never_opens_view_mode_live(self):
+        # Static guard: every run-shell invocation of aipane-sessions in
+        # tmux-workstation.conf must absorb non-zero exits so tmux never
+        # hijacks the pane into view-mode ("'...' returned 1") after the
+        # CLI already displayed its status-line notice.
+        text = TMUX_WS.read_text(encoding="utf-8")
+        session_lines = [
+            line.strip()
+            for line in text.splitlines()
+            if "aipane-sessions" in line and not line.lstrip().startswith("#")
+        ]
+        self.assertEqual(len(session_lines), 16, session_lines)
+        for line in session_lines:
+            self.assertIn(
+                ">/dev/null 2>&1 || true'",
+                line,
+                f"aipane-sessions run-shell binding missing '|| true': {line}",
+            )
+
+        socket = f"ws-yank-nonzero-{os.getpid()}-{id(self)}"
+        child_pid = None
+        master_fd = None
+
+        with tempfile.TemporaryDirectory() as raw_tmp:
+            tmp = Path(raw_tmp)
+            fake_home = tmp / "home"
+            bin_dir = fake_home / ".local" / "bin"
+            bin_dir.mkdir(parents=True)
+            log_file = tmp / "calls.jsonl"
+
+            stub = bin_dir / "aipane-sessions"
+            stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                f"with open({str(log_file)!r}, 'a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps({'argv': sys.argv[1:]}) + '\\n')\n"
+                "sys.stdout.write('{\"ok\": false}\\n')\n"
+                "sys.stderr.write('simulated failure\\n')\n"
+                "raise SystemExit(1)\n",
+                encoding="utf-8",
+            )
+            stub.chmod(0o755)
+
+            environment = os.environ.copy()
+            environment.pop("TMUX", None)
+            environment.pop("TMUX_PANE", None)
+            environment["TERM"] = "xterm-256color"
+            environment["HOME"] = str(fake_home)
+
+            def tmux(*args: str, check: bool = True):
+                return subprocess.run(
+                    ["tmux", "-L", socket, *args],
+                    check=check,
+                    capture_output=True,
+                    text=True,
+                    env=environment,
+                )
+
+            def drain_pty() -> None:
+                if master_fd is None:
+                    return
+                while True:
+                    try:
+                        if not os.read(master_fd, 65536):
+                            break
+                    except BlockingIOError:
+                        break
+
+            def read_calls() -> list[dict]:
+                if not log_file.exists():
+                    return []
+                return [
+                    json.loads(line)
+                    for line in log_file.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+
+            def clear_calls() -> None:
+                if log_file.exists():
+                    log_file.unlink()
+
+            def wait_until(predicate, timeout: float = 3.0) -> bool:
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    drain_pty()
+                    if predicate():
+                        return True
+                    time.sleep(0.02)
+                return predicate()
+
+            try:
+                tmux(
+                    "-f", "/dev/null", "new-session", "-d", "-s", "s1",
+                    "-x", "100", "-y", "30", "sleep 120",
+                )
+                tmux("source-file", str(TMUX_WS))
+
+                child_pid, master_fd = pty.fork()
+                if child_pid == 0:
+                    termios.tcsetwinsize(0, (30, 100))
+                    os.execvpe(
+                        "tmux",
+                        ["tmux", "-L", socket, "attach-session", "-t", "s1"],
+                        environment,
+                    )
+                os.set_blocking(master_fd, False)
+                self.assertTrue(
+                    wait_until(lambda: bool(tmux("list-clients").stdout.strip())),
+                    "attached client did not appear",
+                )
+                client_name = tmux(
+                    "list-clients", "-F", "#{client_name}"
+                ).stdout.strip().splitlines()[0]
+                active_pane = tmux(
+                    "display-message", "-p", "-t", "s1", "#{pane_id}"
+                ).stdout.strip()
+
+                for key_name, expected_head in (
+                    ("y", ["yank", active_pane]),
+                    ("O", ["open", "--mode", "last"]),
+                    ("R", ["open", "--mode", "session"]),
+                    ("K", ["open", "--mode", "last", "--pin"]),
+                ):
+                    clear_calls()
+                    tmux("switch-client", "-c", client_name, "-T", "prefix")
+                    tmux("send-keys", "-K", "-c", client_name, key_name)
+                    self.assertTrue(
+                        wait_until(lambda: len(read_calls()) >= 1),
+                        f"prefix+{key_name} did not invoke aipane-sessions",
+                    )
+                    time.sleep(0.15)
+                    drain_pty()
+                    self.assertEqual(read_calls()[0]["argv"][: len(expected_head)], expected_head)
+                    self.assertEqual(
+                        tmux(
+                            "display-message", "-p", "-t", active_pane,
+                            "#{pane_in_mode}|#{pane_mode}",
+                        ).stdout.strip(),
+                        "0|",
+                        f"prefix+{key_name} opened view-mode on non-zero aipane-sessions exit",
+                    )
+
+                # Right-click pane top border → Copy Session Ref ('y') & Open Last Reply ('o')
+                for menu_key, expected_head in (
+                    (b"y", ["yank", "--format", "ref", active_pane]),
+                    (b"o", ["open", "--mode", "last"]),
+                ):
+                    clear_calls()
+                    os.write(master_fd, b"\x1b[<2;10;1M\x1b[<2;10;1m")
+                    time.sleep(0.15)
+                    os.write(master_fd, menu_key)
+                    self.assertTrue(
+                        wait_until(lambda: len(read_calls()) >= 1),
+                        f"MouseDown3Border -> {menu_key!r} did not invoke aipane-sessions",
+                    )
+                    time.sleep(0.15)
+                    drain_pty()
+                    self.assertEqual(read_calls()[0]["argv"][: len(expected_head)], expected_head)
+                    self.assertEqual(
+                        tmux(
+                            "display-message", "-p", "-t", active_pane,
+                            "#{pane_in_mode}|#{pane_mode}",
+                        ).stdout.strip(),
+                        "0|",
+                        f"MouseDown3Border -> {menu_key!r} opened view-mode on non-zero exit",
+                    )
+            finally:
+                tmux("kill-server", check=False)
+                if master_fd is not None:
+                    os.close(master_fd)
+                if child_pid is not None:
+                    try:
+                        os.kill(child_pid, signal.SIGHUP)
+                    except ProcessLookupError:
+                        pass
+                    for _ in range(50):
+                        if os.waitpid(child_pid, os.WNOHANG)[0]:
+                            break
+                        time.sleep(0.02)
+                    else:
+                        os.kill(child_pid, signal.SIGKILL)
+                        os.waitpid(child_pid, 0)
+
     def test_pane_border_marks_input_off_independently_of_broadcast(self):
         socket = f"ws-input-off-{os.getpid()}-{id(self)}"
 
