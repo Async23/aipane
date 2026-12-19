@@ -108,6 +108,11 @@ _BEDROCK_PREFIX_RE = re.compile(
 
 _DATE_SUFFIX_RE = re.compile(r"-(?:20\d{6}|20\d{2}-\d{2}-\d{2})$")
 _EFFORT_SUFFIX_RE = re.compile(r"-(?:low|medium|med|high|xhigh|max|ultra|minimal|min|think|auto|off)$")
+_ORCH_PAREN_TIER_RE = re.compile(
+    r"^orchestrator\s*\(\s*(neon|argon|carbon|hydrogen|helium)\s*\)"
+    r"(?:\s*\(\s*(?:low|medium|med|high|xhigh|max|ultra|minimal|min|think|auto|off)\s*\))*$",
+    re.IGNORECASE,
+)
 
 # Model-family classifiers (order matters only for non-overlapping rules)
 _MODEL_TONE_RULES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
@@ -115,7 +120,8 @@ _MODEL_TONE_RULES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
         "a",
         (
             re.compile(r"^gemini(?:$|[-\d.])"),
-            re.compile(r"^(?:\d+(?:\.\d+)?-)?(?:neon|argon|carbon|hydrogen)(?:$|[-\d.])"),
+            re.compile(r"^(?:\d+(?:\.\d+)?-)?(?:neon|argon|carbon|hydrogen|helium)(?:$|[-\d.])"),
+            re.compile(r"^orchestrator-(?:neon|argon|carbon|hydrogen|helium)$"),
         ),
     ),
     (
@@ -180,6 +186,7 @@ _MODEL_TONE_RULES: tuple[tuple[str, tuple[re.Pattern[str], ...]], ...] = (
 _HARNESS_NATIVE_SHORT_RULES: dict[str, tuple[re.Pattern[str], ...]] = {
     "a": (
         re.compile(r"^(?:hydro|(?:\d+(?:\.\d+)?-)?(?:pro|flash|ultra|flash-lite)(?:-\d+(?:\.\d+)?)?)$"),
+        re.compile(r"^orchestrator(?:-(?:neon|argon|carbon|hydrogen|helium))?$"),
     ),
     "x": (
         re.compile(r"^\d+(?:\.\d+)?(?:[mn]|-(?:mini|nano|turbo|codex|pro|spark|instant))*$"),
@@ -280,10 +287,15 @@ def _normalize_model_token(raw: str) -> tuple[str, str]:
     text = raw.strip()
     if not text or text.lower() in _EMPTY_MODELS:
         return "", ""
-    # Strip display-only provider suffixes (" · OpenRouter") and parenthesized/bracketed tags ("(XHigh)", "[1m]")
+    # Strip display-only provider suffixes (" · OpenRouter") and bracketed/parenthesized tags ("(XHigh)", "[1m]"),
+    # preserving Gemini Orchestrator tier in parentheses (e.g. "Orchestrator (Neon)") before generic stripping.
     text = text.split("·", 1)[0].strip()
-    text = re.sub(r"\s*\([^)]*\)\s*", " ", text).strip()
     text = re.sub(r"\s*\[[^\]]*\]\s*", " ", text).strip()
+    pre_paren, pre_bedrock = _strip_provider_prefix(text)
+    om = _ORCH_PAREN_TIER_RE.match(pre_paren)
+    if om:
+        return f"orchestrator-{om.group(1).lower()}", pre_bedrock
+    text = re.sub(r"\s*\([^)]*\)\s*", " ", text).strip()
     if not text or text.lower() in _EMPTY_MODELS:
         return "", ""
     text, bedrock_pub = _strip_provider_prefix(text)

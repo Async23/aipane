@@ -44,6 +44,41 @@ class AgentIdentityFormattingTests(unittest.TestCase):
     def test_harness_keys_and_model_short_names(self) -> None:
         cases = [
             ("agy", "Gemini 4 Neon (XHigh)", "Gemini 4 Neon (XHigh)", "a/neon", "Neon"),
+            ("agy", "Gemini Helium (XHigh)", "Gemini Helium (XHigh)", "a/helium", "Helium"),
+            ("agy", "Gemini 4 Helium (XHigh)", "Gemini 4 Helium (XHigh)", "a/helium", "Helium"),
+            ("agy", "gemini-helium-xhigh", "", "a/helium", "Helium"),
+            ("agy", "gemini-4-helium-xhigh", "", "a/helium", "Helium"),
+            ("agy", "gemini-4-helium-tiered-high", "", "a/helium", "Helium"),
+            ("agy", "gcp/gemini-helium", "", "a/helium", "Helium"),
+            ("agy", "helium", "", "a/helium", "Helium"),
+            ("agy", "Orchestrator (Neon)", "Orchestrator (Neon)", "a/orch-neon", "Orch Neon"),
+            ("agy", "Orchestrator (Neon) [1m]", "Orchestrator (Neon) [1m]", "a/orch-neon", "Orch Neon"),
+            ("agy", "Orchestrator [1m] (Neon)", "Orchestrator [1m] (Neon)", "a/orch-neon", "Orch Neon"),
+            ("agy", "Orchestrator (Neon) · Google", "Orchestrator (Neon) · Google", "a/orch-neon", "Orch Neon"),
+            ("agy", "Orchestrator (Neon) (XHigh)", "Orchestrator (Neon) (XHigh)", "a/orch-neon", "Orch Neon"),
+            ("agy", "orchestrator-neon-xhigh", "", "a/orch-neon", "Orch Neon"),
+            ("claude", "Orchestrator (Neon) [1m]", "Orchestrator (Neon) [1m]", "c/orch-neon", "Orch Neon"),
+            ("claude", "Orchestrator [1m] (Neon)", "Orchestrator [1m] (Neon)", "c/orch-neon", "Orch Neon"),
+            ("claude", "Orchestrator (Neon) · Google", "Orchestrator (Neon) · Google", "c/orch-neon", "Orch Neon"),
+            ("claude", "Orchestrator (Neon) (XHigh)", "Orchestrator (Neon) (XHigh)", "c/orch-neon", "Orch Neon"),
+            ("claude", "orchestrator-neon-xhigh", "", "c/orch-neon", "Orch Neon"),
+            ("claude", "orchestrator-neon-custom", "", "c/orchestr", "orchestrator-neo"),
+            ("agy", "Orchestrator (Carbon)", "Orchestrator (Carbon)", "a/orch-carb", "Orch Carbon"),
+            ("agy", "Orchestrator (Argon)", "Orchestrator (Argon)", "a/orch-arg", "Orch Argon"),
+            ("agy", "Orchestrator (Hydrogen)", "Orchestrator (Hydrogen)", "a/orch-hyd", "Orch Hydrogen"),
+            ("agy", "Orchestrator (Helium)", "Orchestrator (Helium)", "a/orch-hel", "Orch Helium"),
+            ("agy", "Orchestrator", "Orchestrator", "a/orch", "Orchestrator"),
+            ("agy", "gemini-pro-orchestrator-neon", "", "a/orch-neon", "Orch Neon"),
+            ("agy", "gemini-pro-orchestrator-carbon", "", "a/orch-carb", "Orch Carbon"),
+            ("agy", "gemini-pro-orchestrator-argon", "", "a/orch-arg", "Orch Argon"),
+            ("agy", "gemini-pro-orchestrator-hydrogen", "", "a/orch-hyd", "Orch Hydrogen"),
+            ("agy", "gemini-pro-orchestrator-helium", "", "a/orch-hel", "Orch Helium"),
+            ("agy", "gemini-pro-orchestrator", "Orchestrator (Carbon)", "a/orch-carb", "Orch Carbon"),
+            ("agy", "gemini-pro-orchestrator", "", "a/orch", "Orchestrator"),
+            ("claude", "orchestrator-v1", "", "c/orchestr", "orchestrator-v1"),
+            ("codex", "orchestrator", "", "x/orchestr", "orchestrator"),
+            ("pi", "my-orchestrator-agent", "", "p/my-orche", "my-orchestrator-"),
+            ("dsh", "orchestrator", "", "d/orchestr", "orchestrator"),
             ("claude", "qwen4-max", "Qwen 4 Max", "c/qwen4", "Qwen 4 Max"),
             ("claude", "kimi-k3", "Kimi K3", "c/k3", "Kimi K3"),
             ("claude", "kimi-k3.1-pro", "Kimi K3.1 Pro", "c/k3.1", "Kimi K3.1 Pro"),
@@ -192,6 +227,69 @@ class AgentIdentityFormattingTests(unittest.TestCase):
         for chip in mixed_chips:
             self.assertTrue(chip.isascii())
             self.assertLessEqual(len(chip.split("/", 1)[1]), 9)
+
+    def test_agy_helium_and_orchestrator_non_collision_and_tones(self) -> None:
+        neon = agent_identity.build_pane_identity(
+            harness="agy", owner="agy", model_id="Gemini 4 Neon (XHigh)",
+            display_name="Gemini 4 Neon (XHigh)", pane_id="%20",
+        )
+        orch_neon = agent_identity.build_pane_identity(
+            harness="agy", owner="agy", model_id="Orchestrator (Neon)",
+            display_name="Orchestrator (Neon)", pane_id="%21",
+        )
+        orch_carb = agent_identity.build_pane_identity(
+            harness="agy", owner="agy", model_id="Orchestrator (Carbon)",
+            display_name="Orchestrator (Carbon)", pane_id="%22",
+        )
+        helium = agent_identity.build_pane_identity(
+            harness="agy", owner="agy", model_id="Gemini Helium (XHigh)",
+            display_name="Gemini Helium (XHigh)", pane_id="%23",
+        )
+        assert neon is not None and orch_neon is not None and orch_carb is not None and helium is not None
+        self.assertEqual((neon.tone, orch_neon.tone, orch_carb.tone, helium.tone), ("a", "a", "a", "a"))
+        resolved = agent_identity.disambiguate_chips(
+            {"%20": neon, "%21": orch_neon, "%22": orch_carb, "%23": helium},
+            {"%20": "@1", "%21": "@1", "%22": "@1", "%23": "@1"},
+        )
+        self.assertEqual(resolved["%20"].chip, "a/neon")
+        self.assertEqual(resolved["%21"].chip, "a/orch-neon")
+        self.assertEqual(resolved["%22"].chip, "a/orch-carb")
+        self.assertEqual(resolved["%23"].chip, "a/helium")
+        for ident in resolved.values():
+            self.assertEqual(ident.tone, "a")
+            self.assertLessEqual(len(ident.chip.split("/", 1)[1]), 9)
+
+        # Slug-as-ID Orchestrator variants keep distinct chips and tone "a"
+        slug_cases = [
+            ("gemini-pro-orchestrator-neon", "", "a/orch-neon"),
+            ("gemini-pro-orchestrator-carbon", "", "a/orch-carb"),
+            ("gemini-pro-orchestrator-argon", "", "a/orch-arg"),
+            ("gemini-pro-orchestrator-hydrogen", "", "a/orch-hyd"),
+            ("gemini-pro-orchestrator-helium", "", "a/orch-hel"),
+            ("gemini-pro-orchestrator", "Orchestrator (Carbon)", "a/orch-carb"),
+            ("gemini-pro-orchestrator", "", "a/orch"),
+        ]
+        for model_id, display, expected_chip in slug_cases:
+            ident = agent_identity.build_pane_identity(
+                harness="agy", owner="agy", model_id=model_id, display_name=display, pane_id="%30",
+            )
+            assert ident is not None
+            self.assertEqual(ident.chip, expected_chip)
+            self.assertEqual(ident.tone, "a")
+
+        # Cross-harness generic orchestrator names stay non-Gemini
+        for harness, owner, model_id in (
+            ("claude", "2.1.340", "orchestrator-v1"),
+            ("codex", "codex", "orchestrator"),
+            ("pi", "pi", "my-orchestrator-agent"),
+            ("dsh", "dsh", "orchestrator"),
+        ):
+            ident = agent_identity.build_pane_identity(
+                harness=harness, owner=owner, model_id=model_id, pane_id="%31",
+            )
+            assert ident is not None
+            self.assertFalse(ident.model_short.startswith("orch-") or ident.model_short == "orch")
+            self.assertEqual(ident.tone, "n")
 
     def test_build_pane_identity_and_record_roundtrip_with_legacy_v1_compat(self) -> None:
         ident = agent_identity.build_pane_identity(

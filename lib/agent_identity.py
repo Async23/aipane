@@ -149,7 +149,21 @@ _CLAUDE_FAMILY_RE = re.compile(
     r"^(?:claude[-_ ]?)?(opus|sonnet|haiku|fable)[-_ ]?(\d+(?:[.\-]\d+)?)(?:[-_ ].*)?$"
 )
 _GEMINI_NAMED_RE = re.compile(
-    r"^gemini[-_ ]?(?:\d+(?:\.\d+)?[-_ ]?)?(neon|argon|carbon|hydrogen|pro|flash|ultra)(?:[-_ ]?(\d+(?:\.\d+)?))?$"
+    r"^gemini[-_ ]?(?:\d+(?:\.\d+)?[-_ ]?)?(neon|argon|carbon|hydrogen|helium|pro|flash|ultra)(?:[-_ ]?(\d+(?:\.\d+)?))?$"
+)
+_ORCH_TIER_MAP: dict[str, tuple[str, str]] = {
+    "neon": ("orch-neon", "Orch Neon"),
+    "carbon": ("orch-carb", "Orch Carbon"),
+    "argon": ("orch-arg", "Orch Argon"),
+    "hydrogen": ("orch-hyd", "Orch Hydrogen"),
+    "helium": ("orch-hel", "Orch Helium"),
+}
+_ORCH_TIER_ALT = "neon|argon|carbon|hydrogen|helium"
+_ORCH_EXPLICIT_TIER_RE = re.compile(rf"^orchestrator-(?:{_ORCH_TIER_ALT})$")
+_ORCH_TIER_SEG_RE = re.compile(rf"(?:^|-)orchestrator-({_ORCH_TIER_ALT})(?:-|$)")
+_ORCH_PAREN_TIER_RE = re.compile(rf"\(\s*({_ORCH_TIER_ALT})\s*\)", re.IGNORECASE)
+_ORCH_EFFORT_SUFFIX_RE = re.compile(
+    r"-(?:low|medium|med|high|xhigh|max|ultra|minimal|min|think|auto|off)$"
 )
 _GPT_NAMED_RE = re.compile(r"^gpt[-_ ]?(\d+(?:\.\d+)?)[-_ ]([a-z][a-z0-9]*)$")
 _GPT_PLAIN_RE = re.compile(r"^gpt[-_ ]?(\d+(?:\.\d+)?)(?:[-_ ](?:codex|mini|nano|turbo))?$")
@@ -289,12 +303,51 @@ def format_model_names(
                 return compact
         return fallback
 
-    # 1. Gemini named tiers (Neon / Argon / Carbon / Hydrogen)
+    # 0. Gemini Orchestrator (must run before Gemini tier checks so
+    #    `gemini-pro-orchestrator-neon` does not collapse to `neon`).
+    orch_base = low.split("·", 1)[0].strip()
+    orch_base = re.sub(r"\s*\[[^\]]*\]\s*", " ", orch_base).strip()
+    orch_no_paren = re.sub(r"\s*\([^)]*\)\s*", " ", orch_base).strip()
+    orch_norm = re.sub(r"[\s_]+", "-", orch_no_paren).strip("-")
+    id_orch_norm = re.sub(r"[\s_()]+", "-", orch_base).strip("-")
+    id_orch_no_eff = id_orch_norm
+    while True:
+        updated = _DATE_SUFFIX_RE.sub("", id_orch_no_eff)
+        updated = _ORCH_EFFORT_SUFFIX_RE.sub("", updated)
+        if updated == id_orch_no_eff or not updated:
+            break
+        id_orch_no_eff = updated
+    disp_base = raw_disp.split("·", 1)[0].strip()
+    disp_base = re.sub(r"\s*\[[^\]]*\]\s*", " ", disp_base).strip().lower()
+    disp_no_paren = re.sub(r"\s*\([^)]*\)\s*", " ", disp_base).strip()
+    disp_norm = re.sub(r"[\s_]+", "-", disp_no_paren).strip("-")
+    is_gemini_orch = (
+        (canon == "antigravity" and orch_norm == "orchestrator")
+        or ("gemini" in orch_norm and "orchestrator" in orch_norm)
+        or ("gemini" in disp_norm and "orchestrator" in disp_norm)
+        or bool(_ORCH_EXPLICIT_TIER_RE.match(id_orch_no_eff))
+    )
+    if is_gemini_orch:
+        orch_tier = ""
+        for cand_match in (
+            _ORCH_TIER_SEG_RE.search(orch_norm),
+            _ORCH_PAREN_TIER_RE.search(orch_base),
+            _ORCH_PAREN_TIER_RE.search(disp_base),
+            _ORCH_TIER_SEG_RE.search(disp_norm),
+        ):
+            if cand_match:
+                orch_tier = cand_match.group(1).lower()
+                break
+        if orch_tier in _ORCH_TIER_MAP:
+            return _ORCH_TIER_MAP[orch_tier]
+        return "orch", "Orchestrator"
+
+    # 1. Gemini named tiers (Neon / Argon / Carbon / Hydrogen / Helium)
     m = _GEMINI_NAMED_RE.match(norm)
     if m:
         tier = m.group(1)
         ver = m.group(2) or ""
-        if tier in {"neon", "argon", "carbon"}:
+        if tier in {"neon", "argon", "carbon", "helium"}:
             return tier, tier.capitalize()
         if tier == "hydrogen":
             return "hydro", "Hydrogen"
@@ -309,7 +362,9 @@ def format_model_names(
         return "carbon", "Carbon"
     if "hydrogen" in norm and "gemini" in norm:
         return "hydro", "Hydrogen"
-    if norm in {"neon", "argon", "carbon"}:
+    if "helium" in norm and "gemini" in norm:
+        return "helium", "Helium"
+    if norm in {"neon", "argon", "carbon", "helium"}:
         return norm, norm.capitalize()
     if norm == "hydrogen":
         return "hydro", "Hydrogen"
