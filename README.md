@@ -176,7 +176,7 @@ ai --new cxdg
 ai cc                                     # duplicate keys launch duplicate tools
 ```
 
-`ai -r`, `ai resume` and `ai r` use the same launcher settings for all eight tools.
+`ai -r` is the unified resume flag across all eight tools and uses the same launcher settings.
 Place `-r` before the tool key. After the key, `ai` passes `-r` to the tool.
 Without an ID, dsh, Grok and Antigravity list local CLI sessions for the
 current directory, and the other five tools open their native session pickers (`ai -r m` opens

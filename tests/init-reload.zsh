@@ -214,17 +214,47 @@ ai() { print -u2 "stale v13 ai"; return 99; }
 codex() { received=("$@"); }
 
 source "$AIPANE_TEST_ROOT/init.zsh"
-if [[ "${_AIPANE_INIT_VERSION:-}" != "16" ]]; then
-  print -u2 -r -- "expected _AIPANE_INIT_VERSION=16 after reload, got ${_AIPANE_INIT_VERSION:-<unset>}"
+if [[ "${_AIPANE_INIT_VERSION:-}" != "17" ]]; then
+  print -u2 -r -- "expected _AIPANE_INIT_VERSION=17 after reload, got ${_AIPANE_INIT_VERSION:-<unset>}"
   exit 1
 fi
 ai all --help >/dev/null
-ai resume --help >/dev/null
-ai r --help >/dev/null
 ai -r --help >/dev/null
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+for removed in "r x" "resume x"; do
+  args=("${(s: :)removed}")
+  rc=0
+  ai "${args[@]}" >"$tmp/out" 2>"$tmp/err" || rc=$?
+  if (( rc != 1 )) || [[ -s "$tmp/out" ]] || ! grep -q "unknown tool 'r'" "$tmp/err"; then
+    print -u2 -r -- "expected removed form 'ai $removed' to exit 1 with unknown tool 'r', got rc=$rc"
+    exit 1
+  fi
+done
 ai -r x "session with spaces"
 if [[ "${(j:|:)received}" != '--test-reload|resume|session with spaces' ]]; then
   print -u2 -r -- "reloaded ai -r x did not forward resume arguments intact: ${(j:|:)received}"
+  exit 1
+fi
+ZSH
+
+AIPANE_TEST_ROOT="$ROOT_DIR" zsh -df <<'ZSH'
+set -eu
+typeset -g _AIPANE_INIT_VERSION=16
+typeset -g AIPANE_CODEX_LAUNCH_CMD="codex --test-reload"
+unset AIPANE_NO_SESSION_ID TMUX_PANE
+typeset -ga received=()
+ai() { print -u2 "stale v16 ai"; return 99; }
+codex() { received=("$@"); }
+
+source "$AIPANE_TEST_ROOT/init.zsh"
+if [[ "${_AIPANE_INIT_VERSION:-}" != "17" ]]; then
+  print -u2 -r -- "expected _AIPANE_INIT_VERSION=17 after v16 reload, got ${_AIPANE_INIT_VERSION:-<unset>}"
+  exit 1
+fi
+ai -r x "session with spaces"
+if [[ "${(j:|:)received}" != '--test-reload|resume|session with spaces' ]]; then
+  print -u2 -r -- "v16->v17 reloaded ai -r x did not forward resume arguments intact: ${(j:|:)received}"
   exit 1
 fi
 ZSH

@@ -6,7 +6,7 @@ _aipane_pane_help() {
 Usage:
   ai [--new|-n] [--layout|-l <layout>] <tools_string> [tool_args...]
   ai [--new|-n] [--layout|-l <layout>] all [--days <N>] [--full] [--refresh] [--include-hidden]
-  ai [--new|-n] -r|resume|r <tool> [session-id]
+  ai [--new|-n] -r <tool> [session-id]
 
 Tools:
   c  Claude Code   (${AIPANE_CLAUDE_LAUNCH_CMD})
@@ -49,7 +49,7 @@ EOH
 _aipane_resume_help() {
   cat <<'EOH'
 Usage:
-  ai [--new|-n] -r|resume|r <tool> [session-id]
+  ai [--new|-n] -r <tool> [session-id]
 
 Tools:  x Codex  c Claude Code  d dsh-TUI  g Grok
         p Pi  k Kimi Code  a Antigravity  m MiniMax Code
@@ -121,7 +121,7 @@ _aipane_resume_requested() {
     case "$1" in
       --) return 1 ;;
       --layout|-l) shift ;;
-      -r|resume|r) return 0 ;;
+      -r) return 0 ;;
       -*) ;;
       *) return 1 ;;
     esac
@@ -130,7 +130,7 @@ _aipane_resume_requested() {
   return 1
 }
 
-# Strict parser for `ai [--new|-n] -r|resume|r [--new|-n] <tool> [session-id]`.
+# Strict parser for `ai [--new|-n] -r [--new|-n] <tool> [session-id]`.
 # Every rejection exits 2 with stdout left empty.
 _aipane_resume_cli() {
   local new_window=0 seen_cmd=0 have_tool=0 tool=""
@@ -153,7 +153,7 @@ _aipane_resume_cli() {
           _aipane_resume_help >&2
           return 2
           ;;
-        -r|resume|r)
+        -r)
           if (( seen_cmd )); then
             print -u2 "ai: specify resume only once"
             _aipane_resume_help >&2

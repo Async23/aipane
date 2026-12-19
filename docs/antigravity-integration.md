@@ -50,7 +50,7 @@ launches such as `ai ca`. Subcommands such as `ai a models` run as usual.
 
 Run `ai -r a` to choose a local conversation in the current directory, or
 `ai -r a <session-id>` to resume a known ID. The same checks apply to
-`ai r a`, `ai resume a` and `air a`. An open conversation shows its verified
+`air a`. An open conversation shows its verified
 tmux coordinates when available. Return to that pane to keep working. Selecting
 an occupied ID cancels the launch before `--new` creates a window. An unlocked
 presence file left behind by an exited process does not block a resume.

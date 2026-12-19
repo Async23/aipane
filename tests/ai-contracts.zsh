@@ -68,17 +68,15 @@ assert_balanced_columns() {
 help_output="$(ai --help)"
 keys="$(print -r -- "$help_output" | awk '/^Tools:/{tools=1;next} /^$/{tools=0} tools{printf "%s", $1}')"
 [[ "$keys" == cxdgpkam ]] || { print -u2 "unexpected launcher keys: $keys"; exit 1; }
-if [[ "$help_output" != *'-r|resume|r'* ]]; then
-  print -u2 "ai --help did not advertise -r / resume / r"
+if [[ "$help_output" != *'ai [--new|-n] -r <tool> [session-id]'* ]]; then
+  print -u2 "ai --help did not advertise -r"
   exit 1
 fi
-for sub in -r resume r; do
-  if ! sub_help="$(ai "$sub" --help 2>"$TEST_DIR/sub-help-err")" ||
-     [[ -z "$sub_help" || -s "$TEST_DIR/sub-help-err" ]]; then
-    print -u2 "ai $sub --help failed"
-    exit 1
-  fi
-done
+if ! sub_help="$(ai -r --help 2>"$TEST_DIR/sub-help-err")" ||
+   [[ -z "$sub_help" || -s "$TEST_DIR/sub-help-err" ]]; then
+  print -u2 "ai -r --help failed"
+  exit 1
+fi
 for key in o q z; do
   if ai "$key" -- --version >"$TEST_DIR/error" 2>&1 ||
      ! grep -q "unknown tool '$key' (valid: c/x/d/g/p/k/a/m)" "$TEST_DIR/error"; then
@@ -91,6 +89,16 @@ if ai rx -- --version >"$TEST_DIR/error" 2>&1 ||
   print -u2 "unexpected launcher for 'rx'"
   exit 1
 fi
+for removed in "r x" "resume x" "--new r x" "--new resume x"; do
+  removed_args=("${(s: :)removed}")
+  rc=0
+  ai "${removed_args[@]}" >"$TEST_DIR/out" 2>"$TEST_DIR/error" || rc=$?
+  if (( rc != 1 )) || [[ -s "$TEST_DIR/out" ]] ||
+     ! grep -q "unknown tool 'r' (valid: c/x/d/g/p/k/a/m)" "$TEST_DIR/error"; then
+    print -u2 "unexpected result for removed form 'ai $removed' (rc=$rc)"
+    exit 1
+  fi
+done
 
 "$ROOT_DIR/bin/aipane-bind" --tool m --sid mvs_0123456789abcdef0123456789abcdef --pane %77 --cmd "mcode"
 "$ROOT_DIR/bin/aipane-bind" --tool mcode --sid mvs_fedcba9876543210fedcba9876543210 --pane %78 --cmd "mcode"
@@ -228,13 +236,13 @@ for mode in before after; do
   AIPANE_CODEX_LAUNCH_CMD="$resume_stub $marker"
   win_before="$(tmux list-windows -t contract -F '#{window_id}' | wc -l | tr -d ' ')"
   if [[ "$mode" == "before" ]]; then
-    ai --new resume x "$resume_sid"
+    ai --new -r x "$resume_sid"
   else
-    ai r --new x "$resume_sid"
+    ai -r --new x "$resume_sid"
   fi
   win_after="$(tmux list-windows -t contract -F '#{window_id}' | wc -l | tr -d ' ')"
   if (( win_after != win_before + 1 )); then
-    print -u2 "ai resume ($mode) did not open a new tmux window: $win_before -> $win_after"
+    print -u2 "ai -r ($mode) did not open a new tmux window: $win_before -> $win_after"
     exit 1
   fi
   new_win="$(tmux list-windows -t contract -F '#{window_id}' | tail -1)"
@@ -246,12 +254,12 @@ for mode in before after; do
   done
   got_args="$(cat "$marker" 2>/dev/null || true)"
   if [[ "$got_args" != $'resume\n'"$resume_sid" ]]; then
-    print -u2 "ai resume ($mode) ran unexpected command args: ${got_args:-<empty>}"
+    print -u2 "ai -r ($mode) ran unexpected command args: ${got_args:-<empty>}"
     exit 1
   fi
   if ! grep -q "\"pane\":\"$new_pane\",\"tool\":\"x\"" "$AIPANE_REGISTRY" ||
      ! grep -q "\"pane\":\"$new_pane\".*resume.*$resume_sid" "$AIPANE_REGISTRY"; then
-    print -u2 "ai resume ($mode) did not record registry entry for $new_pane"
+    print -u2 "ai -r ($mode) did not record registry entry for $new_pane"
     exit 1
   fi
 done
@@ -262,9 +270,9 @@ panes_before="$(tmux list-panes -s -t contract -F '#{pane_id}' | wc -l | tr -d '
 for layout_case in before after; do
   rc=0
   if [[ "$layout_case" == "before" ]]; then
-    ai --layout rows resume x "$resume_sid" >"$TEST_DIR/layout-out" 2>"$TEST_DIR/layout-err" || rc=$?
+    ai --layout rows -r x "$resume_sid" >"$TEST_DIR/layout-out" 2>"$TEST_DIR/layout-err" || rc=$?
   else
-    ai resume --layout rows x "$resume_sid" >"$TEST_DIR/layout-out" 2>"$TEST_DIR/layout-err" || rc=$?
+    ai -r --layout rows x "$resume_sid" >"$TEST_DIR/layout-out" 2>"$TEST_DIR/layout-err" || rc=$?
   fi
   if (( rc != 2 )); then
     print -u2 "expected exit 2 for resume with --layout ($layout_case), got $rc"

@@ -22,7 +22,7 @@ EXACT_ID_FLAGS = {"x": "resume", "c": "--resume", "d": "--resume", "g": "--resum
                   "p": "--session", "k": "--session", "a": "--conversation", "m": "--session"}
 NATIVE_PICKER_FLAGS = {"x": "resume", "c": "--resume", "p": "--resume",
                        "k": "--session", "m": "--session"}
-RESUME_FORMS = ("-r", "resume", "r")
+RESUME_FORMS = ("-r",)
 SID = "aa11aa11-1111-4111-8111-111111111111"
 OTHER = "bb22bb22-2222-4222-8222-222222222222"
 
@@ -264,7 +264,7 @@ class AiResumeSubcommandTests(unittest.TestCase):
             preview = self.run_ai("-r", "a", answer="q\n")
             self.assertEqual(preview.returncode, 130)
             self.assertIn("已打开", preview.stderr)
-            for args in [("-r", "a"), ("r", "a", SID), ("resume", "a", SID)]:
+            for args in [("-r", "a"), ("-r", "a", SID)]:
                 with self.subTest(args=args):
                     result = self.run_ai(*args, answer="1\n")
                     self.assertEqual(result.returncode, 1, result.stderr)
@@ -296,33 +296,28 @@ class AiResumeSubcommandTests(unittest.TestCase):
                 with self.subTest(sub=sub, flag=flag):
                     result = self.run_ai(sub, flag)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertIn("-r|resume|r", result.stdout)
+                    self.assertIn("ai [--new|-n] -r <tool> [session-id]", result.stdout)
+                    self.assertNotIn("resume|r", result.stdout)
                     self.assertEqual(result.stderr, "")
 
         invalid_cases = [
             ("-r",),
             ("-r", "dx"),
+            ("-r", "d", ""),
+            ("-r", "d", "   "),
+            ("-r", "d", "bad\nid"),
             ("-r", "x", "--last"),
+            ("-r", "m", "--last"),
             ("-r", "x", "one", "two"),
             ("-r", "-r", "x"),
-            ("resume", "-r", "x"),
+            ("-r", "--unknown", "x"),
+            ("--unknown", "-r", "x"),
             ("-r", "--layout", "rows", "x"),
             ("-l", "rows", "-r", "x"),
-            ("resume",),
-            ("r",),
-            ("resume", "dx"),
-            ("r", "d", ""),
-            ("r", "d", "   "),
-            ("r", "d", "bad\nid"),
-            ("resume", "x", "--last"),
-            ("r", "m", "--last"),
-            ("resume", "x", "one", "two"),
-            ("resume", "--unknown", "x"),
-            ("--unknown", "resume", "x"),
-            ("--layout", "rows", "resume", "x", SID),
-            ("resume", "--layout", "rows", "x", SID),
-            ("-l", "rows", "r", "x", SID),
-            ("r", "--layout=rows", "x", SID),
+            ("--layout", "rows", "-r", "x", SID),
+            ("-r", "--layout", "rows", "x", SID),
+            ("-l", "rows", "-r", "x", SID),
+            ("-r", "--layout=rows", "x", SID),
         ]
         for args in invalid_cases:
             with self.subTest(args=args):
@@ -338,6 +333,24 @@ class AiResumeSubcommandTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, "")
                 self.assertIn("unknown tool", result.stderr)
+
+    def test_removed_r_and_resume_subcommands_fail_as_unknown_tool(self):
+        # Omit ("r", "--help") / ("resume", "--help") because main ai()
+        # handles --help/-h even after tools_str is set.
+        removed_cases = [
+            ("r", "a"),
+            ("r", "a", SID),
+            ("resume", "a"),
+            ("resume", "a", SID),
+            ("--new", "r", "x"),
+            ("--new", "resume", "x"),
+        ]
+        for args in removed_cases:
+            with self.subTest(args=args):
+                result = self.run_ai(*args)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("unknown tool 'r'", result.stderr)
 
     def test_raw_passthrough_remains_untouched(self):
         cases = [
@@ -388,10 +401,8 @@ class AiResumeSubcommandTests(unittest.TestCase):
         variants = [
             ("short-n-before-flag", ("-n", "-r", "x", SID), SID),
             ("new-after-flag", ("-r", "--new", "x", SID), SID),
-            ("new-before-resume", ("--new", "resume", "x", SID), SID),
-            ("short-n-before-r", ("-n", "r", "x", SID), SID),
-            ("short-n-after-resume", ("resume", "-n", "x", SID), SID),
-            ("new-after-r", ("r", "--new", "x", "opaque id ' with $ punctuation"),
+            ("short-n-after-flag", ("-r", "-n", "x", SID), SID),
+            ("new-before-flag-opaque-id", ("--new", "-r", "x", "opaque id ' with $ punctuation"),
              "opaque id ' with $ punctuation"),
         ]
         for label, args, expected_sid in variants:
@@ -425,7 +436,7 @@ class AiResumeSubcommandTests(unittest.TestCase):
 
         # Empty workspace with --new must not create an extra tmux window.
         before = window_count()
-        empty = self.run_ai("--new", "r", "d", env=tmux_env)
+        empty = self.run_ai("--new", "-r", "d", env=tmux_env)
         self.assertEqual(empty.returncode, 1, empty.stderr)
         self.assertEqual(empty.stdout, "")
         self.assertIn(str(self.cwd), empty.stderr)
@@ -434,7 +445,7 @@ class AiResumeSubcommandTests(unittest.TestCase):
         # Cancelled picker with --new must exit 130 and leave no orphan tmux window.
         self._seed_dsh_sessions()
         before = window_count()
-        cancelled = self.run_ai("--new", "r", "d", answer="q\n", env=tmux_env)
+        cancelled = self.run_ai("--new", "-r", "d", answer="q\n", env=tmux_env)
         self.assertEqual(cancelled.returncode, 130, cancelled.stderr)
         self.assertEqual(cancelled.stdout, "")
         self.assertEqual(window_count(), before)
