@@ -518,8 +518,8 @@ def detect_local_delta(
     return "none"
 
 
-def collect_ancestor_commands(skip: bool) -> list[str]:
-    """Walk parent PIDs from current process up to PID 1 using a single `ps`."""
+def collect_process_table(skip: bool = False) -> list[tuple[int, int, str]]:
+    """Return `(pid, ppid, args)` rows from a single `ps` invocation."""
     if skip:
         return []
     ps_bin = shutil.which("ps")
@@ -538,7 +538,7 @@ def collect_ancestor_commands(skip: bool) -> list[str]:
     if proc.returncode != 0:
         return []
 
-    table: dict[int, tuple[int, str]] = {}
+    rows: list[tuple[int, int, str]] = []
     for line in proc.stdout.splitlines():
         parts = line.strip().split(None, 2)
         if len(parts) < 3:
@@ -548,8 +548,22 @@ def collect_ancestor_commands(skip: bool) -> list[str]:
             ppid = int(parts[1])
         except ValueError:
             continue
-        table[pid] = (ppid, parts[2])
+        rows.append((pid, ppid, parts[2]))
+    return rows
 
+
+def collect_ancestor_commands(
+    skip: bool,
+    process_table: list[tuple[int, int, str]] | None = None,
+) -> list[str]:
+    """Walk parent PIDs from current process up to PID 1 using a single `ps`."""
+    if skip:
+        return []
+    rows = collect_process_table(skip=False) if process_table is None else process_table
+    if not rows:
+        return []
+
+    table: dict[int, tuple[int, str]] = {pid: (ppid, args) for pid, ppid, args in rows}
     ancestors: list[str] = []
     cur = os.getppid()
     seen: set[int] = set()
@@ -564,7 +578,7 @@ def collect_ancestor_commands(skip: bool) -> list[str]:
 def matches_ancestor(ancestors: list[str], candidates: list[str | None]) -> bool:
     if not ancestors:
         return False
-    ignore_names = {"node", "python", "python3", "sh", "zsh", "bash", "env"}
+    ignore_names = {"node", "python", "python3", "sh", "su", "zsh", "bash", "env"}
     needles: set[str] = set()
     for raw in candidates:
         if not raw:
@@ -572,7 +586,7 @@ def matches_ancestor(ancestors: list[str], candidates: list[str | None]) -> bool
         if "/" in raw:
             needles.add(raw)
         base = Path(raw).name
-        if base and len(base) >= 3 and base not in ignore_names:
+        if base and len(base) >= 2 and base not in ignore_names:
             needles.add(base)
 
     for cmdline in ancestors:
@@ -940,45 +954,64 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    search_path = args.search_path if args.search_path is not None else os.environ.get("PATH", "")
-    home_dir = Path(args.home).expanduser() if args.home else Path.home()
-    fixture_mode = args.help_text is not None
+def run_inventory(
+    *,
+    help_text_path: str | None = None,
+    help_text: str | None = None,
+    search_path: str | None = None,
+    brew_caskroom: str | None = None,
+    home: str | None = None,
+    repo_root: str | None = None,
+    no_git: bool = False,
+    no_process_scan: bool = False,
+    only: str | None = None,
+    process_table: list[tuple[int, int, str]] | None = None,
+    redact: bool = True,
+) -> dict[str, Any]:
+    """Run read-only offline inventory in-process and return the schema-v1 payload."""
+    eff_path = search_path if search_path is not None else os.environ.get("PATH", "")
+    home_dir = Path(home).expanduser() if home else Path.home()
+    fixture_mode = help_text_path is not None or help_text is not None
 
-    if args.repo_root is not None:
-        repo_root = Path(args.repo_root).expanduser() if args.repo_root.strip() else None
+    if repo_root is not None:
+        resolved_repo: Path | None = (
+            Path(repo_root).expanduser() if repo_root.strip() else None
+        )
     elif fixture_mode:
-        repo_root = None
+        resolved_repo = None
     else:
         candidate_root = Path(__file__).resolve().parents[3]
-        repo_root = candidate_root if (candidate_root / "cmd" / "pane.zsh").is_file() else None
+        resolved_repo = (
+            candidate_root if (candidate_root / "cmd" / "pane.zsh").is_file() else None
+        )
 
-    try:
-        if args.help_text is not None:
-            help_text = Path(args.help_text).read_text(encoding="utf-8")
-            source = "help-text"
-        else:
-            help_text, source = fetch_ai_help(search_path)
-        parsed_tools = parse_help_text(help_text)
-    except (InventoryError, OSError) as exc:
-        print(f"inventory: {exc}", file=sys.stderr)
-        return 2
+    if help_text is not None:
+        raw_help = help_text
+        source = "help-text"
+    elif help_text_path is not None:
+        raw_help = Path(help_text_path).read_text(encoding="utf-8")
+        source = "help-text"
+    else:
+        raw_help, source = fetch_ai_help(eff_path)
+    parsed_tools = parse_help_text(raw_help)
 
-    default_argv0_map = discover_default_argv0_map(repo_root)
-    selected, unmatched = filter_tools(parsed_tools, args.only, default_argv0_map)
-    caskrooms = discover_caskrooms(args.brew_caskroom)
-    ancestors = collect_ancestor_commands(skip=args.no_process_scan or fixture_mode)
+    default_argv0_map = discover_default_argv0_map(resolved_repo)
+    selected, unmatched = filter_tools(parsed_tools, only, default_argv0_map)
+    caskrooms = discover_caskrooms(brew_caskroom)
+    ancestors = collect_ancestor_commands(
+        skip=no_process_scan or (fixture_mode and process_table is None),
+        process_table=process_table,
+    )
 
     items = [
         inspect_tool(
             tool,
             default_argv0=default_argv0_map.get(tool["key"]),
-            search_path=search_path,
+            search_path=eff_path,
             home_dir=home_dir,
             caskrooms=caskrooms,
             ancestors=ancestors,
-            skip_git=args.no_git,
+            skip_git=no_git,
         )
         for tool in selected
     ]
@@ -990,10 +1023,29 @@ def main(argv: list[str] | None = None) -> int:
         "total_discovered": len(parsed_tools),
         "tools": items,
         "unmatched_filters": unmatched,
-        "companions": detect_companions(search_path, repo_root),
+        "companions": detect_companions(eff_path, resolved_repo),
     }
+    return redact_home(payload, str(home_dir)) if redact else payload
 
-    redacted = redact_home(payload, str(home_dir))
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        redacted = run_inventory(
+            help_text_path=args.help_text,
+            search_path=args.search_path,
+            brew_caskroom=args.brew_caskroom,
+            home=args.home,
+            repo_root=args.repo_root,
+            no_git=args.no_git,
+            no_process_scan=args.no_process_scan,
+            only=args.only,
+            redact=True,
+        )
+    except (InventoryError, OSError) as exc:
+        print(f"inventory: {exc}", file=sys.stderr)
+        return 2
+
     if args.human:
         print(format_human(redacted))
     else:

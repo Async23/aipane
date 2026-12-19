@@ -346,6 +346,33 @@ class InventoryEndToEndFixtureTests(unittest.TestCase):
             "none",
         )
 
+    def test_matches_ancestor_catches_two_char_pi_and_ignores_sh_su(self) -> None:
+        self.assertTrue(inventory.matches_ancestor(["pi --no-color"], ["pi"]))
+        self.assertTrue(inventory.matches_ancestor(["/opt/homebrew/bin/pi"], ["pi"]))
+        self.assertTrue(inventory.matches_ancestor(["node /opt/homebrew/bin/pi"], ["pi"]))
+        self.assertFalse(inventory.matches_ancestor(["sh -c echo"], ["sh"]))
+        self.assertFalse(inventory.matches_ancestor(["su - root"], ["su"]))
+        self.assertFalse(inventory.matches_ancestor(["echo pi-other"], ["pi"]))
+
+    def test_run_inventory_in_process_and_collect_process_table(self) -> None:
+        ppid = os.getppid()
+        fake_ps = [(ppid, 1, "pi --interactive")]
+        payload = inventory.run_inventory(
+            help_text_path=str(self.help_file),
+            search_path=self.search_path,
+            brew_caskroom=str(self.caskroom),
+            home=str(self.home),
+            repo_root=str(self.fake_repo),
+            no_git=True,
+            process_table=fake_ps,
+            only="p",
+            redact=True,
+        )
+        self.assertTrue(payload["ok"])
+        self.assertEqual(len(payload["tools"]), 1)
+        self.assertTrue(payload["tools"][0]["is_self_ancestor"])
+        self.assertEqual(inventory.collect_process_table(skip=True), [])
+
 
 class LivePaneHelpContractTest(unittest.TestCase):
     @unittest.skipUnless(
