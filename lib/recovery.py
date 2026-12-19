@@ -464,24 +464,103 @@ class Tmux:
             finally:
                 guardian.stdin.close()
 
-    def submit_after_agy_exit(self, item: dict, shell_pid: str, owner: str, command: str) -> bool:
+    def _agy_input_lock_state(
+        self,
+        item: dict,
+        shell_pid: str,
+        owner: str,
+    ) -> tuple[bool, str]:
+        """Return (lock_intact, pane_current_command) for an isolated agy retry pane."""
         target = item["pane_id"]
-        shell = self.current_command(target)
-        if not shell or shell.lower() not in SHELL_COMMANDS:
-            return False
-        expected = f"{item['server_pid']}/{target}/{shell_pid}/{shell}/0/0/1/{owner}"
-        condition = f"#{{==:{AGY_INPUT_STATE},{expected}}}"
+        fmt = FIELD_SEPARATOR.join((
+            "#{pid}",
+            "#{pane_id}",
+            "#{pane_pid}",
+            "#{pane_in_mode}",
+            "#{pane_synchronized}",
+            "#{pane_input_off}",
+            f"#{{{AGY_INPUT_OWNER}}}",
+            "#{pane_current_command}",
+        ))
+        completed = self.run("display-message", "-p", "-t", target, fmt)
+        if completed.returncode != 0:
+            return False, ""
+        parts = completed.stdout.rstrip("\r\n").split(FIELD_SEPARATOR)
+        if len(parts) != 8:
+            return False, ""
+        expected_lock = [
+            str(item["server_pid"]),
+            target,
+            str(shell_pid),
+            "0",
+            "0",
+            "1",
+            owner,
+        ]
+        if parts[:7] != expected_lock:
+            return False, ""
+        return True, parts[7]
+
+    def submit_after_agy_exit(
+        self,
+        item: dict,
+        shell_pid: str,
+        owner: str,
+        command: str,
+        *,
+        timeout: float = 0.0,
+        poll_interval: float = 0.05,
+    ) -> bool:
+        target = item["pane_id"]
+        deadline = time.monotonic() + max(0.0, timeout)
+        step = poll_interval if poll_interval > 0 else 0.01
+
+        def _wait_shell_command(*, after_changed: bool = False) -> str:
+            while True:
+                intact, current = self._agy_input_lock_state(item, shell_pid, owner)
+                if not intact:
+                    return ""
+                if current and current.lower() in SHELL_COMMANDS and not after_changed:
+                    return current
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return ""
+                after_changed = False
+                time.sleep(min(step, remaining))
+
         enable = f"select-pane -e -t {target}"
         # Input stayed disabled while the editor exited. Clear any residual
         # terminal bytes on the original shell before submitting a command.
         clear = f"{enable} ; send-keys -t {target} C-c ; select-pane -d -t {target}"
-        cleared = self.run("if-shell", "-F", "-t", target, condition, clear, "display-message -p changed")
-        if cleared.returncode or cleared.stdout.strip():
-            return False
         send = shlex.join(["send-keys", "-t", target, "-l", "--", command])
         finished = f"{enable} ; {send} ; send-keys -t {target} Enter ; set-option -pu -t {target} {AGY_INPUT_OWNER}"
-        result = self.run("if-shell", "-F", "-t", target, condition, finished, "display-message -p changed")
-        return result.returncode == 0 and not result.stdout.strip()
+
+        shell = _wait_shell_command()
+        if not shell:
+            return False
+        while True:
+            expected = f"{item['server_pid']}/{target}/{shell_pid}/{shell}/0/0/1/{owner}"
+            condition = f"#{{==:{AGY_INPUT_STATE},{expected}}}"
+            cleared = self.run("if-shell", "-F", "-t", target, condition, clear, "display-message -p changed")
+            if cleared.returncode:
+                return False
+            if not cleared.stdout.strip():
+                break
+            shell = _wait_shell_command(after_changed=True)
+            if not shell:
+                return False
+
+        while True:
+            expected = f"{item['server_pid']}/{target}/{shell_pid}/{shell}/0/0/1/{owner}"
+            condition = f"#{{==:{AGY_INPUT_STATE},{expected}}}"
+            result = self.run("if-shell", "-F", "-t", target, condition, finished, "display-message -p changed")
+            if result.returncode:
+                return False
+            if not result.stdout.strip():
+                return True
+            shell = _wait_shell_command(after_changed=True)
+            if not shell:
+                return False
 
     def default_shell(self) -> str:
         completed = self.run("show-option", "-gv", "default-shell")
@@ -1035,6 +1114,37 @@ class RestoreExecutor:
                 and not current.get("approval") and not current.get("waiting_questions")
                 and not (current.get("stop") or {}).get("continuationActive"))
 
+    def wait_for_original_shell(
+        self,
+        shell_pid: int,
+        shell: dict[str, Any],
+    ) -> bool:
+        """Wait for the exact original shell to regain foreground TTY control.
+
+        After SIGTERM stops Antigravity, tmux can report the pane's shell name
+        slightly before zsh finishes tcsetpgrp() or brief precmd hooks. Poll
+        only while the exact original shell identity stays intact with
+        foreground=False; fail fast on exit or identity drift.
+        """
+        from agy_sessions import process_info
+
+        deadline = time.monotonic() + self.interrupt_timeout
+        while True:
+            returned = process_info(shell_pid)
+            if (
+                not returned
+                or returned["started_at"] != shell["started_at"]
+                or returned["tty"] != shell["tty"]
+                or returned["executable"] != shell["executable"]
+            ):
+                return False
+            if returned["foreground"]:
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(self.poll_interval, remaining))
+
     def recover_running_agy(self, item: dict[str, Any], *, retry: bool) -> tuple[Attempt | None, str]:
         """Verify the running session, or relaunch an idle one with mismatched settings."""
         from agy_sessions import process_info, session_writers
@@ -1074,14 +1184,19 @@ class RestoreExecutor:
                 return None, f"could not stop the recorded Antigravity process: {error}"
             if not self.wait_for_shell(target):
                 return None, "Antigravity did not return to its shell for retry"
-            returned = process_info(int(shell_pid))
-            if (not returned or not returned["foreground"] or returned["started_at"] != shell["started_at"]
-                    or returned["tty"] != shell["tty"] or returned["executable"] != shell["executable"]):
+            if not self.wait_for_original_shell(int(shell_pid), shell):
                 return None, "original shell did not regain control of the pane"
             if session_writers(item["sid"], latest["agy_home"], self.environment):
                 return None, "Antigravity conversation is already open in another process"
             command = f"cd -- {shlex.quote(item['cwd'])} && {item['command']}"
-            if not self.tmux.submit_after_agy_exit(item, shell_pid, owner, command):
+            if not self.tmux.submit_after_agy_exit(
+                item,
+                shell_pid,
+                owner,
+                command,
+                timeout=self.interrupt_timeout,
+                poll_interval=self.poll_interval,
+            ):
                 return None, "original shell changed or could not accept the Antigravity retry"
             return Attempt(item, self.verify_timeout, None, existing_process=False, sent=True), ""
 

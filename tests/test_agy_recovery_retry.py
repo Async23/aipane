@@ -1,17 +1,20 @@
 """Exercise automatic and pending retries against an isolated interactive agy substitute."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
 import time
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "lib"))
@@ -562,6 +565,212 @@ class AgyPromptCheckTests(unittest.TestCase):
         self.assertEqual(pid, "")
         self.assertIn("Antigravity input prompt is not visible", err)
         self.assertIn("39x7", err)
+
+
+class AgyShellRegainControlTests(unittest.TestCase):
+    """Deterministic unit tests for shell foreground regain and submit races after SIGTERM."""
+
+    def _make_executor(self, *, interrupt_timeout: float = 0.2, poll_interval: float = 0.01):
+        from recovery import RestoreExecutor
+
+        env = {
+            **os.environ,
+            "AI_RESTORE_INTERRUPT_TIMEOUT": str(interrupt_timeout),
+            "AI_RESTORE_POLL_INTERVAL": str(poll_interval),
+            "AI_RESTORE_VERIFY_TIMEOUT": "1",
+            "AI_RESTORE_VERIFY_STABILITY": "0.1",
+        }
+        executor = RestoreExecutor(env)
+        item = {
+            "target": "s:1.1",
+            "pane_id": "%9",
+            "server_pid": "2788",
+            "socket_path": "/tmp/tmux-test",
+            "tool": "agy",
+            "kind": "resume",
+            "restorable": True,
+            "cwd": "/tmp",
+            "sid": SID,
+            "command": f"AIPANE_AUTO_RESUME=1 aipane-agy-launch --conversation {SID}",
+            "agy_home": "/tmp/agy-home",
+            "agy_model": "Gemini 4 Neon (XHigh)",
+            "agy_effort": "xhigh",
+            "agy_mode": "auto",
+            "agy_agent": "",
+            "agy_route": "plan",
+        }
+        current = {
+            "pid": 9001,
+            "started_at": 1234.0,
+            "generation": 1,
+            "tty": "ttys009",
+            "state": "idle",
+            "cwd": "/tmp",
+            "session_id": SID,
+            "agy_home": "/tmp/agy-home",
+            "model": {"id": "Gemini Helium (XHigh)", "effort": "xhigh"},
+            "cycle_mode": "auto",
+            "agent_name": "",
+            "route": "plan",
+        }
+        return executor, item, current
+
+    def _run_recover(self, executor, item, current, process_responses, *, submit_return=True):
+        import agy_sessions
+
+        @contextmanager
+        def fake_hold(_item, _shell_pid):
+            yield "owner-token"
+
+        calls: list[int] = []
+        killed: list[tuple[int, int]] = []
+        submitted: list[tuple] = []
+
+        def fake_process_info(pid: int):
+            calls.append(pid)
+            idx = min(len(calls) - 1, len(process_responses) - 1)
+            return process_responses[idx]
+
+        def fake_submit(it, spid, owner, cmd, **kwargs):
+            submitted.append((it, spid, owner, cmd, kwargs))
+            return submit_return
+
+        writers_iter = iter([set(), set()])
+
+        with patch.object(executor, "agy_session", return_value=current), \
+             patch.object(executor, "agy_config_matches", return_value=False), \
+             patch.object(executor, "agy_idle_for_retry", return_value=True), \
+             patch.object(executor.tmux, "agy_prompt_check", return_value=("500", "")), \
+             patch.object(executor.tmux, "hold_agy_input", side_effect=fake_hold), \
+             patch.object(executor.tmux, "agy_prompt_shell_pid", return_value="500"), \
+             patch.object(executor, "wait_for_shell", return_value=True), \
+             patch.object(executor.tmux, "submit_after_agy_exit", side_effect=fake_submit), \
+             patch.object(agy_sessions, "session_writers", side_effect=lambda *a, **kw: next(writers_iter, set())), \
+             patch.object(agy_sessions, "process_info", side_effect=fake_process_info), \
+             patch("recovery.os.kill", side_effect=lambda pid, sig: killed.append((pid, sig))):
+            attempt, error = executor.recover_running_agy(item, retry=True)
+        return attempt, error, calls, killed, submitted
+
+    def test_recover_running_agy_polls_transient_shell_foreground_race_and_submits(self):
+        executor, item, current = self._make_executor(interrupt_timeout=0.5, poll_interval=0.005)
+        shell_bg = {"pid": 500, "ppid": 1, "started_at": 1000.0, "tty": "ttys009", "foreground": False, "executable": "zsh"}
+        shell_fg = {**shell_bg, "foreground": True}
+        # Initial check (bg) + 2 transient post-SIGTERM polls (bg) + foreground regained (fg).
+        attempt, error, calls, killed, submitted = self._run_recover(
+            executor, item, current, [shell_bg, shell_bg, shell_bg, shell_fg],
+        )
+        self.assertEqual(error, "")
+        self.assertIsNotNone(attempt)
+        self.assertTrue(attempt.sent)
+        self.assertEqual(killed, [(9001, signal.SIGTERM)])
+        self.assertEqual(calls, [500, 500, 500, 500])
+        self.assertEqual(len(submitted), 1)
+        self.assertEqual(submitted[0][1:3], ("500", "owner-token"))
+        self.assertEqual(submitted[0][4], {"timeout": executor.interrupt_timeout, "poll_interval": executor.poll_interval})
+
+    def test_recover_running_agy_fails_after_deadline_when_shell_stays_background(self):
+        executor, item, current = self._make_executor(interrupt_timeout=0.04, poll_interval=0.005)
+        shell_bg = {"pid": 500, "ppid": 1, "started_at": 1000.0, "tty": "ttys009", "foreground": False, "executable": "zsh"}
+        attempt, error, calls, killed, submitted = self._run_recover(
+            executor, item, current, [shell_bg],
+        )
+        self.assertIsNone(attempt)
+        self.assertEqual(error, "original shell did not regain control of the pane")
+        self.assertEqual(killed, [(9001, signal.SIGTERM)])
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertEqual(submitted, [])
+
+    def test_recover_running_agy_fails_fast_when_shell_exits_or_identity_changes(self):
+        shell_bg = {"pid": 500, "ppid": 1, "started_at": 1000.0, "tty": "ttys009", "foreground": False, "executable": "zsh"}
+        cases = (
+            ("exited", None),
+            ("started_at_changed", {**shell_bg, "started_at": 2000.0, "foreground": True}),
+            ("tty_changed", {**shell_bg, "tty": "ttys010", "foreground": True}),
+            ("executable_changed", {**shell_bg, "executable": "bash", "foreground": True}),
+        )
+        for label, post_exit in cases:
+            with self.subTest(case=label):
+                executor, item, current = self._make_executor(interrupt_timeout=5.0, poll_interval=0.05)
+                start = time.monotonic()
+                attempt, error, calls, killed, submitted = self._run_recover(
+                    executor, item, current, [shell_bg, post_exit],
+                )
+                elapsed = time.monotonic() - start
+                self.assertIsNone(attempt)
+                self.assertEqual(error, "original shell did not regain control of the pane")
+                self.assertEqual(killed, [(9001, signal.SIGTERM)])
+                self.assertEqual(calls, [500, 500])
+                self.assertLess(elapsed, 0.5, f"{label} should fail fast, not wait out interrupt_timeout")
+                self.assertEqual(submitted, [])
+
+    def test_submit_after_agy_exit_tolerates_transient_precmd_and_fails_fast_on_lock_drift(self):
+        from recovery import FIELD_SEPARATOR, Tmux
+
+        item = {"pane_id": "%9", "server_pid": "2788"}
+
+        def lock_stdout(cmd_name: str, *, in_mode: str = "0", input_off: str = "1", owner: str = "tok", shell_pid: str = "500") -> str:
+            return FIELD_SEPARATOR.join(("2788", "%9", shell_pid, in_mode, "0", input_off, owner, cmd_name)) + "\n"
+
+        # 1. Transient precmd helpers before clear and after clear both settle cleanly.
+        tmux = Tmux(dict(os.environ))
+        responses = iter([
+            subprocess.CompletedProcess((), 0, lock_stdout("starship"), ""),
+            subprocess.CompletedProcess((), 0, lock_stdout("git"), ""),
+            subprocess.CompletedProcess((), 0, lock_stdout("zsh"), ""),
+            subprocess.CompletedProcess((), 0, "", ""),          # clear succeeds
+            subprocess.CompletedProcess((), 0, "changed\n", ""), # finished sees brief precmd flicker
+            subprocess.CompletedProcess((), 0, lock_stdout("tput"), ""),
+            subprocess.CompletedProcess((), 0, lock_stdout("zsh"), ""),
+            subprocess.CompletedProcess((), 0, "", ""),          # finished succeeds
+        ])
+        seen_cmds: list[tuple[str, ...]] = []
+
+        def fake_run(*args, **_kw):
+            seen_cmds.append(args)
+            return next(responses)
+
+        tmux.run = fake_run
+        ok = tmux.submit_after_agy_exit(item, "500", "tok", "echo hi", timeout=0.5, poll_interval=0.005)
+        self.assertTrue(ok)
+        if_shells = [args for args in seen_cmds if args[0] == "if-shell"]
+        self.assertEqual(len(if_shells), 3)  # 1 clear + 1 changed finished + 1 succeeded finished
+
+        # 2. Lock drift before clear fails immediately without sleeping or sending keys.
+        for label, bad_out in (
+            ("copy_mode", lock_stdout("zsh", in_mode="1")),
+            ("input_enabled", lock_stdout("zsh", input_off="0")),
+            ("owner_changed", lock_stdout("zsh", owner="other")),
+            ("shell_pid_changed", lock_stdout("zsh", shell_pid="999")),
+        ):
+            with self.subTest(drift_before_clear=label):
+                tmux = Tmux(dict(os.environ))
+                calls: list[tuple[str, ...]] = []
+                tmux.run = lambda *a, _o=bad_out, _c=calls, **_kw: (_c.append(a) or subprocess.CompletedProcess(a, 0, _o, ""))
+                start = time.monotonic()
+                self.assertFalse(tmux.submit_after_agy_exit(item, "500", "tok", "echo hi", timeout=5.0, poll_interval=0.05))
+                self.assertLess(time.monotonic() - start, 0.5)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][0], "display-message")
+
+        # 3. Lock drift right after clear fails fast without retrying finished.
+        tmux = Tmux(dict(os.environ))
+        post_clear_responses = iter([
+            subprocess.CompletedProcess((), 0, lock_stdout("zsh"), ""),
+            subprocess.CompletedProcess((), 0, "", ""),          # clear succeeds
+            subprocess.CompletedProcess((), 0, "changed\n", ""), # finished sees copy-mode
+            subprocess.CompletedProcess((), 0, lock_stdout("zsh", in_mode="1"), ""),
+        ])
+        post_calls: list[tuple[str, ...]] = []
+
+        def fake_post_run(*args, **_kw):
+            post_calls.append(args)
+            return next(post_clear_responses)
+
+        tmux.run = fake_post_run
+        start = time.monotonic()
+        self.assertFalse(tmux.submit_after_agy_exit(item, "500", "tok", "echo hi", timeout=5.0, poll_interval=0.05))
+        self.assertLess(time.monotonic() - start, 0.5)
+        self.assertEqual(len(post_calls), 4)
 
 
 if __name__ == "__main__":
