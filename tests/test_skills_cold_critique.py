@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bridge skills/aipane-cold-critique tests and basic skill metadata checks into top-level unittest discovery."""
+"""Bridge skills/aip-cold-critique tests and basic skill metadata checks into top-level unittest discovery."""
 from __future__ import annotations
 
 import ast
@@ -15,7 +15,7 @@ except ImportError:
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = REPO_ROOT / "skills"
-COLD_CRITIQUE_TESTS_DIR = SKILLS_DIR / "aipane-cold-critique" / "tests"
+COLD_CRITIQUE_TESTS_DIR = SKILLS_DIR / "aip-cold-critique" / "tests"
 FRONTMATTER_NAME_RE = re.compile(r"^name:\s*['\"]?([a-z0-9-]+)['\"]?\s*$", re.MULTILINE)
 
 
@@ -26,7 +26,7 @@ class SkillsContractTests(unittest.TestCase):
         index_readme = (SKILLS_DIR / "README.md").read_text(encoding="utf-8")
 
         for skill_dir in skill_dirs:
-            self.assertTrue(skill_dir.name.startswith("aipane-"), f"unexpected skill prefix: {skill_dir.name}")
+            self.assertTrue(skill_dir.name.startswith("aip-"), f"unexpected skill prefix: {skill_dir.name}")
             skill_md = skill_dir / "SKILL.md"
             self.assertTrue(skill_md.is_file(), f"missing SKILL.md in {skill_dir}")
             text = skill_md.read_text(encoding="utf-8")

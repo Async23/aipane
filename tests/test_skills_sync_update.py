@@ -16,7 +16,7 @@ class SkillManagementTests(unittest.TestCase):
     def test_contracts(self):
         index = (SKILLS / "README.md").read_text()
         for action, extra, reference in [("sync", "catalog", "hosts"), ("update", "sources", "providers")]:
-            name = f"aipane-skill-{action}"
+            name = f"aip-skill-{action}"
             with self.subTest(name=name):
                 folder = SKILLS / name
                 text = (folder / "SKILL.md").read_text()
@@ -30,10 +30,10 @@ class SkillManagementTests(unittest.TestCase):
                     self.assertTrue((folder / f"scripts/{script}.py").is_file())
 
     def test_sync(self):
-        run_skill_unittest_suite(self, SKILLS / "aipane-skill-sync/tests", timeout=90)
+        run_skill_unittest_suite(self, SKILLS / "aip-skill-sync/tests", timeout=90)
 
     def test_update(self):
-        run_skill_unittest_suite(self, SKILLS / "aipane-skill-update/tests", timeout=90)
+        run_skill_unittest_suite(self, SKILLS / "aip-skill-update/tests", timeout=90)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bridge skills/aipane-postmortem tests and skill contract checks into top-level unittest discovery."""
+"""Bridge skills/aip-postmortem tests and skill contract checks into top-level unittest discovery."""
 from __future__ import annotations
 
 import ast
@@ -20,7 +20,7 @@ except ImportError:
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = REPO_ROOT / "skills"
-SKILL_NAME = "aipane-postmortem"
+SKILL_NAME = "aip-postmortem"
 SKILL_DIR = SKILLS_DIR / SKILL_NAME
 POSTMORTEM_SCRIPTS_DIR = SKILL_DIR / "scripts"
 POSTMORTEM_TESTS_DIR = SKILL_DIR / "tests"
@@ -391,9 +391,9 @@ class PostmortemSkillContractTests(unittest.TestCase):
 
         # Must never suggest auto-invoking disable-model-invocation skills.
         self.assertNotIn(
-            "aipane-cold-critique",
+            "aip-cold-critique",
             skill_text,
-            "SKILL.md must not suggest invoking manual-only aipane-cold-critique",
+            "SKILL.md must not suggest invoking manual-only aip-cold-critique",
         )
 
         # Must not promise unimplemented v1.1 flags or mismatched env/ledger names.

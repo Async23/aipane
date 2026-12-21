@@ -7,7 +7,7 @@
 
 **English** · [简体中文](README_CN.md) · [Agent Skills Index](skills/README.md) · [Ghostty + tmux Workstation](docs/ghostty-tmux-workstation.md) · [Recovery Runtime](docs/recovery-runtime.md)
 
-Multi-agent CLI orchestration, evidence-backed activity state, crash-safe in-place session recovery, zero-index cross-tool transcript search, safe orphan MCP/browser cleanup, an optional **Ghostty + tmux workstation**, and standalone Chinese `aipane-*` Agent Skills.
+Multi-agent CLI orchestration, evidence-backed activity state, crash-safe in-place session recovery, zero-index cross-tool transcript search, safe orphan MCP/browser cleanup, an optional **Ghostty + tmux workstation**, and standalone Chinese `aip-*` Agent Skills.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workstation-overview-dark.svg" />
@@ -25,13 +25,13 @@ Pick only the layer you want—nothing touches your `~/.tmux.conf` or Ghostty co
 
 ### 1. Standalone Agent Skills (Any OS, zero shell/tmux setup)
 
-Install the 14 standalone Chinese workflow skills ([aipane-anchor](skills/aipane-anchor/SKILL.md), [aipane-bye](skills/aipane-bye/SKILL.md), [xQc with QC](skills/aipane-xqc-with-qc/SKILL.md), `aipane-cold-critique`, `aipane-postmortem`, `aipane-semantic-residue-review`, `aipane-first-principles`, `aipane-readme-governance`, etc.) into Claude Code, Codex, Cursor, or Antigravity:
+Install the 14 standalone Chinese workflow skills ([aip-anchor](skills/aip-anchor/SKILL.md), [aip-bye](skills/aip-bye/SKILL.md), [xQc with QC](skills/aip-xqc-with-qc/SKILL.md), `aip-cold-critique`, `aip-postmortem`, `aip-semantic-residue-review`, `aip-first-principles`, `aip-readme-governance`, etc.) into Claude Code, Codex, Cursor, or Antigravity:
 
 ```bash
 npx skills add Async23/aipane
 
 # Or install a single skill on demand:
-npx skills add Async23/aipane --skill aipane-cold-critique
+npx skills add Async23/aipane --skill aip-cold-critique
 ```
 
 ### 2. CLI & zsh Toolkit (`ai`, `aipane-sessions`, `killmcp`, `killrod`)
@@ -87,7 +87,7 @@ Add `Cmd` key chords, per-pane input broadcast, multi-line wrapped window tabs w
 | `killmcp [options]` | Clean up stale detached/orphaned MCP helper processes |
 | `killrod [options]` | Force-clean matching Rod/Leakless browser processes and Playwright `chrome-headless-shell` processes |
 | Optional Ghostty + tmux workstation | Cmd↔tmux key bridge, per-pane broadcast, multi-line window list, `Cmd+Opt+P` session picker (not loaded by `init.zsh`) |
-| `skills/` (`aipane-*`) | 19 Chinese Agent Skills, including 5 workstation companions for session search, CLI upgrades, themes, skill synchronization and skill updates, plus 14 standalone workflows. See the [skills index](skills/README.md). |
+| `skills/` (`aip-*`) | 19 Chinese Agent Skills, including 5 workstation companions for session search, CLI upgrades, themes, skill synchronization and skill updates, plus 14 standalone workflows. See the [skills index](skills/README.md). |
 
 > [!WARNING]
 > By default, several `ai` launchers (`c`, `x`, `g`, `k`) pass unattended flags (`--dangerously-skip-permissions`, `--yolo`, `--always-approve`, `--auto`), and `kill*` commands terminate matching processes. To keep standard interactive approval prompts enabled, add the safe-mode overrides under [Optional Configuration](#optional-configuration) before `source ~/.aipane/init.zsh`, and run `killmcp --dry-run` / `killrod --dry-run` first when in doubt.
@@ -258,7 +258,7 @@ If Ghostty is already running, reload config with **Cmd+Shift+,** (`reload_confi
 | `bin/tmux-window-wrap` | renderer CLI |
 | `bin/aipane-activity` | Agent Activity CLI |
 | `bin/aipane-sessions` | zero-index local session lookup, search, export, and Markdown reader CLI (`list` / `find` / `read` / `yank` / `open`) |
-| `skills/aipane-sessions/SKILL.md` | Agent Skill wrapper for `aipane-sessions` |
+| `skills/aip-sessions/SKILL.md` | Agent Skill wrapper for `aipane-sessions` CLI |
 | `bin/ai-restart` | confirm and seal an exact in-place AI pane restart plan |
 | `bin/aipane-restore-executor` | exclusively execute, verify, retry, and persist recovery |
 | `lib/recovery_plan.py` | versioned, digest-protected restart plan contract |
@@ -310,14 +310,14 @@ Cleanup actions are logged to `~/logs/aipane-cleanup.log`. Age defaults can be o
 
 ## Agent Skills
 
-The [skills index](skills/README.md) lists 14 standalone workflows and 5 workstation companions. Use `aipane-skill-sync` to compare agent visibility and link missing skills. Install `aipane-skill-update` alongside it to check versions and update skills from their original sources.
+The [skills index](skills/README.md) lists 14 standalone workflows and 5 workstation companions. Use `aip-skill-sync` to compare agent visibility and link missing skills. Install `aip-skill-update` alongside it to check versions and update skills from their original sources.
 
 ```bash
 # Install all skills via the skills CLI
 npx skills add Async23/aipane
 
 # Or install a single standalone skill
-npx skills add Async23/aipane --skill aipane-cold-critique
+npx skills add Async23/aipane --skill aip-cold-critique
 ```
 
 See [skills/README.md](skills/README.md) for the complete catalog, per-skill dependency matrix, manual copy/symlink instructions, and standalone test commands.
@@ -335,7 +335,7 @@ See [skills/README.md](skills/README.md) for the complete catalog, per-skill dep
 ├── bin/                     # aipane-*, ai-restart, and tmux-* executables
 ├── conf/                    # optional Ghostty + tmux fragments (not sourced by init.zsh)
 ├── integrations/            # lifecycle & notification adapters across 8 AI CLIs
-├── skills/                  # aipane-* Agent Skills (see skills/README.md)
+├── skills/                  # aip-* Agent Skills (see skills/README.md)
 ├── scripts/                 # reproducible synthetic SVG & demo GIF generator
 ├── docs/                    # workstation guide, cheatsheet, recovery runtime, assets & ADRs
 └── tests/                   # zsh, POSIX sh, Python, and Node contract + live-tmux suites
@@ -368,7 +368,7 @@ zsh -fc '
 for f in tests/*.mjs; do node --experimental-strip-types --test "$f"; done
 # Skill management tests require Python 3.11+ and PyYAML 6
 python3 -m unittest discover -s tests -p 'test_*.py'
-python3 -m unittest discover -s skills/aipane-cold-critique/tests -p 'test_*.py'
+python3 -m unittest discover -s skills/aip-cold-critique/tests -p 'test_*.py'
 ```
 
 ## License

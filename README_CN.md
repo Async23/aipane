@@ -7,7 +7,7 @@
 
 [English](README.md) · **简体中文** · [Agent Skills 目录](skills/README.md) · [Ghostty + tmux 工作台文档](docs/ghostty-tmux-workstation.md) · [会话恢复与发布机制](docs/recovery-runtime.md)
 
-面向日常多 AI CLI 并行工作流的编排与治理套件：基于运行时证据的活动态判定、崩溃安全的原地会话恢复、零索引跨工具转录检索、孤儿 MCP/无头浏览器清理、可选的 **Ghostty + tmux 工作台**，以及可独立安装的中文 `aipane-*` Agent Skills。
+面向日常多 AI CLI 并行工作流的编排与治理套件：基于运行时证据的活动态判定、崩溃安全的原地会话恢复、零索引跨工具转录检索、孤儿 MCP/无头浏览器清理、可选的 **Ghostty + tmux 工作台**，以及可独立安装的中文 `aip-*` Agent Skills。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workstation-overview-dark.svg" />
@@ -25,13 +25,13 @@
 
 ### 1. 仅安装独立 Agent Skills（跨系统即装即用，无需 zsh / tmux）
 
-将 14 个可独立安装的通用工作流技能（[aipane-anchor](skills/aipane-anchor/SKILL.md)、[aipane-bye](skills/aipane-bye/SKILL.md)、[xQc with QC](skills/aipane-xqc-with-qc/SKILL.md)、`aipane-cold-critique`、`aipane-postmortem`、`aipane-semantic-residue-review`、`aipane-first-principles`、`aipane-readme-governance` 等）直接装入 Claude Code、Codex、Cursor 或 Antigravity：
+将 14 个可独立安装的通用工作流技能（[aip-anchor](skills/aip-anchor/SKILL.md)、[aip-bye](skills/aip-bye/SKILL.md)、[xQc with QC](skills/aip-xqc-with-qc/SKILL.md)、`aip-cold-critique`、`aip-postmortem`、`aip-semantic-residue-review`、`aip-first-principles`、`aip-readme-governance` 等）直接装入 Claude Code、Codex、Cursor 或 Antigravity：
 
 ```bash
 npx skills add Async23/aipane
 
 # 或按需安装单个独立技能：
-npx skills add Async23/aipane --skill aipane-cold-critique
+npx skills add Async23/aipane --skill aip-cold-critique
 ```
 
 ### 2. CLI 与 zsh 工具集（`ai`、`aipane-sessions`、`killmcp`、`killrod`）
@@ -87,7 +87,7 @@ ai -r x                           # 挑选并恢复 Codex 会话（8 个工具�
 | `killmcp [options]` | 清理过期、已分离或孤立的 MCP 辅助进程 |
 | `killrod [options]` | 强制清理匹配的 Rod/Leakless 浏览器进程和 Playwright `chrome-headless-shell` 进程 |
 | 可选 Ghostty + tmux 工作台 | Cmd↔tmux 键位桥、pane 级广播、窗口标签多行、`Cmd+Opt+P` 会话拾取器（**不会**被 `init.zsh` 加载） |
-| `skills/`（`aipane-*`） | [19 个中文 Agent Skills](skills/README.md)，包括用于会话检索、CLI 升级、主题、技能同步与更新的 5 个工作台配套技能，以及 14 个独立工作流技能。 |
+| `skills/`（`aip-*`） | [19 个中文 Agent Skills](skills/README.md)，包括用于会话检索、CLI 升级、主题、技能同步与更新的 5 个工作台配套技能，以及 14 个独立工作流技能。 |
 
 > [!WARNING]
 > 默认配置下，部分 `ai` 启动器（`c`、`x`、`g`、`k`）会附加免确认参数（`--dangerously-skip-permissions`、`--yolo`、`--always-approve`、`--auto`），清理命令会终止匹配进程。若希望保留各工具默认的交互式权限确认，请在 `source ~/.aipane/init.zsh` 前粘贴下方 [可选配置](#可选配置) 中的安全模式覆盖项；不确定清理范围时先执行 `killmcp --dry-run` / `killrod --dry-run`。
@@ -249,7 +249,7 @@ source-file ~/.aipane/conf/tmux-window-wrap.conf
 | `bin/tmux-window-wrap` | 渲染 CLI |
 | `bin/aipane-activity` | Agent Activity CLI |
 | `bin/aipane-sessions` | 零索引跨 Agent 本地会话检索、导出与 Markdown 阅读 CLI（`list` / `find` / `read` / `yank` / `open`） |
-| `skills/aipane-sessions/SKILL.md` | 面向 Agent 的 `aipane-sessions` Skill |
+| `skills/aip-sessions/SKILL.md` | 面向 Agent 的 `aip-sessions` Skill（封装 `aipane-sessions` CLI） |
 | `bin/ai-restart` | 原地安全重启并续接可恢复的 AI pane |
 | `bin/aipane-restore-executor` | 带验证、重试和持久 pending 意图的恢复执行器 |
 | `lib/recovery_plan.py` | 带版本号与摘要保护的重启计划契约 |
@@ -301,14 +301,14 @@ killrod --dry-run
 
 ## Agent Skills
 
-[技能目录](skills/README.md)列出 14 个独立工作流技能和 5 个工作台配套技能。`aipane-skill-sync` 用于比较各 Agent 的技能列表并补齐缺失入口。配套安装 `aipane-skill-update` 后，可按原来源核对版本并更新技能。
+[技能目录](skills/README.md)列出 14 个独立工作流技能和 5 个工作台配套技能。`aip-skill-sync` 用于比较各 Agent 的技能列表并补齐缺失入口。配套安装 `aip-skill-update` 后，可按原来源核对版本并更新技能。
 
 ```bash
 # 通过 skills CLI 安装全部技能
 npx skills add Async23/aipane
 
 # 或按需安装单个独立技能
-npx skills add Async23/aipane --skill aipane-cold-critique
+npx skills add Async23/aipane --skill aip-cold-critique
 ```
 
 完整技能目录、逐项运行依赖、手动复制/软链方式与测试命令见 [skills/README.md](skills/README.md)。
@@ -326,7 +326,7 @@ npx skills add Async23/aipane --skill aipane-cold-critique
 ├── bin/                     # aipane-*、ai-restart 与 tmux-* 可执行文件
 ├── conf/                    # 可选 Ghostty + tmux 配置片段（不会被 init.zsh 加载）
 ├── integrations/            # 8 个 AI CLI 的生命周期与通知 Adapter
-├── skills/                  # aipane-* Agent Skills（完整索引见 skills/README.md）
+├── skills/                  # aip-* Agent Skills（完整索引见 skills/README.md）
 ├── scripts/                 # 可复现的合成 SVG 与演示 GIF 生成脚本
 ├── docs/                    # 工作台指南、键位速查、会话恢复机制、视觉资源与架构记录
 └── tests/                   # zsh、POSIX sh、Python 与 Node 契约及隔离 tmux 测试
@@ -359,7 +359,7 @@ zsh -fc '
 for f in tests/*.mjs; do node --experimental-strip-types --test "$f"; done
 # 技能管理测试需要 Python 3.11+ 和 PyYAML 6
 python3 -m unittest discover -s tests -p 'test_*.py'
-python3 -m unittest discover -s skills/aipane-cold-critique/tests -p 'test_*.py'
+python3 -m unittest discover -s skills/aip-cold-critique/tests -p 'test_*.py'
 ```
 
 ## 许可证

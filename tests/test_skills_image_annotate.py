@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bridge skills/aipane-image-annotate tests and skill contract checks into top-level unittest discovery."""
+"""Bridge skills/aip-image-annotate tests and skill contract checks into top-level unittest discovery."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -14,7 +14,7 @@ except ImportError:
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = REPO_ROOT / "skills"
-SKILL_NAME = "aipane-image-annotate"
+SKILL_NAME = "aip-image-annotate"
 SKILL_DIR = SKILLS_DIR / SKILL_NAME
 IMAGE_ANNOTATE_TESTS_DIR = SKILL_DIR / "tests"
 EXPECTED_SCRIPTS = (

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Bridge skills/aipane-agent-upgrade tests into top-level unittest discovery."""
+"""Bridge skills/aip-agent-upgrade tests into top-level unittest discovery."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,7 +12,7 @@ except ImportError:
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-AGENT_UPGRADE_TESTS_DIR = REPO_ROOT / "skills" / "aipane-agent-upgrade" / "tests"
+AGENT_UPGRADE_TESTS_DIR = REPO_ROOT / "skills" / "aip-agent-upgrade" / "tests"
 
 
 class AgentUpgradeSkillSuiteTests(unittest.TestCase):

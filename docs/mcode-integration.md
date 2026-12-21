@@ -10,7 +10,7 @@ only to `mcode exec`) and default to `permissionMode: auto`. For unattended pari
 with the other 7 `ai` launchers, set top-level `permissionMode: bypassPermissions` in
 `~/.minimax/config.yaml` (or run `/permission full` in the TUI): this keeps built-in
 `rm -rf /`/`~` and `mavis-trash` safety guards plus `ask_user` prompts intact, and
-`aipane-cold-critique`'s `mcode exec --permission smart` overrides it cleanly per
+`aip-cold-critique`'s `mcode exec --permission smart` overrides it cleanly per
 invocation. Avoid `permissionMode: off`, which is incompatible with the TUI status bar
 and `/permission` picker in `mcode` 0.8.4.
 
@@ -180,7 +180,7 @@ tui:
   (`skills.external.enabled: true`, `allowDirectorySymlinksOutsideRoot: true`) by
   default and discovers `~/.agents/skills/` natively without an extra symlink
   directory.
-- **Cold critique backend**: `skills/aipane-cold-critique` supports `mcode`
+- **Cold critique backend**: `skills/aip-cold-critique` supports `mcode`
   (aliases `minimax`, `minimax-code`) as its 8th CLI backend via
   `mcode exec --permission smart --output-format json --input -` (empty temp
   working directory in `critique` mode; `--cwd` in `scout` mode), probing
@@ -191,7 +191,7 @@ tui:
 
 ```bash
 python3 -m unittest tests.test_mcode_notify tests.test_agent_activity tests.test_agent_sessions tests.test_live_sessions -v
-python3 -m unittest discover -s skills/aipane-cold-critique/tests -p 'test_*.py' -v
+python3 -m unittest discover -s skills/aip-cold-critique/tests -p 'test_*.py' -v
 ./tests/ai-contracts.zsh
 ./tests/init-reload.zsh
 aipane-sessions list --agent mcode --limit 5

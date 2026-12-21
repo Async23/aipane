@@ -66,27 +66,27 @@ jobs:
                   return True
               if path.startswith("docs/") or skill_doc_re.fullmatch(path):
                   return True
-              if path.startswith("skills/aipane-cold-critique/") or path == "tests/test_skills_cold_critique.py":
+              if path.startswith("skills/aip-cold-critique/") or path == "tests/test_skills_cold_critique.py":
                   return True
-              if path.startswith("skills/aipane-agent-upgrade/") or path == "tests/test_skills_agent_upgrade.py":
+              if path.startswith("skills/aip-agent-upgrade/") or path == "tests/test_skills_agent_upgrade.py":
                   return True
               if (
-                  path.startswith(("skills/aipane-skill-sync/", "skills/aipane-skill-update/"))
+                  path.startswith(("skills/aip-skill-sync/", "skills/aip-skill-update/"))
                   or path == "tests/test_skills_sync_update.py"
               ):
                   return True
-              if path.startswith("skills/aipane-excalidraw/") or path == "tests/test_skills_excalidraw.py":
+              if path.startswith("skills/aip-excalidraw/") or path == "tests/test_skills_excalidraw.py":
                   return True
-              if path.startswith("skills/aipane-postmortem/") or path == "tests/test_skills_postmortem.py":
+              if path.startswith("skills/aip-postmortem/") or path == "tests/test_skills_postmortem.py":
                   return True
               if (
                   path in {
-                      "skills/aipane-image-annotate/scripts/annotate.py",
-                      "skills/aipane-image-annotate/scripts/locate.py",
-                      "skills/aipane-image-annotate/scripts/render.py",
+                      "skills/aip-image-annotate/scripts/annotate.py",
+                      "skills/aip-image-annotate/scripts/locate.py",
+                      "skills/aip-image-annotate/scripts/render.py",
                       "tests/test_skills_image_annotate.py",
                   }
-                  or path.startswith("skills/aipane-image-annotate/tests/")
+                  or path.startswith("skills/aip-image-annotate/tests/")
               ):
                   return True
               return False
@@ -222,7 +222,7 @@ jobs:
           trap 'rm -rf "$VENV_DIR"' EXIT
           python3 -m venv "$VENV_DIR"
           "$VENV_DIR/bin/python" -m pip install --quiet pillow
-          "$VENV_DIR/bin/python" -m unittest discover -s skills/aipane-image-annotate/tests -p 'test_*.py' -v --durations=10
+          "$VENV_DIR/bin/python" -m unittest discover -s skills/aip-image-annotate/tests -p 'test_*.py' -v --durations=10
 
   test-linux:
     name: Linux (Cross-Platform Core & Skills)
@@ -295,7 +295,7 @@ jobs:
           trap 'rm -rf "$VENV_DIR"' EXIT
           python3 -m venv "$VENV_DIR"
           "$VENV_DIR/bin/python" -m pip install --quiet pillow
-          "$VENV_DIR/bin/python" -m unittest discover -s skills/aipane-image-annotate/tests -p 'test_*.py' -v --durations=10
+          "$VENV_DIR/bin/python" -m unittest discover -s skills/aip-image-annotate/tests -p 'test_*.py' -v --durations=10
 
   test-postmortem-py39:
     name: Linux (Python 3.9 Postmortem Compatibility)
@@ -316,5 +316,5 @@ jobs:
       - name: Syntax check and run postmortem skill suite on Python 3.9
         run: |
           python3 --version
-          python3 -m py_compile skills/aipane-postmortem/scripts/*.py skills/aipane-postmortem/tests/*.py tests/skill_test_bridge.py tests/test_skills_postmortem.py
+          python3 -m py_compile skills/aip-postmortem/scripts/*.py skills/aip-postmortem/tests/*.py tests/skill_test_bridge.py tests/test_skills_postmortem.py
           python3 tests/test_skills_postmortem.py -v
