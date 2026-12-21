@@ -44,6 +44,25 @@ Claude 自动恢复命令带有 `AIPANE_AUTO_RESUME=1`，支持该标记的启�
 手动启动不受影响。执行器会等待原生 Claude 进程，并检查其恢复会话 ID。
 带模型菜单的启动器及其记忆规则见 [Claude Code 模型菜单](claude-model-picker.md)。
 
+## 后台窗格的启动配色与验证
+
+没有客户端连接的 tmux 会话可能无法回答 Codex 启动时的 OSC 10/11 前景色和背景色查询。
+可在 tmux 配置中指定与终端主题一致的颜色。以下示例对应 Rosé Pine Dawn 和 Kanagawa Wave。
+
+```tmux
+set -g @aipane-codex-light 'fg=#575279,bg=#faf4ed'
+set -g @aipane-codex-dark 'fg=#dcd7ba,bg=#1f1f28'
+```
+
+执行器按当前客户端明暗选择临时颜色，保留已有窗格样式，验证结束后撤销临时设置。
+未配置颜色或无法判断客户端明暗时沿用 tmux 默认行为。重启结果单列 Codex 输入区背景。
+`unprobed` 表示未检测到背景色，`unknown` 表示看不到可识别的输入区。
+
+恢复默认分批启动，每批最多 6 个窗格，可用 `AI_RESTORE_BATCH_SIZE` 调整。
+AGY 默认等待 65 秒确认模型和会话，可用 `AI_RESTORE_AGY_VERIFY_TIMEOUT` 覆盖。
+若指定通用的 `AI_RESTORE_VERIFY_TIMEOUT`，且未指定 AGY 专用值，AGY 沿用通用值。
+当 AGY 提示忽略模型参数时，重试会继续核验现有会话，仍不匹配则保留待恢复记录。
+
 ## 快照与身份
 
 tmux-resurrect 的 `post-save-layout` 钩子将刚写好的快照路径传给

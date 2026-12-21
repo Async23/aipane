@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import fcntl
 import json
 import os
@@ -367,7 +367,7 @@ class Tmux:
         return [*leaders, *others]
 
     def capture_failure(self, target: str) -> str:
-        completed = self.run("capture-pane", "-p", "-t", target, "-S", "-40")
+        completed = self.run("capture-pane", "-pJ", "-t", target, "-S", "-40")
         if completed.returncode != 0:
             return "pane disappeared"
         candidates = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
@@ -724,6 +724,7 @@ class ExecutionReport:
     disabled_windows: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     retained_pending: int = 0
+    codex_background: dict[str, str] = field(default_factory=dict)
 
     def render(self) -> str:
         return (
@@ -743,6 +744,7 @@ class ExecutionReport:
             "disabled_windows": self.disabled_windows,
             "errors": self.errors,
             "retained_pending": self.retained_pending,
+            "codex_background": self.codex_background,
         }
 
 
@@ -776,6 +778,12 @@ class RestoreExecutor:
         self.verify_timeout = positive_float(
             environment, "AI_RESTORE_VERIFY_TIMEOUT", 10
         )
+        self.batch_size = positive_int(environment, "AI_RESTORE_BATCH_SIZE", 6)
+        self.background_results: dict[str, str] = {}
+        self.agy_verify_timeout = positive_float(
+            environment, "AI_RESTORE_AGY_VERIFY_TIMEOUT",
+            self.verify_timeout if "AI_RESTORE_VERIFY_TIMEOUT" in environment else 65,
+        )
         self.codex_verify_timeout = positive_float(
             environment, "AI_RESTORE_CODEX_VERIFY_TIMEOUT", 60
         )
@@ -798,7 +806,7 @@ class RestoreExecutor:
             environment, "AI_RESTORE_LAUNCH_DELAY", 0.4
         )
         self.interrupt_timeout = positive_float(
-            environment, "AI_RESTORE_INTERRUPT_TIMEOUT", 3
+            environment, "AI_RESTORE_INTERRUPT_TIMEOUT", 15
         )
         self.poll_interval = min(
             positive_float(environment, "AI_RESTORE_POLL_INTERVAL", 0.1),
@@ -1148,11 +1156,16 @@ class RestoreExecutor:
     def recover_running_agy(self, item: dict[str, Any], *, retry: bool) -> tuple[Attempt | None, str]:
         """Verify the running session, or relaunch an idle one with mismatched settings."""
         from agy_sessions import process_info, session_writers
-        verify = Attempt(item, self.verify_timeout, None, existing_process=True, sent=False)
+        verify = Attempt(item, self.agy_verify_timeout, None, existing_process=True, sent=False)
         if not retry:
             return verify, ""
         current = self.agy_session(item)
         if not current or not item.get("sid") or self.agy_config_matches(item, current):
+            return verify, ""
+        # A slow catalog can show a fallback model for tens of seconds
+        # before the original session publishes its real selection.
+        screen = " ".join(self.tmux.capture_visible(item["pane_id"]).split())
+        if "is not recognized as a known model" in screen and "Ignoring the flag." in screen:
             return verify, ""
         if not self.agy_idle_for_retry(current):
             return None, "Antigravity is busy or waiting for input"
@@ -1198,7 +1211,7 @@ class RestoreExecutor:
                 poll_interval=self.poll_interval,
             ):
                 return None, "original shell changed or could not accept the Antigravity retry"
-            return Attempt(item, self.verify_timeout, None, existing_process=False, sent=True), ""
+            return Attempt(item, self.agy_verify_timeout, None, existing_process=False, sent=True), ""
 
     def codex_foreground_loaded(self, target: str, sid: str, codex_home: Path) -> bool:
         if not sid:
@@ -1303,6 +1316,8 @@ class RestoreExecutor:
         timeout = self.grok_verify_timeout if item["tool"] == "grok" else self.verify_timeout
         if item["tool"] == "codex":
             timeout = self.codex_verify_timeout
+        elif item["tool"] == "agy":
+            timeout = self.agy_verify_timeout
         return (
             Attempt(
                 item=item,
@@ -1510,7 +1525,70 @@ class RestoreExecutor:
             return False
         return completed.returncode == 0
 
-    def execute_candidates(
+    @contextmanager
+    def codex_palette(self, pane: str, theme: str):
+        # Detached sessions have no client to answer OSC 10/11. Supply only
+        # opt-in defaults during startup, then return to terminal inheritance.
+        run = self.tmux.run
+        options = ("window-style", "window-active-style")
+        style = (run("show", "-gqv", "@aipane-codex-" + theme).stdout.strip()
+                 if theme in ("light", "dark") else "")
+        applied = []
+        try:
+            if (re.fullmatch(r"fg=#[0-9a-fA-F]{6},bg=#[0-9a-fA-F]{6}", style)
+                    and run("display-message", "-p", "-t", pane,
+                            "#{pane_fg} #{pane_bg}").stdout.strip() == "default default"
+                    and not any(run("show", "-pqv", "-t", pane, opt).stdout.strip()
+                                for opt in options)):
+                for opt in options:
+                    if run("set", "-p", "-t", pane, opt, style).returncode == 0:
+                        applied.append(opt)
+            yield
+        finally:
+            for opt in applied:
+                if run("show", "-pqv", "-t", pane, opt).stdout.strip() == style:
+                    run("set", "-pu", "-t", pane, opt)
+
+    def read_codex_background(self, pane: str) -> str:
+        lines = self.tmux.run("capture-pane", "-ep", "-t", pane).stdout.splitlines()
+        for index in reversed(range(len(lines))):
+            plain = re.sub(r"\x1b\[[0-9;]*m", "", lines[index]).strip()
+            if not plain.startswith("›"):
+                continue
+            for line in (lines[index], lines[index-1] if index else ""):
+                match = re.search(r"48;2;(\d+);(\d+);(\d+)", line)
+                if match:
+                    r, g, b = map(int, match.groups())
+                    return "light" if 299*r + 587*g + 114*b >= 128000 else "dark"
+            return "unprobed"
+        return "unknown"
+
+    def execute_candidates(self, pending_by_id, candidates, *, retry_pending=False):
+        # Keep concurrent account discovery and model loading bounded.
+        size = self.batch_size
+        verified = deferred = blocked = 0
+        errors = []
+        for start in range(0, len(candidates), size):
+            batch = candidates[start:start+size]
+            with ExitStack() as styles:
+                codex = [item for item in batch if item["tool"] == "codex"]
+                if codex:
+                    theme = self.tmux.run("display-message", "-p", "#{client_theme}").stdout.strip()
+                    for item in codex:
+                        if self.pane_guard_matches(item):
+                            styles.enter_context(self.codex_palette(item["pane_id"], theme))
+                v, d, b, messages = self._execute_batch(
+                    pending_by_id, batch, retry_pending=retry_pending)
+            for item in codex:
+                if item["recovery_id"] not in pending_by_id:
+                    self.background_results[item["target"]] = self.read_codex_background(item["pane_id"])
+            verified += v
+            deferred += d
+            blocked += b
+            errors.extend(messages)
+        return verified, deferred, blocked, errors
+
+    def _execute_batch(
         self,
         pending_by_id: dict[str, dict[str, Any]],
         candidates: list[dict[str, Any]],
@@ -1620,7 +1698,10 @@ class RestoreExecutor:
         )
 
     def finish_report(self, report: ExecutionReport) -> ExecutionReport:
-        self.log(report.render())
+        report.codex_background = dict(self.background_results)
+        if report.codex_background:
+            self.log("Codex background: " + json.dumps(report.codex_background))
+        self.log(report.render() + f" retained_pending={report.retained_pending}")
         self.tmux.notify(report.render())
         return report
 

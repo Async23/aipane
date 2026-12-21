@@ -651,6 +651,15 @@ class AgyShellRegainControlTests(unittest.TestCase):
             attempt, error = executor.recover_running_agy(item, retry=True)
         return attempt, error, calls, killed, submitted
 
+    def test_delayed_model_catalog_keeps_live_conversation_for_verification(self):
+        executor, item, current = self._make_executor()
+        warning = "model gemini-4-neon-xhigh is not recognized as a known model or custom\nmodel in settings. Ignoring the flag."
+        with patch.object(executor.tmux, "capture_visible", return_value=warning):
+            attempt, error, _, killed, submitted = self._run_recover(executor, item, current, [None])
+        self.assertEqual(error, "")
+        self.assertTrue(attempt.existing_process)
+        self.assertEqual((killed, submitted), ([], []))
+
     def test_recover_running_agy_polls_transient_shell_foreground_race_and_submits(self):
         executor, item, current = self._make_executor(interrupt_timeout=0.5, poll_interval=0.005)
         shell_bg = {"pid": 500, "ppid": 1, "started_at": 1000.0, "tty": "ttys009", "foreground": False, "executable": "zsh"}

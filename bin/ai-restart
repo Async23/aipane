@@ -397,6 +397,14 @@ def execute_sealed_plan(
         disabled = report.get("disabled_windows", [])
         if isinstance(disabled, list) and disabled:
             print("ai-restart: disabled SYNC for " + ", ".join(sorted(map(str, disabled))))
+        if report.get("retained_pending"):
+            print(f"ai-restart: {report['retained_pending']} prior recovery record(s) remain; use --retry or --discard-pending ID")
+        backgrounds = report.get("codex_background", {})
+        if isinstance(backgrounds, dict) and backgrounds:
+            for state in ("light", "dark", "unprobed", "unknown"):
+                targets = [key for key, value in backgrounds.items() if value == state]
+                if targets:
+                    print(f"ai-restart: Codex background {state} ({len(targets)}): " + ", ".join(targets))
         if completed.returncode != 0 or pending:
             print(f"ai-restart: verified {verified} resumed; {pending} pending")
             errors = report.get("errors", [])
@@ -405,8 +413,6 @@ def execute_sealed_plan(
                 reasons.append(completed.stderr.strip() or "recovery remains pending")
             raise RestartError("; ".join(reasons))
         print(f"ai-restart: verified {verified} AI pane(s) resumed")
-        if report.get("retained_pending"):
-            print(f"ai-restart: {report['retained_pending']} prior recovery record(s) remain; use --retry or --discard-pending ID")
     finally:
         try:
             plan_path.unlink()
