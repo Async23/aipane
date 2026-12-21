@@ -2875,6 +2875,7 @@ class PickerAndTmuxIntegrationTests(unittest.TestCase):
 
     def test_global_waits_come_before_local_work_with_matching_border_badges(self) -> None:
         from unittest import mock
+        self.env.pop("NO_COLOR", None)  # This case asserts coloured badges.
         picker = _load_picker_module()
         self.tmux("source-file", str(ROOT / "conf/tmux-workstation.conf"))
         other = self.tmux("new-window", "-dP", "-F", "#{pane_id}", "cat").stdout.strip()

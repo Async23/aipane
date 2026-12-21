@@ -844,6 +844,9 @@ class AntigravityTests(unittest.TestCase):
         import agy_catalog
         import recovery
 
+        # Simulate the route exported by the recovery launcher.
+        self.integration.environment["AIPANE_AGY_ROUTE"] = "plan"
+
         class FakeTmux:
             def __init__(self):
                 self.commands = ["python3", "agy", "agy", "agy"]
