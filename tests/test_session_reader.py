@@ -217,20 +217,27 @@ class SessionReaderTest(unittest.TestCase):
         self.assertTrue(res_last["ok"])
         self.assertFalse(res_last["running"])
         last_text = Path(res_last["path"]).read_text(encoding="utf-8")
+        long_md_last = long_md.replace("## Summary", "### Summary", 1)
+        long_md_sess = long_md.replace("## Summary", "#### Summary", 1)
         self.assertIn("`agy:11111111`", last_text)
         self.assertIn("`0:2.1`", last_text)
         self.assertIn("`Parser review`", last_text)
-        self.assertIn(long_md, last_text)
+        self.assertIn("## AGY", last_text)
+        self.assertIn(long_md_last, last_text)
+        self.assertNotIn("\n## Summary\n", last_text)
 
         res_sess, code = self._run_open(agy_pane, mode="session")
         self.assertEqual(code, 0)
         self.assertEqual(res_sess["turns"], 1)
         sess_text = Path(res_sess["path"]).read_text(encoding="utf-8")
         self.assertIn("# Parser review", sess_text)
+        self.assertIn("### User", sess_text)
+        self.assertIn("### AGY", sess_text)
         self.assertIn("Explain the parser", sess_text)
         self.assertIn("Checking source files first.", sess_text)
         self.assertIn("*(3 tool calls)*", sess_text)
-        self.assertIn(long_md, sess_text)
+        self.assertIn(long_md_sess, sess_text)
+        self.assertNotIn("\n## Summary\n", sess_text)
 
         # 2. Codex
         codex_sid = "22222222-bbbb-4222-8222-222222222222"
@@ -299,13 +306,18 @@ class SessionReaderTest(unittest.TestCase):
         )
         res_last, code = self._run_open(codex_pane, mode="last")
         self.assertEqual(code, 0)
-        self.assertIn(long_md, Path(res_last["path"]).read_text(encoding="utf-8"))
+        codex_last = Path(res_last["path"]).read_text(encoding="utf-8")
+        self.assertIn("## Codex", codex_last)
+        self.assertIn(long_md_last, codex_last)
+        self.assertNotIn("\n## Summary\n", codex_last)
         res_sess, code = self._run_open(codex_pane, mode="session")
         self.assertEqual(code, 0)
         sess_text = Path(res_sess["path"]).read_text(encoding="utf-8")
+        self.assertIn("### Codex", sess_text)
         self.assertIn("Refactor cache pruning", sess_text)
         self.assertNotIn("# AGENTS.md noise", sess_text)
-        self.assertIn(long_md, sess_text)
+        self.assertIn(long_md_sess, sess_text)
+        self.assertNotIn("\n## Summary\n", sess_text)
 
         # 3. Claude (multi-line same message.id: thinking + text + text, plus tool_result user skip)
         claude_sid = "33333333-cccc-4333-8333-333333333333"
@@ -508,12 +520,17 @@ class SessionReaderTest(unittest.TestCase):
             )
             res_last, code = self._run_open(dsh_pane, mode="last")
             self.assertEqual(code, 0)
-            self.assertIn(long_md, Path(res_last["path"]).read_text(encoding="utf-8"))
+            dsh_last = Path(res_last["path"]).read_text(encoding="utf-8")
+            self.assertIn("## DSH", dsh_last)
+            self.assertIn(long_md_last, dsh_last)
+            self.assertNotIn("\n## Summary\n", dsh_last)
             res_sess, code = self._run_open(dsh_pane, mode="session")
             self.assertEqual(code, 0)
             sess_text = Path(res_sess["path"]).read_text(encoding="utf-8")
+            self.assertIn("### DSH", sess_text)
             self.assertIn("Compress test question", sess_text)
-            self.assertIn(long_md, sess_text)
+            self.assertIn(long_md_sess, sess_text)
+            self.assertNotIn("\n## Summary\n", sess_text)
 
         # 6. Kimi (content.part think+text merge, tool.call split, plus legacy append_message & bare role)
         kimi_sid = "session_66666666-ffff-4666-8666-666666666666"
@@ -603,7 +620,9 @@ class SessionReaderTest(unittest.TestCase):
         self.assertEqual(res_sess["turns"], 1)
         sess_text = Path(res_sess["path"]).read_text(encoding="utf-8")
         # turn.prompt + identical context.append_message must not duplicate the user prompt
-        self.assertEqual(sess_text.count("Analyze Kimi stream"), 1)
+        self.assertEqual(sess_text.count("### User"), 1)
+        self.assertEqual(sess_text.split("### User", 1)[1].count("Analyze Kimi stream"), 1)
+        self.assertEqual(sess_text.count("### Kimi"), 1)
         self.assertIn("Before tool call.", sess_text)
         self.assertIn("*(1 tool call)*", sess_text)
         self.assertIn("Kimi part A.\n\nKimi part B.", sess_text)
@@ -1084,8 +1103,10 @@ class SessionReaderTest(unittest.TestCase):
         self.assertTrue(res_b_sess["running"])
         sess_md = Path(res_b_sess["path"]).read_text(encoding="utf-8")
         self.assertIn("`running`", sess_md)
-        # Assistant-before-user turn handled gracefully
-        self.assertIn("## Turn 1 · Assistant", sess_md)
+        # Assistant-before-user turn handled gracefully (no ### User, Turn 1 has fallback ts)
+        self.assertIn("## Turn 1 · Previous completed… `", sess_md)
+        self.assertIn("### Codex `", sess_md)
+        self.assertNotIn("### User", sess_md)
 
         # Case C: pane activity="waiting" + empty title fallback in session heading
         pane_waiting = make_pane(
@@ -1138,9 +1159,10 @@ class SessionReaderTest(unittest.TestCase):
         self.assertEqual(len(list(self.out_dir.glob("*.md"))), 1)
 
         md = Path(res1["path"]).read_text(encoding="utf-8")
-        self.assertTrue(md.startswith("> `claude:dededede` · `0:2.1` · `"))
+        self.assertTrue(md.startswith("# Last Turn · Stable deterministic answer.\n\n> `claude:dededede` · `0:2.1` · `"))
         self.assertIn("`Title with 'backticks'`", md)
-        self.assertTrue(md.endswith("\n\nStable deterministic answer.\n"))
+        self.assertIn("\n\n---\n\n## Claude\n\nStable deterministic answer.\n", md)
+        self.assertNotIn("## User", md)
 
     def test_output_dir_precedence_and_cache_pruning(self) -> None:
         # Output dir precedence: --output-dir > AIPANE_READER_DIR > XDG_CACHE_HOME > ~/.cache
@@ -1418,9 +1440,10 @@ class SessionReaderTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(res_sess["running"])
         self.assertEqual(res_sess["turns"], 1)
-        # Missing timestamp -> no empty backticks in Turn heading
+        # Missing timestamp -> no empty backticks or trailing spaces in Turn/User headings
         sess_md = Path(res_sess["path"]).read_text(encoding="utf-8")
-        self.assertIn("## Turn 1 · User\n\nHello without reply yet", sess_md)
+        self.assertIn("## Turn 1 · Hello without reply yet\n\n### User\n\nHello without reply yet", sess_md)
+        self.assertNotIn("### Claude", sess_md)
 
         # 5. Completely empty session -> session mode returns "has no messages yet"
         empty_sid = "14141414-1111-4141-8141-141414141414"
@@ -2338,9 +2361,11 @@ class SessionReaderTest(unittest.TestCase):
         self.assertFalse(res_sess["running"])
         self.assertNotIn("warnings", res_sess)
         sess_md = Path(res_sess["path"]).read_text(encoding="utf-8")
-        self.assertIn("## Turn 1 · User", sess_md)
-        self.assertIn("## Turn 2 · User", sess_md)
-        self.assertIn("## Turn 3 · User", sess_md)
+        self.assertIn("## Turn 1 · Turn 1 question", sess_md)
+        self.assertIn("## Turn 2 · Turn 2 kept question", sess_md)
+        self.assertIn("## Turn 3 · /ketchup", sess_md)
+        self.assertEqual(sess_md.count("### User"), 3)
+        self.assertEqual(sess_md.count("### AGY"), 3)
         self.assertNotIn("## Turn 4", sess_md)
         self.assertIn("/ketchup", sess_md)
         self.assertIn("FINAL_REPLY_L394", sess_md)
@@ -2379,7 +2404,7 @@ class SessionReaderTest(unittest.TestCase):
         self.assertIn("<details>\n<summary>Superseded (rewound)</summary>", sup_md)
         self.assertIn("SUPERSEDED_REPLY_L390", sup_md)
         self.assertIn("commit", sup_md)
-        self.assertIn("## Turn 3 · User", sup_md)
+        self.assertIn("## Turn 3 · /ketchup", sup_md)
         self.assertNotIn("## Turn 4", sup_md)
 
     def test_agy_tail_rewind_d_less_than_l_empty_slot_guard_and_db_degradation(self) -> None:
@@ -3062,7 +3087,8 @@ class SessionReaderTest(unittest.TestCase):
             # Rewind marker prevented gluing Q1B onto Q1A or onto effective Q1
             self.assertNotIn("GROK_REWOUND_Q1AGROK_REWOUND_Q1B", g_sup_md)
             self.assertNotIn("GROK_REWOUND_Q1BGROK_EFF_Q1", g_sup_md)
-            self.assertIn("## Turn 2 · User", g_sup_md)
+            self.assertIn("## Turn 2 · GROK_EFF_Q1", g_sup_md)
+            self.assertIn("**Grok**", g_sup_md)
 
             # Kimi last / session / include-superseded
             k_last, code = self._run_open(kimi_pane, mode="last")
@@ -3077,7 +3103,11 @@ class SessionReaderTest(unittest.TestCase):
             k_sess_md = Path(k_sess["path"]).read_text(encoding="utf-8")
             self.assertIn("Kimi keep Q1", k_sess_md)
             self.assertIn("Kimi keep A1", k_sess_md)
-            self.assertEqual(k_sess_md.count("Kimi retried prompt"), 1)
+            self.assertEqual(k_sess_md.count("### User"), 2)
+            self.assertEqual(
+                k_sess_md.split("## Turn 2", 1)[1].split("### User", 1)[1].count("Kimi retried prompt"),
+                1,
+            )
             self.assertIn("KIMI_EFF_A2", k_sess_md)
             self.assertNotIn("KIMI_UNDONE_A2", k_sess_md)
 
@@ -3102,7 +3132,7 @@ class SessionReaderTest(unittest.TestCase):
             self.assertIn("KIMI_UNDONE_A2", k_sup_md)
             self.assertIn("KIMI_EFF_A2", k_sup_md)
             self.assertNotIn("KIMI_UNDONE_A2KIMI_EFF_A2", k_sup_md)
-            self.assertIn("## Turn 2 · User", k_sup_md)
+            self.assertIn("## Turn 2 · Kimi retried prompt", k_sup_md)
 
             # Pi last / session / include-superseded
             p_last, code = self._run_open(pi_pane, mode="last")
@@ -3342,28 +3372,25 @@ class SessionReaderTest(unittest.TestCase):
         self.assertFalse(res["running"])
         self.assertEqual(res["turns"], 1)
         md = Path(res["path"]).read_text(encoding="utf-8")
-        expected_tail = (
-            "\n\n<details open>\n"
-            "<summary>Prompt · 16:40</summary>\n\n"
-            "Explain paired prompt layout\n\n"
-            "</details>\n\n"
+        expected_md = (
+            "# Last Turn · Explain paired prompt layout\n\n"
+            f"> `codex:12121212` · `0:2.1` · `{r1_dt.strftime('%Y-%m-%d %H:%M')}` · `Layout check`\n\n"
             "---\n\n"
-            f"{reply_body}\n"
+            "## User `16:40`\n\n"
+            "Explain paired prompt layout\n\n"
+            "## Codex `16:42`\n\n"
+            "### Reply Heading\n\n"
+            "Final answer stays verbatim.\n"
         )
-        self.assertTrue(md.endswith(expected_tail), md)
+        self.assertEqual(md, expected_md)
+        self.assertNotIn("<details", md)
+        self.assertNotIn("</details>", md)
         self.assertNotIn("Intermediate commentary A1", md)
 
-        # 2. Exact collapse boundary: 12 lines & 800 chars stay expanded; 13 lines or 801 chars collapse
-        p_12 = "\n".join(f"line {i}" for i in range(1, 13))
+        # 2. Long prompts render cleanly under ## User without <details> wrappers (no Typora </details> leak)
         p_13 = "\n".join(f"line {i}" for i in range(1, 14))
-        p_800 = "a" * 800
         p_801 = "a" * 801
-        for label, prompt, expect_open, expect_summary in (
-            ("12L", p_12, True, "<summary>Prompt · 16:40</summary>"),
-            ("13L", p_13, False, "<summary>Prompt · 16:40 · 13 lines</summary>"),
-            ("800c", p_800, True, "<summary>Prompt · 16:40</summary>"),
-            ("801c", p_801, False, "<summary>Prompt · 16:40 · 1 line</summary>"),
-        ):
+        for label, prompt in (("13L", p_13), ("801c", p_801)):
             write_jsonl(
                 path,
                 [
@@ -3375,8 +3402,9 @@ class SessionReaderTest(unittest.TestCase):
             r_b, c_b = self._run_open(pane, mode="last")
             self.assertEqual(c_b, 0, label)
             b_md = Path(r_b["path"]).read_text(encoding="utf-8")
-            self.assertIn("<details open>\n" if expect_open else "<details>\n", b_md, label)
-            self.assertIn(expect_summary, b_md, label)
+            self.assertNotIn("<details", b_md, label)
+            self.assertNotIn("</details>", b_md, label)
+            self.assertIn(f"## User `16:40`\n\n{prompt}\n\n## Codex `16:42`\n\nDone.\n", b_md, label)
 
         # 3. Cross-day timestamp uses YYYY-MM-DD HH:MM; missing prompt timestamp omits timestamp
         prev_day = dt.datetime(2026, 12, 10, 23, 55, tzinfo=local_tz)
@@ -3390,7 +3418,7 @@ class SessionReaderTest(unittest.TestCase):
         )
         r_xd, c_xd = self._run_open(pane, mode="last")
         self.assertEqual(c_xd, 0)
-        self.assertIn("<summary>Prompt · 2026-12-10 23:55</summary>", Path(r_xd["path"]).read_text(encoding="utf-8"))
+        self.assertIn("## User `2026-12-10 23:55`\n\nYesterday question\n\n## Codex `16:42`", Path(r_xd["path"]).read_text(encoding="utf-8"))
 
         write_jsonl(
             path,
@@ -3402,7 +3430,9 @@ class SessionReaderTest(unittest.TestCase):
         )
         r_nt, c_nt = self._run_open(pane, mode="last")
         self.assertEqual(c_nt, 0)
-        self.assertIn("<summary>Prompt</summary>", Path(r_nt["path"]).read_text(encoding="utf-8"))
+        nt_md = Path(r_nt["path"]).read_text(encoding="utf-8")
+        self.assertIn("## User\n\nUntimestamped question\n\n## Codex\n\nUntimestamped answer\n", nt_md)
+        self.assertNotIn("``", nt_md)
 
         # 4. In-progress turn P1 -> R1 -> P2: keeps P1 paired with R1, running=True, and stable --pin hash
         pane_busy = make_pane(
@@ -3467,7 +3497,7 @@ class SessionReaderTest(unittest.TestCase):
         self.assertIn("SECOND_LATEST", con_md)
         self.assertNotIn("FIRST_UNANSWERED", con_md)
 
-        # 6. Assistant-only session keeps exact legacy layout (no <details>, no ---)
+        # 6. Assistant-only session omits ## User (keeps # Last Turn + meta + --- + ## Codex)
         write_jsonl(
             path,
             [
@@ -3479,9 +3509,9 @@ class SessionReaderTest(unittest.TestCase):
         self.assertEqual(c_ao, 0)
         ao_md = Path(r_ao["path"]).read_text(encoding="utf-8")
         self.assertNotIn("<details", ao_md)
-        self.assertNotIn("\n---\n", ao_md)
-        self.assertTrue(ao_md.endswith("\n\nONLY_ASSISTANT_BODY\n"))
-        self.assertEqual(ao_md.count("\n\n"), 1)
+        self.assertNotIn("## User", ao_md)
+        self.assertTrue(ao_md.startswith("# Last Turn · ONLY_ASSISTANT_BODY\n\n> "))
+        self.assertTrue(ao_md.endswith("\n\n---\n\n## Codex `16:42`\n\nONLY_ASSISTANT_BODY\n"))
 
     def test_last_mode_codex_cross_segment_budget_and_fast_path_parity(self) -> None:
         sid = "34343434-1111-4343-8343-343434343434"
@@ -3673,7 +3703,7 @@ class SessionReaderTest(unittest.TestCase):
         r_cl, c_cl = self._run_open(cl_pane, mode="last")
         self.assertEqual(c_cl, 0)
         cl_md = Path(r_cl["path"]).read_text(encoding="utf-8")
-        self.assertIn("\n\n/review PR 42\n\n</details>", cl_md)
+        self.assertIn("\n\n/review PR 42\n\n## Claude", cl_md)
         for bad in ("task-notification", "bg done", "/effort", "Set effort", "caveat", "Request interrupted", "SIDECHAIN_NOISE", "COMPACT_SUMMARY_NOISE", "OLD_TURN_PROMPT"):
             self.assertNotIn(bad, cl_md)
 
@@ -3685,7 +3715,7 @@ class SessionReaderTest(unittest.TestCase):
                 {"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": "NO_ARGS_OK"}},
             ],
         )
-        self.assertIn("\n\n/pstack:bro\n\n</details>", Path(self._run_open(cl_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
+        self.assertIn("\n\n/pstack:bro\n\n## Claude", Path(self._run_open(cl_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
 
         raw_cmd = "<command-message>foo</command-message><command-name></command-name><command-args>bar</command-args>"
         write_jsonl(
@@ -3698,7 +3728,7 @@ class SessionReaderTest(unittest.TestCase):
         r_raw, _ = self._run_open(cl_pane, mode="last")
         self.assertIn(raw_cmd, Path(r_raw["path"]).read_text(encoding="utf-8"))
 
-        # Claude genuine empty human turn blocks leaking earlier P1 into R2 and stays invisible in --mode session
+        # Claude genuine empty human turn blocks leaking earlier P1 into R2 and splits cleanly into assistant-only Turn 2 in --mode session
         write_jsonl(
             cl_path,
             [
@@ -3712,11 +3742,15 @@ class SessionReaderTest(unittest.TestCase):
         emp_md = Path(r_emp["path"]).read_text(encoding="utf-8")
         self.assertNotIn("EARLIER_TURN_P1", emp_md)
         self.assertNotIn("<details", emp_md)
+        self.assertNotIn("## User", emp_md)
         self.assertNotIn("None", emp_md)
-        self.assertTrue(emp_md.endswith("\n\nR2_AFTER_EMPTY\n"))
+        self.assertTrue(emp_md.endswith("\n\n## Claude\n\nR2_AFTER_EMPTY\n"))
         r_emp_s, _ = self._run_open(cl_pane, mode="session")
-        self.assertEqual(r_emp_s["turns"], 1)
+        self.assertEqual(r_emp_s["turns"], 2)
         emp_s_md = Path(r_emp_s["path"]).read_text(encoding="utf-8")
+        self.assertIn("## Turn 1 · EARLIER_TURN_P1\n\n### User\n\nEARLIER_TURN_P1\n\n### Claude\n\nR1", emp_s_md)
+        self.assertIn("## Turn 2 · R2_AFTER_EMPTY\n\n### Claude\n\nR2_AFTER_EMPTY\n", emp_s_md)
+        self.assertEqual(emp_s_md.count("### User"), 1)
         self.assertNotIn("user_boundary", emp_s_md)
         self.assertNotIn("None", emp_s_md)
 
@@ -3728,7 +3762,7 @@ class SessionReaderTest(unittest.TestCase):
                 {"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": "SAW_IMG"}},
             ],
         )
-        self.assertIn("\n\n*(image)*\n\n</details>", Path(self._run_open(cl_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
+        self.assertIn("\n\n*(image)*\n\n## Claude", Path(self._run_open(cl_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
         write_jsonl(
             cl_path,
             [
@@ -3736,7 +3770,7 @@ class SessionReaderTest(unittest.TestCase):
                 {"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": "SAW_DOC"}},
             ],
         )
-        self.assertIn("\n\n*(attachment)*\n\n</details>", Path(self._run_open(cl_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
+        self.assertIn("\n\n*(attachment)*\n\n## Claude", Path(self._run_open(cl_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
 
         # 2. Codex: skip <skill>/<codex_internal_context>/<hook_prompt>; keep <send_user_message_question_reply>;
         #    strip <image> wrapper only when media block present; emit *(image)* when media-only
@@ -3786,7 +3820,7 @@ class SessionReaderTest(unittest.TestCase):
                 {"ordinal": 2, "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "CX_IMG"}]}},
             ],
         )
-        self.assertIn("\n\n*(image)*\n\n</details>", Path(self._run_open(cx_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
+        self.assertIn("\n\n*(image)*\n\n## Codex", Path(self._run_open(cx_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
 
         # 3. Kimi: strip inline <system>...</system> without dropping user text; image-only emits *(image)* & dedups
         km_sid = "session_43434343-1111-4434-8434-434343434343"
@@ -3822,7 +3856,7 @@ class SessionReaderTest(unittest.TestCase):
                 {"type": "context.append_message", "message": {"role": "assistant", "content": "KM_IMG"}},
             ],
         )
-        self.assertIn("\n\n*(image)*\n\n</details>", Path(self._run_open(km_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
+        self.assertIn("\n\n*(image)*\n\n## Kimi", Path(self._run_open(km_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
         km_s, _ = self._run_open(km_pane, mode="session")
         self.assertEqual(km_s["turns"], 1)
         self.assertEqual(Path(km_s["path"]).read_text(encoding="utf-8").count("*(image)*"), 1)
@@ -3848,7 +3882,7 @@ class SessionReaderTest(unittest.TestCase):
                 ],
             )
             p_md = Path(self._run_open(pi_pane, mode="last")[0]["path"]).read_text(encoding="utf-8")
-            self.assertIn(f"\n\n{expected_u}\n\n</details>", p_md, raw_u)
+            self.assertIn(f"\n\n{expected_u}\n\n## Pi", p_md, raw_u)
 
         # 5. Antigravity: reject non-USER_EXPLICIT, accept omitted source, media-only blocks P1 -> R2 leak
         ag_sid = "45454545-1111-4454-8454-454545454545"
@@ -3865,7 +3899,7 @@ class SessionReaderTest(unittest.TestCase):
             ],
         )
         ag_md = Path(self._run_open(ag_pane, mode="last")[0]["path"]).read_text(encoding="utf-8")
-        self.assertIn("\n\n*(image)*\n\n</details>", ag_md)
+        self.assertIn("\n\n*(image)*\n\n## AGY", ag_md)
         self.assertNotIn("AG_P1", ag_md)
         self.assertNotIn("SYNTH_AG_NOISE", ag_md)
 
@@ -3876,7 +3910,7 @@ class SessionReaderTest(unittest.TestCase):
                 {"step_index": 1, "type": "PLANNER_RESPONSE", "content": "AG_PDF"},
             ],
         )
-        self.assertIn("\n\n*(attachment)*\n\n</details>", Path(self._run_open(ag_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
+        self.assertIn("\n\n*(attachment)*\n\n## AGY", Path(self._run_open(ag_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
 
         # 6. Grok: skip _meta.hostTurn; image-only emits *(image)* without duplicating & blocks P1 -> R2 leak
         gr_sid = "46464646-1111-4464-8464-464646464646"
@@ -3895,7 +3929,7 @@ class SessionReaderTest(unittest.TestCase):
             ],
         )
         gr_md = Path(self._run_open(gr_pane, mode="last")[0]["path"]).read_text(encoding="utf-8")
-        self.assertIn("\n\n*(image)*\n\n</details>", gr_md)
+        self.assertIn("\n\n*(image)*\n\n## Grok", gr_md)
         self.assertNotIn("GR_P1", gr_md)
         self.assertNotIn("HOST_INJECTED", gr_md)
         self.assertNotIn("monitor-event", gr_md)
@@ -3910,7 +3944,7 @@ class SessionReaderTest(unittest.TestCase):
             ],
         )
         gr_md2 = Path(self._run_open(gr_pane, mode="last")[0]["path"]).read_text(encoding="utf-8")
-        self.assertIn("\n\nDescribe this\n\n</details>", gr_md2)
+        self.assertIn("\n\nDescribe this\n\n## Grok", gr_md2)
 
         # 7. MCode: zero-length text-only canonicalTextRange (PTC preamble) does NOT block P1;
         #    actual non-text media block emits *(image)* / *(attachment)*
@@ -3945,7 +3979,7 @@ class SessionReaderTest(unittest.TestCase):
                 {"message_id": "m2", "message": {"role": "assistant", "timestamp": 1796977501000, "content": [{"type": "text", "text": "MC_IMG"}]}},
             ],
         )
-        self.assertIn("\n\n*(image)*\n\n</details>", Path(self._run_open(mc_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
+        self.assertIn("\n\n*(image)*\n\n## MiniMax", Path(self._run_open(mc_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
 
         # 8. DSH (uncompressed): image-only emits *(image)* via fast path and matches fallback
         dsh_sid = "48484848-1111-4484-8484-484848484848"
@@ -3963,11 +3997,11 @@ class SessionReaderTest(unittest.TestCase):
         with mock.patch.object(mod, "_scan_last_assistant_backward", return_value=None):
             dsh_slow = Path(self._run_open(dsh_pane, mode="last")[0]["path"]).read_text(encoding="utf-8")
         self.assertEqual(dsh_fast, dsh_slow)
-        self.assertIn("\n\n*(image)*\n\n</details>", dsh_fast)
+        self.assertIn("\n\n*(image)*\n\n## DSH", dsh_fast)
 
     def test_last_mode_markdown_sanitization_and_rewind_prompt(self) -> None:
-        # 1. Unclosed 3-backtick, 4-backtick (with inner 3-backtick), and tilde fences;
-        #    <details>/</details> escaped outside fences and preserved verbatim inside fences
+        # 1. Last mode: headings rebased to H3..H6, unclosed fences/comments/<pre> auto-closed before ## Agent,
+        #    no outer <details> wrapper; folded --include-superseded still escapes <details> outside fences/comments
         pane = make_pane(agent="codex", title="Sanitize")
         prompt = (
             "## User Heading\n"
@@ -3989,32 +4023,31 @@ class SessionReaderTest(unittest.TestCase):
             prompt_text=prompt,
             prompt_ts="2026-12-15T09:59:00Z",
         )
-        self.assertIn("&lt;details open>and&lt;/DETAILS> and &lt;details\nopen>", md)
-        self.assertIn("```inline span&lt;/details>```", md)
-        self.assertIn("````md\n```\n<details></details>\nunclosed 4-tick\n````\n\n</details>\n\n---\n\nSAFE_REPLY\n", md)
+        self.assertIn("### User Heading\n---\n", md)
+        self.assertIn("````md\n```\n<details></details>\nunclosed 4-tick\n````\n\n## Codex `", md)
+        self.assertTrue(md.endswith("\n\nSAFE_REPLY\n"))
 
         md3 = mod._render_last_reply_markdown(
             pane, "R", ts="", fallback_mtime=None, running=False, prompt_text="```python\nx = 1"
         )
-        self.assertIn("```python\nx = 1\n```\n\n</details>\n\n---\n\nR\n", md3)
+        self.assertIn("```python\nx = 1\n```\n\n## Codex\n\nR\n", md3)
 
         mdt = mod._render_last_reply_markdown(
             pane, "R", ts="", fallback_mtime=None, running=False, prompt_text="~~~sh\necho hi"
         )
-        self.assertIn("~~~sh\necho hi\n~~~\n\n</details>\n\n---\n\nR\n", mdt)
+        self.assertIn("~~~sh\necho hi\n~~~\n\n## Codex\n\nR\n", mdt)
 
-        # HTML block type-2 comment handling: single-line no stray -->, unclosed multiline closes -->,
-        # fence inside comment ignored, comment inside fence ignored, inline `<!--` ignored, trailing </details> escaped
+        # HTML block type-2 comment & Type-1 <pre> handling in last mode (auto-close even with 0 headings)
         md_c_one = mod._render_last_reply_markdown(
             pane, "R", ts="", fallback_mtime=None, running=False, prompt_text="<!-- note -->\nkeep"
         )
-        self.assertIn("<!-- note -->\nkeep\n\n</details>", md_c_one)
+        self.assertIn("<!-- note -->\nkeep\n\n## Codex", md_c_one)
         self.assertEqual(md_c_one.count("-->"), 1)
 
         md_c_open = mod._render_last_reply_markdown(
             pane, "R", ts="", fallback_mtime=None, running=False, prompt_text="intro\n   <!-- open comment\n```py\nx = 1"
         )
-        self.assertIn("intro\n   <!-- open comment\n```py\nx = 1\n-->\n\n</details>\n\n---\n\nR\n", md_c_open)
+        self.assertIn("intro\n   <!-- open comment\n```py\nx = 1\n-->\n\n## Codex\n\nR\n", md_c_open)
 
         md_c_in_fence = mod._render_last_reply_markdown(
             pane, "R", ts="", fallback_mtime=None, running=False, prompt_text="```html\n<!-- inside fence\n```"
@@ -4026,10 +4059,26 @@ class SessionReaderTest(unittest.TestCase):
         )
         self.assertNotIn("-->", md_c_inline)
 
-        md_c_tail = mod._render_last_reply_markdown(
-            pane, "R", ts="", fallback_mtime=None, running=False, prompt_text="<!-- ok --></details>"
+        md_pre_open = mod._render_last_reply_markdown(
+            pane, "R", ts="", fallback_mtime=None, running=False, prompt_text="<pre>\n## stay raw"
         )
-        self.assertIn("<!-- ok -->&lt;/details>\n\n</details>", md_c_tail)
+        self.assertIn("<pre>\n## stay raw\n</pre>\n\n## Codex\n\nR\n", md_pre_open)
+
+        # Folded --include-superseded neutralization preserves all <details>-escaping & comment/fence closure guarantees
+        folded = mod._render_folded_events_block(
+            "Superseded (rewound)",
+            [{"kind": "user", "text": prompt, "ts": ""}],
+            agent_label="Codex",
+        )
+        self.assertIsNotNone(folded)
+        assert folded is not None
+        self.assertIn("**User Heading**\n---\n", folded)
+        self.assertIn("&lt;details open>and&lt;/DETAILS> and &lt;details\nopen>", folded)
+        self.assertIn("```inline span&lt;/details>```", folded)
+        self.assertIn("````md\n```\n<details></details>\nunclosed 4-tick\n````\n\n</details>", folded)
+
+        folded_tail = mod._neutralize_folded_markdown("<!-- ok --></details>")
+        self.assertEqual(folded_tail, "<!-- ok -->&lt;/details>")
 
         # 2. Claude rewind branch: effective prompt paired, abandoned branch prompt excluded
         sid = "49494949-1111-4494-8494-494949494949"
@@ -4075,6 +4124,490 @@ class SessionReaderTest(unittest.TestCase):
         self.assertIn("KEPT_AG_R1", ag_md)
         self.assertNotIn("SUP_AG_P2", ag_md)
         self.assertNotIn("PENDING_AG_P3", ag_md)
+
+    def test_heading_hierarchy_rebasing_setext_guards_and_eof_closure(self) -> None:
+        # Row 1 & Row 2 & Row 3: Session & Last Turn -> (User, Agent) siblings + User/Agent heading rebasing
+        import datetime as dt
+
+        local_tz = dt.datetime.now().astimezone().tzinfo
+        t1_u = dt.datetime(2026, 12, 11, 16, 40, tzinfo=local_tz).isoformat()
+        t1_a = dt.datetime(2026, 12, 11, 16, 41, tzinfo=local_tz).isoformat()
+        t2_u = dt.datetime(2026, 12, 11, 16, 50, tzinfo=local_tz).isoformat()
+        t2_a = dt.datetime(2026, 12, 11, 16, 51, tzinfo=local_tz).isoformat()
+        pane = make_pane(agent="codex", title="Hierarchy Check")
+
+        user_with_headings = "# Prompt Spec\n\n## Details\n\nPlease implement."
+        reply_with_headings = "## Layer One\n\nIntro\n\n### Sub Item\n\nDone."
+        last_md = mod._render_last_reply_markdown(
+            pane,
+            reply_with_headings,
+            ts=t1_a,
+            fallback_mtime=None,
+            running=False,
+            prompt_text=user_with_headings,
+            prompt_ts=t1_u,
+        )
+        self.assertEqual(
+            last_md,
+            "# Last Turn · Prompt Spec\n\n"
+            "> `codex:11111111` · `0:2.1` · `2026-12-11 16:41` · `Hierarchy Check`\n\n"
+            "---\n\n"
+            "## User `16:40`\n\n"
+            "### Prompt Spec\n\n"
+            "#### Details\n\n"
+            "Please implement.\n\n"
+            "## Codex `16:41`\n\n"
+            "### Layer One\n\n"
+            "Intro\n\n"
+            "#### Sub Item\n\n"
+            "Done.\n",
+        )
+
+        sess_md, turns = mod._render_session_markdown(
+            pane,
+            [
+                {"kind": "user", "text": user_with_headings, "ts": t1_u},
+                {"kind": "assistant", "text": reply_with_headings, "ts": t1_a},
+                {"kind": "user", "text": "Second question", "ts": t2_u},
+                {"kind": "assistant", "text": "## Second Answer\n\n### Detail", "ts": t2_a},
+            ],
+            fallback_mtime=None,
+            running=False,
+        )
+        self.assertEqual(turns, 2)
+        self.assertEqual(
+            sess_md,
+            "# Hierarchy Check\n\n"
+            "> `codex:11111111-1111-4111-8111-111111111111` · `0:2.1` · `2 turns` · `2026-12-11 16:51`\n\n"
+            "---\n\n"
+            "## Turn 1 · Prompt Spec `16:40`\n\n"
+            "### User `16:40`\n\n"
+            "#### Prompt Spec\n\n"
+            "##### Details\n\n"
+            "Please implement.\n\n"
+            "### Codex `16:41`\n\n"
+            "#### Layer One\n\n"
+            "Intro\n\n"
+            "##### Sub Item\n\n"
+            "Done.\n\n"
+            "## Turn 2 · Second question `16:50`\n\n"
+            "### User `16:50`\n\n"
+            "Second question\n\n"
+            "### Codex `16:51`\n\n"
+            "#### Second Answer\n\n"
+            "##### Detail\n",
+        )
+        # No stray horizontal rules inserted between turns or roles (only the single --- after meta)
+        self.assertEqual(sess_md.count("\n---\n"), 1)
+
+        # Row 5: Sparse gaps (H1 + H3 -> rank-compressed) & deep overflow (H1..H5 -> clamped to H6)
+        sparse = "# Top\n\n### Deep"
+        self.assertEqual(mod._rebase_markdown_headings(sparse, 4), "#### Top\n\n##### Deep")
+        self.assertEqual(mod._rebase_markdown_headings(sparse, 3), "### Top\n\n#### Deep")
+
+        deep = "# L1\n## L2\n### L3\n#### L4\n##### L5"
+        self.assertEqual(
+            mod._rebase_markdown_headings(deep, 4),
+            "#### L1\n##### L2\n###### L3\n###### L4\n###### L5",
+        )
+        self.assertEqual(
+            mod._rebase_markdown_headings(deep, 3),
+            "### L1\n#### L2\n##### L3\n###### L4\n###### L5",
+        )
+
+        # Row 6 & Requirement 2 & 3: Fences (3/4 backticks, ~~~, nested), <!-- -->, <pre>/<script>/<style>/<textarea>,
+        # CRLF handling, and EOF auto-closure even when message has ZERO headings
+        protected_src = (
+            "## Real\r\n"
+            "````md\r\n"
+            "```py\r\n"
+            "# inside nested fence\r\n"
+            "```\r\n"
+            "````\r\n"
+            "~~~txt\r\n"
+            "## inside tilde\r\n"
+            "~~~\r\n"
+            "<!--\r\n"
+            "## inside comment\r\n"
+            "-->\r\n"
+            "<pre>\r\n"
+            "# inside pre\r\n"
+            "</pre>\r\n"
+            "<SCRIPT>\r\n"
+            "## inside script\r\n"
+            "</SCRIPT>\r\n"
+            "<style>\r\n"
+            "## inside style\r\n"
+            "</style>\r\n"
+            "<textarea>\r\n"
+            "## inside textarea\r\n"
+            "</textarea>"
+        )
+        rebased_protected = mod._rebase_markdown_headings(protected_src, 4)
+        self.assertNotIn("\r", rebased_protected)
+        self.assertTrue(rebased_protected.startswith("#### Real\n"))
+        for untouched in (
+            "# inside nested fence",
+            "## inside tilde",
+            "## inside comment",
+            "# inside pre",
+            "## inside script",
+            "## inside style",
+            "## inside textarea",
+        ):
+            self.assertIn(f"\n{untouched}\n", rebased_protected)
+
+        # Zero-heading bodies MUST still run EOF auto-closure for fence, comment, and Type-1 HTML
+        self.assertEqual(
+            mod._rebase_markdown_headings("```py\r\nx = 1", 4),
+            "```py\nx = 1\n```",
+        )
+        self.assertEqual(
+            mod._rebase_markdown_headings("~~~~md\nraw", 3),
+            "~~~~md\nraw\n~~~~",
+        )
+        self.assertEqual(
+            mod._rebase_markdown_headings("<!-- open comment\nbody", 4),
+            "<!-- open comment\nbody\n-->",
+        )
+        self.assertEqual(
+            mod._rebase_markdown_headings("<pre class=\"a\">\nraw text", 4),
+            "<pre class=\"a\">\nraw text\n</pre>",
+        )
+        self.assertEqual(
+            mod._rebase_markdown_headings("<script>\nconst a = 1;", 4),
+            "<script>\nconst a = 1;\n</script>",
+        )
+
+        # Row 7 & Row 8 & Guardrail 4: Setext vs <hr> vs list continuation vs GFM tables vs blockquote/list/#tag/C#
+        setext_and_guards = (
+            "Title One\n"
+            "===\n\n"
+            "Multi\n"
+            "Line Title\n"
+            "---\n\n"
+            "Plain para\n\n"
+            "---\n\n"
+            "- item a\n"
+            "  cont b\n"
+            "---\n\n"
+            "1. ordered\n"
+            "   wrapped\n"
+            "---\n\n"
+            "| Col A | Col B |\n"
+            "| --- | --- |\n"
+            "| 1 | 2 |\n"
+            "---\n\n"
+            "Col X | Col Y\n"
+            "--- | ---\n"
+            "1 | 2\n"
+            "---\n\n"
+            "> ## quoted heading\n"
+            "> quote line\n"
+            "lazy cont\n"
+            "---\n\n"
+            "- ## list heading\n"
+            "    ## indented code\n"
+            "#tag_without_space\n"
+            "## C#\n"
+            "[ref]: https://example.com\n"
+            "---\n"
+            "<div>html</div>\n"
+            "---"
+        )
+        rebased_sg = mod._rebase_markdown_headings(setext_and_guards, 4)
+        # Distinct levels: Setext === (1), Setext --- (2), ATX ## C# (2) -> {1: 4, 2: 5}
+        self.assertIn("#### Title One\n\n##### Multi Line Title\n\nPlain para\n\n---\n\n", rebased_sg)
+        self.assertIn("- item a\n  cont b\n---\n\n", rebased_sg)
+        self.assertIn("1. ordered\n   wrapped\n---\n\n", rebased_sg)
+        self.assertIn("| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n---\n\n", rebased_sg)
+        self.assertIn("Col X | Col Y\n--- | ---\n1 | 2\n---\n\n", rebased_sg)
+        self.assertIn("> ## quoted heading\n> quote line\nlazy cont\n---\n\n", rebased_sg)
+        self.assertIn("- ## list heading\n    ## indented code\n#tag_without_space\n##### C#\n", rebased_sg)
+        self.assertIn("[ref]: https://example.com\n---\n<div>html</div>\n---", rebased_sg)
+
+    def test_multi_chunk_merging_chunk_closure_turn_boundaries_and_cross_day_timestamps(self) -> None:
+        import datetime as dt
+
+        local_tz = dt.datetime.now().astimezone().tzinfo
+        pane = make_pane(agent="codex", title="Multi Chunk")
+
+        # Row 4 & Guardrail 2: Multi-chunk merging with 0 tools & N tools, same-min vs multi-min,
+        # per-chunk EOF closure BEFORE join, and shared rank-compression across merged chunks
+        t_u = dt.datetime(2026, 12, 11, 16, 50, tzinfo=local_tz).isoformat()
+        t_c1 = dt.datetime(2026, 12, 11, 16, 51, 5, tzinfo=local_tz).isoformat()
+        t_c2 = dt.datetime(2026, 12, 11, 16, 51, 40, tzinfo=local_tz).isoformat()
+        t_c3 = dt.datetime(2026, 12, 11, 16, 54, 10, tzinfo=local_tz).isoformat()
+
+        md_multi, turns_m = mod._render_session_markdown(
+            pane,
+            [
+                {"kind": "user", "text": "Inspect codebase", "ts": t_u},
+                # Unclosed fence in chunk 1 MUST close before *(2 tool calls)* and chunk 2!
+                {"kind": "assistant", "text": "## Step 1\n```py\nx = 1", "ts": t_c1},
+                {"kind": "tool_call", "tool": "read_file", "ts": t_c1},
+                {"kind": "tool_call", "tool": "grep", "ts": t_c2},
+                {"kind": "assistant", "text": "### Step 2\n<!-- unclosed note", "ts": t_c2},
+                # 0 tool calls between chunk 2 and chunk 3
+                {"kind": "assistant", "text": "## Step 3\nDone.", "ts": t_c3},
+            ],
+            fallback_mtime=None,
+            running=False,
+        )
+        self.assertEqual(turns_m, 1)
+        self.assertEqual(md_multi.count("### Codex"), 1)
+        self.assertIn("### Codex `16:51–16:54`\n\n", md_multi)
+        self.assertIn(
+            "#### Step 1\n```py\nx = 1\n```\n\n*(2 tool calls)*\n\n##### Step 2\n<!-- unclosed note\n-->\n\n#### Step 3\nDone.\n",
+            md_multi,
+        )
+
+        # Same-minute multi-chunk deduplicates to single `16:51` (never `16:51–16:51`)
+        md_same_min, _ = mod._render_session_markdown(
+            pane,
+            [
+                {"kind": "user", "text": "Quick check", "ts": t_u},
+                {"kind": "assistant", "text": "Part A", "ts": t_c1},
+                {"kind": "assistant", "text": "Part B", "ts": t_c2},
+            ],
+            fallback_mtime=None,
+            running=False,
+        )
+        self.assertIn("### Codex `16:51`\n\nPart A\n\nPart B\n", md_same_min)
+        self.assertNotIn("16:51–16:51", md_same_min)
+
+        # Row 12 & Requirement 4: Cross-midnight merged agent range (different HH:MM and same HH:MM on next day),
+        # plus cross-day (MM-DD HH:MM) and cross-year (YYYY-MM-DD HH:MM) Turn H2 upgrades
+        d1_2355 = dt.datetime(2026, 12, 11, 23, 55, tzinfo=local_tz).isoformat()
+        d1_2358 = dt.datetime(2026, 12, 11, 23, 58, tzinfo=local_tz).isoformat()
+        d2_0002 = dt.datetime(2026, 12, 12, 0, 2, tzinfo=local_tz).isoformat()
+        d2_2358 = dt.datetime(2026, 12, 12, 23, 58, tzinfo=local_tz).isoformat()
+        md_xday, _ = mod._render_session_markdown(
+            pane,
+            [
+                {"kind": "user", "text": "Late night turn", "ts": d1_2355},
+                {"kind": "assistant", "text": "Before midnight", "ts": d1_2358},
+                {"kind": "assistant", "text": "After midnight", "ts": d2_0002},
+                {"kind": "user", "text": "Next day turn", "ts": d1_2358},
+                {"kind": "assistant", "text": "Day 1 chunk", "ts": d1_2358},
+                {"kind": "assistant", "text": "Day 2 same HH:MM", "ts": d2_2358},
+            ],
+            fallback_mtime=None,
+            running=False,
+        )
+        self.assertIn("## Turn 1 · Late night turn `12-11 23:55`", md_xday)
+        self.assertIn("### Codex `23:58–12-12 00:02`", md_xday)
+        # Cross-day with identical HH:MM (23:58 on 12-11 vs 12-12) MUST NOT deduplicate!
+        self.assertIn("### Codex `23:58–12-12 23:58`", md_xday)
+
+        y1 = dt.datetime(2026, 12, 31, 23, 55, tzinfo=local_tz).isoformat()
+        y2 = dt.datetime(2027, 1, 1, 0, 5, tzinfo=local_tz).isoformat()
+        md_xyear, _ = mod._render_session_markdown(
+            pane,
+            [
+                {"kind": "user", "text": "Year end", "ts": y1},
+                {"kind": "assistant", "text": "New year", "ts": y2},
+            ],
+            fallback_mtime=None,
+            running=False,
+        )
+        self.assertIn("## Turn 1 · Year end `2026-12-31 23:55`", md_xyear)
+        self.assertIn("### Codex `2027-01-01 00:05`", md_xyear)
+
+        # Row 9 & Requirement 1 & Guardrail 3: Leading assistant-only turn, user_boundary splits,
+        # unanswered user turn, strictly monotonic unique Turn 1..4 with consistent meta count
+        t3 = dt.datetime(2026, 12, 11, 17, 0, tzinfo=local_tz).isoformat()
+        t4 = dt.datetime(2026, 12, 11, 17, 5, tzinfo=local_tz).isoformat()
+        md_bounds, turns_b = mod._render_session_markdown(
+            pane,
+            [
+                {"kind": "assistant", "text": "Leading assistant", "ts": t_c1},
+                {"kind": "user", "text": "Normal turn", "ts": t_c3},
+                {"kind": "assistant", "text": "Normal reply", "ts": t_c3},
+                {"kind": "user_boundary", "text": "", "ts": t3},
+                {"kind": "assistant", "text": "Post boundary reply", "ts": t3},
+                {"kind": "user_boundary", "text": "", "ts": t4},
+                {"kind": "user", "text": "Trailing unanswered", "ts": t4},
+                {"kind": "user_boundary", "text": "", "ts": t4},
+            ],
+            fallback_mtime=None,
+            running=True,
+        )
+        self.assertEqual(turns_b, 4)
+        self.assertIn("`4 turns`", md_bounds)
+        self.assertIn("## Turn 1 · Leading assistant `16:51`\n\n### Codex `16:51`", md_bounds)
+        self.assertIn("## Turn 2 · Normal turn `16:54`\n\n### User `16:54`", md_bounds)
+        self.assertIn("## Turn 3 · Post boundary reply `17:00`\n\n### Codex `17:00`", md_bounds)
+        self.assertIn("## Turn 4 · Trailing unanswered `17:05`\n\n### User `17:05`\n\nTrailing unanswered\n", md_bounds)
+        self.assertEqual(md_bounds.count("## Turn 1"), 1)
+        self.assertEqual(md_bounds.count("## Turn 2"), 1)
+        self.assertEqual(md_bounds.count("## Turn 3"), 1)
+        self.assertEqual(md_bounds.count("## Turn 4"), 1)
+        self.assertNotIn("## Turn 5", md_bounds)
+
+    def test_turn_topics_all_eight_agent_labels_and_folded_superseded_neutralization(self) -> None:
+        # Row 10: Media-only prompts & [Image #1] prefixes (with/without space, repeated)
+        self.assertEqual(
+            mod._extract_turn_topic("[Image #1]无空格说明", "", max_cols=24),
+            "无空格说明",
+        )
+        self.assertEqual(
+            mod._extract_turn_topic("[Image #1][Image #2]无空格说明", "", max_cols=24),
+            "无空格说明",
+        )
+        self.assertEqual(
+            mod._extract_turn_topic("[Attachment #1] Review doc", "", max_cols=24),
+            "Review doc",
+        )
+        self.assertEqual(
+            mod._extract_turn_topic("*(image)*", "## 图片结构分析\n\n正文", max_cols=24),
+            "图片结构分析",
+        )
+        self.assertEqual(
+            mod._extract_turn_topic("*(image)*", "", max_cols=24),
+            "Image",
+        )
+        self.assertEqual(
+            mod._extract_turn_topic("*(attachment)*", "", max_cols=24),
+            "Attachment",
+        )
+        # Code-only user prompt falls through to assistant heading; both code-only omits topic cleanly
+        self.assertEqual(
+            mod._extract_turn_topic("```py\nx = 1\n```", "<!-- c -->\n\n## Result Title", max_cols=24),
+            "Result Title",
+        )
+        self.assertEqual(
+            mod._extract_turn_topic("```py\nx = 1\n```", "```sh\necho 1\n```", max_cols=24),
+            "",
+        )
+
+        # Row 11 & Guardrail 1: Backticks/links/HTML/CJK width bounds & ASCII sentence boundary guard
+        t_ticks = mod._extract_turn_topic(
+            "> - [x] ## Fix `very_long_identifier_name` and [docs](https://example.com) <b>now</b>",
+            "",
+            max_cols=24,
+        )
+        self.assertNotIn("`", t_ticks)
+        self.assertNotIn("<", t_ticks)
+        self.assertNotIn(">", t_ticks)
+        self.assertNotIn("[", t_ticks)
+        self.assertNotIn("https://", t_ticks)
+        self.assertLessEqual(mod._text_display_width(t_ticks), 24)
+
+        # CJK width <= 24 (session) / 32 (last) and dangling punctuation trimmed before ellipsis
+        cjk_long = "请帮我把这里的标题层级彻底重构一下并且补齐全部边界单元测试"
+        cjk_24 = mod._extract_turn_topic(cjk_long, "", max_cols=24)
+        cjk_32 = mod._extract_turn_topic(cjk_long, "", max_cols=32)
+        self.assertTrue(cjk_24.endswith("…"))
+        self.assertTrue(cjk_32.endswith("…"))
+        self.assertLessEqual(mod._text_display_width(cjk_24), 24)
+        self.assertLessEqual(mod._text_display_width(cjk_32), 32)
+        self.assertEqual(
+            mod._extract_turn_topic("帮我修一下标题层级。然后跑一下全量测试看看", "", max_cols=24),
+            "帮我修一下标题层级。",
+        )
+        self.assertEqual(
+            mod._extract_turn_topic("请帮我看看这问题：为什么标题层级会错乱呢", "", max_cols=20),
+            "请帮我看看这问题…",
+        )
+
+        # Guardrail 1: ASCII [.?!] requires (?=\s|$) so filenames/versions/coords are NEVER chopped mid-token
+        self.assertEqual(
+            mod._extract_turn_topic("agent_sessions.py needs heading rebasing across modes", "", max_cols=24),
+            "agent_sessions.py needs…",
+        )
+        self.assertEqual(
+            mod._extract_turn_topic("Upgrade v1.2 to v2.0 and test everything carefully", "", max_cols=24),
+            "Upgrade v1.2 to v2.0…",
+        )
+        self.assertEqual(
+            mod._extract_turn_topic("Pane 0:2.2 failed to open reader file in viewer", "", max_cols=24),
+            "Pane 0:2.2 failed to…",
+        )
+        self.assertEqual(
+            mod._extract_turn_topic("Fix the bug. Then update all docs and tests", "", max_cols=24),
+            "Fix the bug.",
+        )
+
+        # Requirement 3: Zero trailing whitespace on any heading when topic or ts is omitted
+        pane_min = make_pane(agent="codex", title="Minimal")
+        md_no_topic_last = mod._render_last_reply_markdown(
+            pane_min, "```py\nx = 1\n```", ts="", fallback_mtime=None, running=False
+        )
+        md_no_topic_sess, _ = mod._render_session_markdown(
+            pane_min,
+            [{"kind": "assistant", "text": "```py\nx = 1\n```", "ts": ""}],
+            fallback_mtime=None,
+            running=False,
+        )
+        for doc in (md_no_topic_last, md_no_topic_sess):
+            for line in doc.splitlines():
+                if line.startswith("#"):
+                    self.assertEqual(line, line.rstrip(), f"trailing whitespace in heading: {line!r}")
+        self.assertTrue(md_no_topic_last.startswith("# Last Turn\n\n"))
+        self.assertIn("\n## Turn 1\n\n### Codex\n\n", md_no_topic_sess)
+
+        # Row 13 & Guardrail 4: --include-superseded heading neutralization (trailing ATX hashes, bold, Setext,
+        # <details> escaping, unclosed fence/comment/<pre>, and **{AgentLabel}**)
+        sup_body = (
+            "## Rewound Title ##\n"
+            "### Already **Bold**\n"
+            "Setext Sub\n"
+            "---\n"
+            "| A | B |\n"
+            "---\n"
+            "<details>nested</details>\n"
+            "```py\n"
+            "## stay in fence\n"
+            "<details>ok</details>"
+        )
+        pane_claude = make_pane(agent="claude", current_command="claude", title="Superseded Check")
+        sup_md, sup_turns = mod._render_session_markdown(
+            pane_claude,
+            [
+                {"kind": "user", "text": "Keep Q1", "ts": ""},
+                {"kind": "assistant", "text": "Keep A1", "ts": ""},
+                {"kind": "assistant", "text": sup_body, "ts": "", "superseded": True},
+            ],
+            fallback_mtime=None,
+            running=False,
+            include_superseded=True,
+        )
+        self.assertEqual(sup_turns, 1)
+        self.assertIn("<details>\n<summary>Superseded (rewound)</summary>", sup_md)
+        self.assertIn("**Claude**\n\n**Rewound Title**\nAlready **Bold**\n**Setext Sub**\n| A | B |\n---\n&lt;details>nested&lt;/details>\n```py\n## stay in fence\n<details>ok</details>\n```\n\n</details>", sup_md)
+        # Ensure zero top-level headings leak inside the folded <details> block outside fences
+        folded_part = sup_md.split("<details>", 1)[1]
+        self.assertNotIn("\n## Rewound Title", folded_part)
+        self.assertNotIn("\n### Already", folded_part)
+
+        # Row 15: Exact agent heading labels across all 8 harnesses + fallback
+        expected_labels = [
+            ("claude", "claude", "Claude"),
+            ("codex", "codex", "Codex"),
+            ("antigravity", "agy", "AGY"),
+            ("dsh", "dsh", "DSH"),
+            ("grok", "grok", "Grok"),
+            ("kimi", "kimi", "Kimi"),
+            ("mcode", "mcode", "MiniMax"),
+            ("pi", "pi", "Pi"),
+            ("custom", "custom", "Custom"),
+            ("", "", "Assistant"),
+        ]
+        for agent, alias, label in expected_labels:
+            p = make_pane(agent=agent, agent_alias=alias, title="Labels")
+            self.assertEqual(mod._format_agent_heading_label(p), label)
+            l_md = mod._render_last_reply_markdown(
+                p, "Reply", ts="", fallback_mtime=None, running=False, prompt_text="Prompt"
+            )
+            self.assertIn(f"\n## {label}\n\nReply\n", l_md)
+            s_md, _ = mod._render_session_markdown(
+                p,
+                [{"kind": "user", "text": "Prompt", "ts": ""}, {"kind": "assistant", "text": "Reply", "ts": ""}],
+                fallback_mtime=None,
+                running=False,
+            )
+            self.assertIn(f"\n### {label}\n\nReply\n", s_md)
 
 
 if __name__ == "__main__":

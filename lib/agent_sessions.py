@@ -23,6 +23,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import unicodedata
 import urllib.parse
 import uuid
 from collections import deque
@@ -2914,11 +2915,56 @@ _READER_KIMI_SYSTEM_BLOCK_RE = re.compile(r"<system>.*?</system>", re.S)
 _READER_PI_LEADING_SKILL_RE = re.compile(r"^\s*<skill\b([^>]*)>.*?</skill>\s*", re.S)
 _READER_SKILL_NAME_ATTR_RE = re.compile(r'(?:^|\s)name\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
 
-_READER_PROMPT_MAX_EXPANDED_LINES = 12
-_READER_PROMPT_MAX_EXPANDED_CHARS = 800
 _READER_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 _READER_HTML_COMMENT_OPEN_RE = re.compile(r"^ {0,3}<!--")
+_READER_HTML_TYPE1_OPEN_RE = re.compile(
+    r"^ {0,3}<(pre|script|style|textarea)(?:[ \t>]|$)", re.I
+)
 _READER_DETAILS_TAG_RE = re.compile(r"(?i)<(/?details)(?=\s|>|/|$)")
+_READER_ATX_HEADING_RE = re.compile(r"^( {0,3})(#{1,6})(?=[ \t]|$)(.*)$")
+_READER_ATX_CLOSING_HASHES_RE = re.compile(r"(?:^|[ \t]+)#+[ \t]*$")
+_READER_SETEXT_UNDERLINE_RE = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
+_READER_THEMATIC_BREAK_RE = re.compile(
+    r"^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$"
+)
+_READER_LIST_ITEM_RE = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)")
+_READER_HTML_BLOCK_START_RE = re.compile(r"^ {0,3}</?[A-Za-z]")
+_READER_BLOCKQUOTE_RE = re.compile(r"^ {0,3}>")
+_READER_LINK_REF_DEF_RE = re.compile(r"^ {0,3}\[[^\]]+\]:")
+_READER_GFM_TABLE_DELIM_RE = re.compile(
+    r"^ {0,3}(?:\|[ \t]*:?-{1,}:?[ \t]*\|[ \t]*|\|?[ \t]*:?-{1,}:?[ \t]*(?:\|[ \t]*:?-{1,}:?[ \t]*)+\|?[ \t]*)$"
+)
+_READER_PIPE_LINE_RE = re.compile(r"^ {0,3}\|")
+_READER_INDENTED_CODE_RE = re.compile(r"^(?: {4,}|\t)")
+
+_READER_AGENT_HEADING_LABELS: dict[str, str] = {
+    "claude": "Claude",
+    "codex": "Codex",
+    "antigravity": "AGY",
+    "agy": "AGY",
+    "dsh": "DSH",
+    "grok": "Grok",
+    "kimi": "Kimi",
+    "mcode": "MiniMax",
+    "minimax": "MiniMax",
+    "pi": "Pi",
+}
+
+_READER_TOPIC_MEDIA_PREFIX_RE = re.compile(
+    r"^(?:\[(?:Image|Attachment)(?:\s*#\d+)?\][ \t]*)+", re.I
+)
+_READER_TOPIC_BLOCKQUOTE_PREFIX_RE = re.compile(r"^(?:>[ \t]*)+")
+_READER_TOPIC_LIST_PREFIX_RE = re.compile(r"^(?:[-*+]|\d{1,9}[.)])[ \t]+")
+_READER_TOPIC_CHECKBOX_PREFIX_RE = re.compile(r"^\[[ xX]\][ \t]+")
+_READER_TOPIC_ATX_PREFIX_RE = re.compile(r"^#{1,6}(?:[ \t]+|$)")
+_READER_TOPIC_IMG_RE = re.compile(r"!\[([^\]]*)\]\([^)]*\)")
+_READER_TOPIC_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*\)")
+_READER_TOPIC_HTML_TAG_RE = re.compile(
+    r"</?(?:a|b|i|u|s|em|strong|code|span|div|p|br|hr|details|summary|pre|script|style|textarea|img|sub|sup|mark|kbd|del|ins|small|h[1-6])\b[^>]*>",
+    re.I,
+)
+_READER_TOPIC_STRIP_CHARS_RE = re.compile(r"(?:\*\*|__|~~|[`*<>#\[\]])")
+_READER_TOPIC_DANGLING_PUNCT = " \t：:，,、;；([{\"'“‘"
 
 
 def _reader_media_placeholder(
@@ -3206,14 +3252,59 @@ def _extract_reader_user_info(agent: str, rec: dict[str, Any]) -> tuple[str, boo
     return None
 
 
-def _sanitize_reader_details_markdown(text: str) -> str:
-    """Neutralize <details>/</details> and close unclosed fences or HTML block comments."""
+@dataclass(frozen=True)
+class _MdHeading:
+    kind: str  # "atx" | "setext"
+    start_line: int
+    end_line: int
+    level: int
+    prefix: str
+    rest: str
+
+
+@dataclass
+class _SessionTurn:
+    turn_number: int
+    user_text: str = ""
+    user_ts: str = ""
+    pre_agent_folded: list[str] = field(default_factory=list)
+    assistant_items: list[tuple[str, Any]] = field(default_factory=list)
+
+
+def _format_agent_heading_label(item: Any) -> str:
+    """Return concise harness-only heading label for the agent (never model names)."""
+    agent_raw = str(getattr(item, "agent", "") or "").strip().lower()
+    if agent_raw in _READER_AGENT_HEADING_LABELS:
+        return _READER_AGENT_HEADING_LABELS[agent_raw]
+    alias_raw = str(getattr(item, "agent_alias", "") or "").strip().lower()
+    if alias_raw in _READER_AGENT_HEADING_LABELS:
+        return _READER_AGENT_HEADING_LABELS[alias_raw]
+    tag = str(getattr(item, "agent_alias", "") or getattr(item, "agent", "") or "").strip()
+    if not tag:
+        return "Assistant"
+    return tag.title()
+
+
+def _scan_markdown_blocks(
+    text: str,
+) -> tuple[list[str], list[_MdHeading], list[int | None], list[bool], str | None]:
+    """Scan CommonMark top-level (`^ {0,3}`) blocks, headings, escape spans, and unclosed EOF state."""
+    if not text:
+        return [], [], [], [], None
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    out: list[str] = []
+    headings: list[_MdHeading] = []
+    escape_from: list[int | None] = []
+    protected: list[bool] = []
     fence_char: str | None = None
     fence_len = 0
     in_html_comment = False
-    for line in lines:
+    html_type1_tag: str | None = None
+    para_buf: list[int] = []
+    in_list = False
+    in_blockquote = False
+    in_table = False
+
+    for idx, line in enumerate(lines):
         if fence_char is not None:
             stripped = line.rstrip(" \t")
             lead = len(stripped) - len(stripped.lstrip(" "))
@@ -3221,41 +3312,428 @@ def _sanitize_reader_details_markdown(text: str) -> str:
             if lead <= 3 and len(rest) >= fence_len and set(rest) == {fence_char}:
                 fence_char = None
                 fence_len = 0
-            out.append(line)
+            escape_from.append(None)
+            protected.append(True)
             continue
+
         if in_html_comment:
             close_idx = line.find("-->")
             if close_idx != -1:
                 in_html_comment = False
-                tail = close_idx + 3
-                out.append(line[:tail] + _READER_DETAILS_TAG_RE.sub(r"&lt;\1", line[tail:]))
+                escape_from.append(close_idx + 3)
             else:
-                out.append(line)
+                escape_from.append(None)
+            protected.append(True)
             continue
-        cm = _READER_HTML_COMMENT_OPEN_RE.match(line)
-        if cm:
-            close_idx = line.find("-->", cm.end())
-            if close_idx == -1:
-                in_html_comment = True
-                out.append(line)
-            else:
-                tail = close_idx + 3
-                out.append(line[:tail] + _READER_DETAILS_TAG_RE.sub(r"&lt;\1", line[tail:]))
+
+        if html_type1_tag is not None:
+            if re.search(rf"</{html_type1_tag}[ \t]*>", line, re.I):
+                html_type1_tag = None
+            escape_from.append(0)
+            protected.append(True)
             continue
-        m = _READER_FENCE_OPEN_RE.match(line)
-        if m:
-            marker, info = m.group(1), m.group(2)
+
+        if not line.strip():
+            para_buf.clear()
+            in_list = False
+            in_blockquote = False
+            in_table = False
+            escape_from.append(0)
+            protected.append(False)
+            continue
+
+        fm = _READER_FENCE_OPEN_RE.match(line)
+        if fm:
+            marker, info = fm.group(1), fm.group(2)
             if marker[0] == "~" or "`" not in info:
                 fence_char = marker[0]
                 fence_len = len(marker)
-                out.append(line)
+                para_buf.clear()
+                in_list = False
+                in_blockquote = False
+                in_table = False
+                escape_from.append(None)
+                protected.append(True)
                 continue
-        out.append(_READER_DETAILS_TAG_RE.sub(r"&lt;\1", line))
+
+        cm = _READER_HTML_COMMENT_OPEN_RE.match(line)
+        if cm:
+            para_buf.clear()
+            in_list = False
+            in_blockquote = False
+            in_table = False
+            close_idx = line.find("-->", cm.end())
+            if close_idx == -1:
+                in_html_comment = True
+                escape_from.append(None)
+            else:
+                escape_from.append(close_idx + 3)
+            protected.append(True)
+            continue
+
+        t1 = _READER_HTML_TYPE1_OPEN_RE.match(line)
+        if t1:
+            para_buf.clear()
+            in_list = False
+            in_blockquote = False
+            in_table = False
+            tag_name = t1.group(1).lower()
+            if not re.search(rf"</{tag_name}[ \t]*>", line[t1.end() :], re.I):
+                html_type1_tag = tag_name
+            escape_from.append(0)
+            protected.append(True)
+            continue
+
+        if para_buf:
+            sm = _READER_SETEXT_UNDERLINE_RE.match(line)
+            if sm:
+                lvl = 1 if sm.group(1)[0] == "=" else 2
+                joined = " ".join(lines[k].strip() for k in para_buf)
+                headings.append(
+                    _MdHeading(
+                        kind="setext",
+                        start_line=para_buf[0],
+                        end_line=idx,
+                        level=lvl,
+                        prefix="",
+                        rest=joined,
+                    )
+                )
+                para_buf.clear()
+                in_list = False
+                in_blockquote = False
+                in_table = False
+                escape_from.append(0)
+                protected.append(False)
+                continue
+
+        am = _READER_ATX_HEADING_RE.match(line)
+        if am:
+            para_buf.clear()
+            in_list = False
+            in_blockquote = False
+            in_table = False
+            headings.append(
+                _MdHeading(
+                    kind="atx",
+                    start_line=idx,
+                    end_line=idx,
+                    level=len(am.group(2)),
+                    prefix=am.group(1),
+                    rest=am.group(3),
+                )
+            )
+            escape_from.append(0)
+            protected.append(False)
+            continue
+
+        if _READER_THEMATIC_BREAK_RE.match(line):
+            para_buf.clear()
+            in_list = False
+            in_blockquote = False
+            in_table = False
+            escape_from.append(0)
+            protected.append(False)
+            continue
+
+        if _READER_BLOCKQUOTE_RE.match(line):
+            para_buf.clear()
+            in_list = False
+            in_blockquote = True
+            in_table = False
+            escape_from.append(0)
+            protected.append(False)
+            continue
+
+        if _READER_LIST_ITEM_RE.match(line):
+            para_buf.clear()
+            in_list = True
+            in_blockquote = False
+            in_table = False
+            escape_from.append(0)
+            protected.append(False)
+            continue
+
+        if _READER_HTML_BLOCK_START_RE.match(line):
+            para_buf.clear()
+            in_list = False
+            in_blockquote = False
+            in_table = False
+            escape_from.append(0)
+            protected.append(False)
+            continue
+
+        if _READER_LINK_REF_DEF_RE.match(line):
+            para_buf.clear()
+            in_list = False
+            in_blockquote = False
+            in_table = False
+            escape_from.append(0)
+            protected.append(False)
+            continue
+
+        if _READER_GFM_TABLE_DELIM_RE.match(line) or _READER_PIPE_LINE_RE.match(line):
+            para_buf.clear()
+            in_list = False
+            in_blockquote = False
+            in_table = True
+            escape_from.append(0)
+            protected.append(False)
+            continue
+
+        if not para_buf and _READER_INDENTED_CODE_RE.match(line):
+            escape_from.append(0)
+            protected.append(False)
+            continue
+
+        if in_list or in_blockquote:
+            escape_from.append(0)
+            protected.append(False)
+            continue
+
+        if in_table:
+            if "|" in line:
+                escape_from.append(0)
+                protected.append(False)
+                continue
+            in_table = False
+
+        para_buf.append(idx)
+        escape_from.append(0)
+        protected.append(False)
+
+    eof_close: str | None = None
     if fence_char is not None:
-        out.append(fence_char * fence_len)
+        eof_close = fence_char * fence_len
     elif in_html_comment:
-        out.append("-->")
+        eof_close = "-->"
+    elif html_type1_tag is not None:
+        eof_close = f"</{html_type1_tag}>"
+
+    return lines, headings, escape_from, protected, eof_close
+
+
+def _close_unclosed_markdown_blocks(text: str) -> str:
+    """Normalize line endings and auto-close any unclosed fence, HTML comment, or Type-1 HTML block."""
+    if not text:
+        return ""
+    lines, _, _, _, eof_close = _scan_markdown_blocks(text)
+    if eof_close is not None:
+        lines.append(eof_close)
+    return "\n".join(lines)
+
+
+def _apply_heading_level_map(
+    lines: list[str],
+    headings: Sequence[_MdHeading],
+    level_map: Mapping[int, int],
+    eof_close: str | None,
+) -> str:
+    if not lines:
+        return ""
+    by_start = {h.start_line: h for h in headings}
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        h = by_start.get(i)
+        if h is not None and h.level in level_map:
+            mapped = level_map[h.level]
+            if h.kind == "atx":
+                out.append(f"{h.prefix}{'#' * mapped}{h.rest}")
+                i += 1
+            else:
+                out.append(f"{'#' * mapped} {h.rest}")
+                i = h.end_line + 1
+            continue
+        out.append(lines[i])
+        i += 1
+    if eof_close is not None:
+        out.append(eof_close)
     return "\n".join(out)
+
+
+def _rebase_markdown_headings(text: str, target_base: int) -> str:
+    """Rebase top-level headings via rank-compression starting at `target_base` and close unclosed EOF blocks."""
+    if not text:
+        return ""
+    lines, headings, _, _, eof_close = _scan_markdown_blocks(text)
+    distinct = sorted({h.level for h in headings})
+    level_map = {lvl: min(6, target_base + idx) for idx, lvl in enumerate(distinct)}
+    return _apply_heading_level_map(lines, headings, level_map, eof_close)
+
+
+def _neutralize_folded_markdown(text: str) -> str:
+    """Neutralize top-level headings, escape <details> outside fences/comments, and close unclosed EOF blocks."""
+    if not text:
+        return ""
+    lines, headings, escape_from, _, eof_close = _scan_markdown_blocks(text)
+    by_start = {h.start_line: h for h in headings}
+    out: list[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        h = by_start.get(i)
+        if h is not None:
+            if h.kind == "atx":
+                raw_title = h.rest.strip()
+                title = _READER_ATX_CLOSING_HASHES_RE.sub("", raw_title).strip()
+                i += 1
+            else:
+                title = h.rest.strip()
+                i = h.end_line + 1
+            title = _READER_DETAILS_TAG_RE.sub(r"&lt;\1", title)
+            if not title:
+                out.append("")
+            elif "**" in title:
+                out.append(title)
+            else:
+                out.append(f"**{title}**")
+            continue
+        line = lines[i]
+        ef = escape_from[i]
+        if ef is None:
+            out.append(line)
+        elif ef == 0:
+            out.append(_READER_DETAILS_TAG_RE.sub(r"&lt;\1", line))
+        else:
+            out.append(line[:ef] + _READER_DETAILS_TAG_RE.sub(r"&lt;\1", line[ef:]))
+        i += 1
+    if eof_close is not None:
+        out.append(eof_close)
+    return "\n".join(out)
+
+
+def _char_display_width(ch: str) -> int:
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _text_display_width(text: str) -> int:
+    return sum(_char_display_width(ch) for ch in text)
+
+
+def _sanitize_topic_line(line: str) -> str:
+    s = (line or "").strip()
+    if not s:
+        return ""
+    while True:
+        prev = s
+        s = _READER_TOPIC_MEDIA_PREFIX_RE.sub("", s).strip()
+        s = _READER_TOPIC_BLOCKQUOTE_PREFIX_RE.sub("", s).strip()
+        s = _READER_TOPIC_LIST_PREFIX_RE.sub("", s).strip()
+        s = _READER_TOPIC_CHECKBOX_PREFIX_RE.sub("", s).strip()
+        if _READER_TOPIC_ATX_PREFIX_RE.match(s):
+            s = _READER_TOPIC_ATX_PREFIX_RE.sub("", s, count=1).strip()
+            s = _READER_ATX_CLOSING_HASHES_RE.sub("", s).strip()
+        if s == prev:
+            break
+    if not s:
+        return ""
+    s = _READER_TOPIC_IMG_RE.sub(r"\1", s)
+    s = _READER_TOPIC_LINK_RE.sub(r"\1", s)
+    s = _READER_TOPIC_HTML_TAG_RE.sub("", s)
+    s = _READER_TOPIC_STRIP_CHARS_RE.sub("", s)
+    return " ".join(s.split())
+
+
+def _truncate_topic(text: str, max_cols: int) -> str:
+    s = " ".join((text or "").split())
+    if not s or max_cols <= 0:
+        return ""
+    if _text_display_width(s) <= max_cols:
+        return s
+
+    w = 0
+    for idx, ch in enumerate(s):
+        w += _char_display_width(ch)
+        if w > max_cols:
+            break
+        if w >= 10:
+            if ch in "。？！":
+                return s[: idx + 1].rstrip()
+            if ch in ".?!" and (idx + 1 == len(s) or s[idx + 1].isspace()):
+                return s[: idx + 1].rstrip()
+
+    budget = max(1, max_cols - 1)
+    w = 0
+    cut = 0
+    for idx, ch in enumerate(s):
+        cw = _char_display_width(ch)
+        if w + cw > budget:
+            break
+        w += cw
+        cut = idx + 1
+
+    prefix = s[:cut]
+    if (
+        cut < len(s)
+        and prefix
+        and not prefix[-1].isspace()
+        and not s[cut].isspace()
+        and _char_display_width(prefix[-1]) == 1
+        and _char_display_width(s[cut]) == 1
+    ):
+        sp = prefix.rfind(" ")
+        if sp > 0 and _text_display_width(prefix[:sp]) >= max(6, max_cols // 2):
+            prefix = prefix[:sp]
+
+    trimmed = prefix.rstrip(_READER_TOPIC_DANGLING_PUNCT)
+    if not trimmed:
+        trimmed = prefix.rstrip()
+    return f"{trimmed}…" if trimmed else ""
+
+
+def _extract_turn_topic(user_text: str, assistant_text: str, *, max_cols: int) -> str:
+    """Derive a concise, heading-safe topic string bounded by display width `max_cols`."""
+    user_stripped = (user_text or "").strip()
+    media_fallback = ""
+    if user_stripped == "*(image)*":
+        media_fallback = "Image"
+    elif user_stripped == "*(attachment)*":
+        media_fallback = "Attachment"
+    elif user_stripped:
+        lines, _, _, protected, _ = _scan_markdown_blocks(user_stripped)
+        for idx, line in enumerate(lines):
+            if protected[idx] or not line.strip():
+                continue
+            if (
+                _READER_THEMATIC_BREAK_RE.match(line)
+                or _READER_SETEXT_UNDERLINE_RE.match(line)
+                or _READER_GFM_TABLE_DELIM_RE.match(line)
+                or _READER_LINK_REF_DEF_RE.match(line)
+            ):
+                continue
+            cleaned = _sanitize_topic_line(line)
+            if cleaned:
+                return _truncate_topic(cleaned, max_cols)
+
+    asst_stripped = (assistant_text or "").strip()
+    if asst_stripped:
+        lines, headings, _, protected, _ = _scan_markdown_blocks(asst_stripped)
+        for h in headings:
+            raw_h = (
+                _READER_ATX_CLOSING_HASHES_RE.sub("", h.rest.strip()).strip()
+                if h.kind == "atx"
+                else h.rest.strip()
+            )
+            cleaned = _sanitize_topic_line(raw_h)
+            if cleaned:
+                return _truncate_topic(cleaned, max_cols)
+        for idx, line in enumerate(lines):
+            if protected[idx] or not line.strip():
+                continue
+            if (
+                _READER_THEMATIC_BREAK_RE.match(line)
+                or _READER_SETEXT_UNDERLINE_RE.match(line)
+                or _READER_GFM_TABLE_DELIM_RE.match(line)
+                or _READER_LINK_REF_DEF_RE.match(line)
+            ):
+                continue
+            cleaned = _sanitize_topic_line(line)
+            if cleaned:
+                return _truncate_topic(cleaned, max_cols)
+
+    return media_fallback
 
 
 def _join_text_blocks(parts: Sequence[str], *, strip: bool = True) -> str:
@@ -6578,6 +7056,34 @@ def _safe_file_mtime(path: Path | None) -> float | None:
         return None
 
 
+def _format_relative_local_dt(
+    parsed: dt.datetime,
+    ref_date: dt.date | None,
+) -> str:
+    if ref_date is None or parsed.date() == ref_date:
+        return parsed.strftime("%H:%M")
+    if parsed.year == ref_date.year:
+        return parsed.strftime("%m-%d %H:%M")
+    return parsed.strftime("%Y-%m-%d %H:%M")
+
+
+def _format_merged_agent_ts(
+    dts: Sequence[dt.datetime],
+    turn_date: dt.date | None,
+) -> str:
+    if not dts:
+        return ""
+    first = dts[0]
+    last = dts[-1]
+    if first.date() == last.date() and first.strftime("%H:%M") == last.strftime("%H:%M"):
+        return _format_relative_local_dt(first, turn_date)
+    first_str = _format_relative_local_dt(first, turn_date)
+    if first.date() == last.date():
+        return f"{first_str}–{last.strftime('%H:%M')}"
+    last_str = _format_relative_local_dt(last, first.date())
+    return f"{first_str}–{last_str}"
+
+
 def _render_last_reply_markdown(
     item: Any,
     text: str,
@@ -6591,6 +7097,7 @@ def _render_last_reply_markdown(
 ) -> str:
     tag = item.agent_alias or item.agent
     short_sid = _short_sid_display(item.session_id)
+    agent_label = _format_agent_heading_label(item)
     parts = [f"`{tag}:{short_sid}`", f"`{item.coord}`"]
     dt_str = _format_local_datetime(ts, fallback_mtime)
     if dt_str:
@@ -6603,47 +7110,42 @@ def _render_last_reply_markdown(
     header = "> " + " · ".join(parts)
     if degraded_notice:
         header = f"{header}\n\n> Note: {degraded_notice}"
+
     reply_body = text.strip()
     prompt_stripped = (prompt_text or "").strip()
-    if not prompt_stripped:
-        return f"{header}\n\n{reply_body}\n"
+    topic = _extract_turn_topic(prompt_stripped, reply_body, max_cols=32)
+    h1 = f"# Last Turn · {topic}" if topic else "# Last Turn"
 
-    normalized_prompt = prompt_stripped.replace("\r\n", "\n").replace("\r", "\n")
-    prompt_lines = normalized_prompt.split("\n")
-    collapsed = (
-        len(prompt_lines) > _READER_PROMPT_MAX_EXPANDED_LINES
-        or len(normalized_prompt) > _READER_PROMPT_MAX_EXPANDED_CHARS
-    )
-    summary_parts = ["Prompt"]
-    prompt_dt = _parse_timestamp_local(prompt_ts)
-    if prompt_dt is not None:
-        reply_dt = _parse_timestamp_local(ts)
-        if reply_dt is None and fallback_mtime is not None:
-            reply_dt = _parse_timestamp_local(fallback_mtime)
-        if reply_dt is not None and prompt_dt.date() != reply_dt.date():
-            summary_parts.append(prompt_dt.strftime("%Y-%m-%d %H:%M"))
+    sections: list[str] = [h1, header, "---"]
+    if prompt_stripped:
+        prompt_dt = _parse_timestamp_local(prompt_ts)
+        if prompt_dt is not None:
+            reply_dt = _parse_timestamp_local(ts)
+            if reply_dt is None and fallback_mtime is not None:
+                reply_dt = _parse_timestamp_local(fallback_mtime)
+            if reply_dt is not None and prompt_dt.date() != reply_dt.date():
+                prompt_ts_str = prompt_dt.strftime("%Y-%m-%d %H:%M")
+            else:
+                prompt_ts_str = prompt_dt.strftime("%H:%M")
+            user_heading = f"## User `{prompt_ts_str}`"
         else:
-            summary_parts.append(prompt_dt.strftime("%H:%M"))
-    if collapsed:
-        line_word = "line" if len(prompt_lines) == 1 else "lines"
-        summary_parts.append(f"{len(prompt_lines)} {line_word}")
-    summary = " · ".join(summary_parts)
-    open_attr = "" if collapsed else " open"
-    sanitized_prompt = _sanitize_reader_details_markdown(normalized_prompt)
-    return (
-        f"{header}\n\n"
-        f"<details{open_attr}>\n"
-        f"<summary>{summary}</summary>\n\n"
-        f"{sanitized_prompt}\n\n"
-        f"</details>\n\n"
-        f"---\n\n"
-        f"{reply_body}\n"
-    )
+            user_heading = "## User"
+        sections.append(user_heading)
+        sections.append(_rebase_markdown_headings(prompt_stripped, target_base=3))
+
+    reply_hhmm = _format_local_hhmm(ts)
+    agent_heading = f"## {agent_label} `{reply_hhmm}`" if reply_hhmm else f"## {agent_label}"
+    sections.append(agent_heading)
+    sections.append(_rebase_markdown_headings(reply_body, target_base=3))
+
+    return "\n\n".join(sections) + "\n"
 
 
 def _render_folded_events_block(
     summary_label: str,
     folded_events: Sequence[dict[str, Any]],
+    *,
+    agent_label: str = "Assistant",
 ) -> str | None:
     inner: list[str] = []
     pending_tc = 0
@@ -6662,12 +7164,13 @@ def _render_folded_events_block(
         pending_tc = 0
         hhmm = _format_local_hhmm(ev.get("ts"))
         ts_suffix = f" `{hhmm}`" if hhmm else ""
+        neutralized = _neutralize_folded_markdown(txt)
         if kind == "user":
             has_msg = True
-            inner.append(f"**User**{ts_suffix}\n\n{txt}")
+            inner.append(f"**User**{ts_suffix}\n\n{neutralized}")
         elif kind == "assistant":
             has_msg = True
-            inner.append(f"**Assistant**{ts_suffix}\n\n{txt}")
+            inner.append(f"**{agent_label}**{ts_suffix}\n\n{neutralized}")
     if pending_tc > 0:
         tc_word = "tool call" if pending_tc == 1 else "tool calls"
         inner.append(f"*({pending_tc} {tc_word})*")
@@ -6688,6 +7191,7 @@ def _render_session_markdown(
 ) -> tuple[str, int]:
     tag = item.agent_alias or item.agent
     short_sid = _short_sid_display(item.session_id)
+    agent_label = _format_agent_heading_label(item)
     raw_title = " ".join((item.title or "").split())
     heading = raw_title if raw_title else f"{tag}:{short_sid}"
 
@@ -6706,11 +7210,11 @@ def _render_session_markdown(
                     latest_ts = str(ev["ts"])
                     break
 
-    turn_blocks: list[str] = []
+    timeline_items: list[_SessionTurn | str] = []
     turn_count = 0
-    in_turn = False
-    has_assistant_in_turn = False
+    current_turn: _SessionTurn | None = None
     pending_tool_calls = 0
+    pending_folded: list[str] = []
     folded_kind: str | None = None
     folded_buf: list[dict[str, Any]] = []
 
@@ -6724,11 +7228,19 @@ def _render_session_markdown(
             if folded_kind == "superseded"
             else "Unverified (active tail)"
         )
-        block = _render_folded_events_block(label, folded_buf)
+        block = _render_folded_events_block(label, folded_buf, agent_label=agent_label)
         if block:
-            turn_blocks.append(block)
+            if current_turn is None:
+                timeline_items.append(block)
+            else:
+                pending_folded.append(block)
         folded_buf.clear()
         folded_kind = None
+
+    def _flush_pending_folded_top() -> None:
+        if pending_folded:
+            timeline_items.extend(pending_folded)
+            pending_folded.clear()
 
     for ev in events:
         is_sup = bool(ev.get("superseded"))
@@ -6748,37 +7260,154 @@ def _render_session_markdown(
 
         kind = ev.get("kind")
         if kind == "tool_call":
-            if in_turn and has_assistant_in_turn:
+            if current_turn is not None and any(
+                k == "chunk" for k, _ in current_turn.assistant_items
+            ):
                 pending_tool_calls += 1
+            continue
+        if kind == "user_boundary":
+            _flush_pending_folded_top()
+            current_turn = None
+            pending_tool_calls = 0
             continue
         txt = str(ev.get("text") or "").strip()
         if not txt:
             continue
-        hhmm = _format_local_hhmm(ev.get("ts"))
-        ts_suffix = f" `{hhmm}`" if hhmm else ""
+        ev_ts = str(ev.get("ts") or "")
         if kind == "user":
+            _flush_pending_folded_top()
             turn_count += 1
-            in_turn = True
-            has_assistant_in_turn = False
+            current_turn = _SessionTurn(
+                turn_number=turn_count,
+                user_text=txt,
+                user_ts=ev_ts,
+            )
             pending_tool_calls = 0
-            turn_blocks.append(f"## Turn {turn_count} · User{ts_suffix}\n\n{txt}")
+            timeline_items.append(current_turn)
         elif kind == "assistant":
-            if not in_turn:
+            if current_turn is None:
+                _flush_pending_folded_top()
                 turn_count += 1
-                in_turn = True
-                has_assistant_in_turn = True
+                current_turn = _SessionTurn(turn_number=turn_count)
                 pending_tool_calls = 0
-                turn_blocks.append(f"## Turn {turn_count} · Assistant{ts_suffix}\n\n{txt}")
+                timeline_items.append(current_turn)
             else:
-                if has_assistant_in_turn and pending_tool_calls > 0:
-                    tc_word = "tool call" if pending_tool_calls == 1 else "tool calls"
-                    turn_blocks.append(f"*({pending_tool_calls} {tc_word})*")
+                has_chunks = any(k == "chunk" for k, _ in current_turn.assistant_items)
+                if has_chunks and pending_tool_calls > 0:
+                    current_turn.assistant_items.append(("tool_calls", pending_tool_calls))
                 pending_tool_calls = 0
-                has_assistant_in_turn = True
-                turn_blocks.append(f"### Assistant{ts_suffix}\n\n{txt}")
+                if pending_folded:
+                    if not has_chunks:
+                        current_turn.pre_agent_folded.extend(pending_folded)
+                    else:
+                        for fb in pending_folded:
+                            current_turn.assistant_items.append(("folded", fb))
+                    pending_folded.clear()
+            current_turn.assistant_items.append(("chunk", (txt, ev_ts)))
 
     if folded_buf:
         _flush_folded()
+    _flush_pending_folded_top()
+
+    # Determine session-wide date span across all effective turn events.
+    effective_dts: list[dt.datetime] = []
+    for entry in timeline_items:
+        if not isinstance(entry, _SessionTurn):
+            continue
+        u_dt = _parse_timestamp_local(entry.user_ts)
+        if u_dt is not None:
+            effective_dts.append(u_dt)
+        for akind, aval in entry.assistant_items:
+            if akind == "chunk":
+                a_dt = _parse_timestamp_local(aval[1])
+                if a_dt is not None:
+                    effective_dts.append(a_dt)
+    effective_dates = {d.date() for d in effective_dts}
+    effective_years = {d.year for d in effective_dts}
+    if len(effective_years) > 1:
+        turn_ts_fmt = "%Y-%m-%d %H:%M"
+    elif len(effective_dates) > 1:
+        turn_ts_fmt = "%m-%d %H:%M"
+    else:
+        turn_ts_fmt = "%H:%M"
+
+    rendered_blocks: list[str] = []
+    for entry in timeline_items:
+        if isinstance(entry, str):
+            rendered_blocks.append(entry)
+            continue
+
+        # Close unclosed fences / comments / Type-1 HTML per chunk BEFORE merging
+        # so an unclosed block in chunk 1 cannot swallow *(N tool calls)* or chunk 2.
+        closed_chunks: list[str] = []
+        chunk_dts: list[dt.datetime] = []
+        for akind, aval in entry.assistant_items:
+            if akind == "chunk":
+                closed_chunks.append(_close_unclosed_markdown_blocks(aval[0]))
+                c_dt = _parse_timestamp_local(aval[1])
+                if c_dt is not None:
+                    chunk_dts.append(c_dt)
+
+        merged_for_topic = "\n\n".join(closed_chunks)
+        topic = _extract_turn_topic(entry.user_text, merged_for_topic, max_cols=24)
+
+        user_dt = _parse_timestamp_local(entry.user_ts)
+        first_agent_dt = chunk_dts[0] if chunk_dts else None
+        turn_dt = user_dt or first_agent_dt
+        turn_date = turn_dt.date() if turn_dt is not None else None
+        turn_ts_str = turn_dt.strftime(turn_ts_fmt) if turn_dt is not None else ""
+
+        turn_h2 = f"## Turn {entry.turn_number}"
+        if topic:
+            turn_h2 = f"{turn_h2} · {topic}"
+        if turn_ts_str:
+            turn_h2 = f"{turn_h2} `{turn_ts_str}`"
+
+        turn_parts: list[str] = [turn_h2]
+        if entry.user_text:
+            user_ts_str = (
+                _format_relative_local_dt(user_dt, turn_date) if user_dt is not None else ""
+            )
+            user_h3 = f"### User `{user_ts_str}`" if user_ts_str else "### User"
+            turn_parts.append(user_h3)
+            turn_parts.append(_rebase_markdown_headings(entry.user_text, target_base=4))
+
+        if entry.pre_agent_folded:
+            turn_parts.extend(entry.pre_agent_folded)
+
+        if closed_chunks:
+            agent_ts_str = _format_merged_agent_ts(chunk_dts, turn_date)
+            agent_h3 = (
+                f"### {agent_label} `{agent_ts_str}`"
+                if agent_ts_str
+                else f"### {agent_label}"
+            )
+            turn_parts.append(agent_h3)
+
+            # Compute ONE shared rank-compression level_map across all chunks in this Turn.
+            scanned_chunks = [_scan_markdown_blocks(c) for c in closed_chunks]
+            all_levels = sorted(
+                {h.level for _, hs, _, _, _ in scanned_chunks for h in hs}
+            )
+            level_map = {lvl: min(6, 4 + idx) for idx, lvl in enumerate(all_levels)}
+
+            agent_body_parts: list[str] = []
+            chunk_idx = 0
+            for akind, aval in entry.assistant_items:
+                if akind == "chunk":
+                    c_lines, c_headings, _, _, c_eof = scanned_chunks[chunk_idx]
+                    chunk_idx += 1
+                    agent_body_parts.append(
+                        _apply_heading_level_map(c_lines, c_headings, level_map, c_eof)
+                    )
+                elif akind == "tool_calls":
+                    tc_word = "tool call" if aval == 1 else "tool calls"
+                    agent_body_parts.append(f"*({aval} {tc_word})*")
+                elif akind == "folded":
+                    agent_body_parts.append(aval)
+            turn_parts.append("\n\n".join(agent_body_parts))
+
+        rendered_blocks.append("\n\n".join(turn_parts))
 
     turn_word = "turn" if turn_count == 1 else "turns"
     meta_parts = [
@@ -6795,7 +7424,7 @@ def _render_session_markdown(
     meta_line = "> " + " · ".join(meta_parts)
     if degraded_notice:
         meta_line = f"{meta_line}\n\n> Note: {degraded_notice}"
-    body = "\n\n".join(turn_blocks)
+    body = "\n\n".join(rendered_blocks)
     return f"# {heading}\n\n{meta_line}\n\n---\n\n{body}\n", turn_count
 
 
