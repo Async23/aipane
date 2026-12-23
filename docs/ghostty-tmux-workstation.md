@@ -209,6 +209,11 @@ Outline without reply or prompt headings escaping into sibling levels:
   history stays in folded `<details>` blocks with inner headings neutralized so
   superseded turns never pollute the Outline.
 
+Both modes display structured Codex follow-up replies as a quoted question
+followed by the user's answer. A batch keeps each question next to its answer
+in the original order. The first question supplies the turn topic. The reader
+keeps the reply timestamp and leaves the source transcript unchanged.
+
 When you want to keep a reply for side-by-side comparison or annotation, press
 `Cmd+Opt+K` (`prefix K`)—or choose **Pin Last Reply** (`p`) from the pane top
 bar right-click menu—to save an independent snapshot under `pins/`.

@@ -2911,6 +2911,9 @@ _READER_CODEX_NOISE_PREFIXES = (
     "<hook_prompt",
 )
 _READER_CODEX_IMAGE_WRAPPER_RE = re.compile(r"^\s*(?:<image\b[^>]*>|</image>)\s*$")
+_READER_CODEX_QUESTION_REPLY_RE = re.compile(
+    r"<send_user_message_question_reply>(.*)</send_user_message_question_reply>", re.S
+)
 _READER_KIMI_SYSTEM_BLOCK_RE = re.compile(r"<system>.*?</system>", re.S)
 _READER_PI_LEADING_SKILL_RE = re.compile(r"^\s*<skill\b([^>]*)>.*?</skill>\s*", re.S)
 _READER_SKILL_NAME_ATTR_RE = re.compile(r'(?:^|\s)name\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
@@ -3027,6 +3030,35 @@ def _extract_kimi_reader_user_content(content: Any) -> str | None:
     return placeholder or None
 
 
+def _format_codex_reader_prompt(text: str) -> str:
+    """Mirror Codex's quoted questions without exposing the reply envelope or tool IDs."""
+    match = _READER_CODEX_QUESTION_REPLY_RE.fullmatch(text)
+    if not match:
+        return text
+    try:
+        replies = json.loads(match.group(1))
+    except (ValueError, RecursionError):
+        return text
+    if not isinstance(replies, list) or not replies:
+        return text
+
+    # Preserve the whole message if any item has an unfamiliar shape.
+    blocks: list[str] = []
+    for reply in replies:
+        if not isinstance(reply, dict):
+            return text
+        question = reply.get("question")
+        answer = reply.get("answer")
+        if not isinstance(question, str) or not isinstance(answer, str):
+            return text
+        question, answer = question.strip(), answer.strip()
+        if question:
+            blocks.append("\n".join(f"> {line}" if line else ">" for line in question.splitlines()))
+        if answer:
+            blocks.append(_close_unclosed_markdown_blocks(answer))
+    return "\n\n".join(blocks) or text
+
+
 def _extract_reader_user_info(agent: str, rec: dict[str, Any]) -> tuple[str, bool] | None:
     """Extract normalized user prompt text for reader views (`for_reader=True`).
 
@@ -3115,7 +3147,7 @@ def _extract_reader_user_info(agent: str, rec: dict[str, Any]) -> tuple[str, boo
         if txt.strip():
             if is_noise_user_text(txt) or txt.lstrip().startswith(_READER_CODEX_NOISE_PREFIXES):
                 return None
-            return (txt.strip(), False)
+            return (_format_codex_reader_prompt(txt.strip()), False)
         if placeholder:
             return (placeholder, False)
         return None

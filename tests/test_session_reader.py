@@ -138,6 +138,7 @@ class SessionReaderTest(unittest.TestCase):
         output_dir: str | Path | None = None,
         open_viewer: bool = False,
         display: bool = False,
+        pinned: bool = False,
         env_extra: dict[str, str] | None = None,
         now: float | None = None,
     ) -> tuple[dict, int]:
@@ -154,6 +155,7 @@ class SessionReaderTest(unittest.TestCase):
                 output_dir=out,
                 open_viewer=open_viewer,
                 display=display,
+                pinned=pinned,
                 home=self.home,
                 environment=self._base_env(env_extra),
                 now=self.now if now is None else now,
@@ -3678,6 +3680,71 @@ class SessionReaderTest(unittest.TestCase):
         self.assertNotIn("RETRACTED_R2", rw_md)
         self.assertNotIn("PENDING_P3", rw_md)
 
+    def test_codex_question_reply_in_markdown_reader(self) -> None:
+        sid = "42424242-1111-4424-8424-424242424243"
+        chome = self.home / ".codex"
+        path = chome / "sessions/2026/12/15" / f"rollout-2026-12-15T01-00-00-{sid}.jsonl"
+        pane = make_pane(session_id=sid, active_path=str(path), storage_root=str(chome))
+        pairs = [
+            {
+                "answer": "只填第一张。",
+                "question": "填写哪些表？",
+                "questionItemId": '["request_user_input_async","call_test",0]',
+            },
+            {
+                "answer": "保留\n原格式",
+                "question": "格式怎么处理？\n可以重排吗？",
+                "questionItemId": '["request_user_input_async","call_test",1]',
+            },
+        ]
+        raw = (
+            "<send_user_message_question_reply>\n"
+            + json.dumps(pairs, ensure_ascii=False)
+            + "\n</send_user_message_question_reply>"
+        )
+        write_jsonl(path, [
+            {"ordinal": 0, "type": "session_meta", "payload": {"id": sid}},
+            {"ordinal": 1, "type": "response_item", "payload": {
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": raw}],
+            }},
+            {"ordinal": 2, "type": "response_item", "payload": {
+                "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "已完成。"}],
+            }},
+        ])
+        body = "> 填写哪些表？\n\n只填第一张。\n\n> 格式怎么处理？\n> 可以重排吗？\n\n保留\n原格式"
+        for mode, pinned in (("last", False), ("last", True), ("session", False)):
+            with self.subTest(mode=mode, pinned=pinned):
+                res, code = self._run_open(pane, mode=mode, pinned=pinned)
+                self.assertEqual(code, 0)
+                md = Path(res["path"]).read_text(encoding="utf-8")
+                prefix = "# Last Turn" if mode == "last" else "## Turn 1"
+                role = "##" if mode == "last" else "###"
+                self.assertIn(f"{prefix} · 填写哪些表？\n", md)
+                self.assertIn(f"{role} User\n\n{body}\n\n{role} Codex\n\n已完成。", md)
+                for marker in ("send_user_message_question_reply", "questionItemId", "call_test"):
+                    self.assertNotIn(marker, md)
+
+        # The non-reader timeline retains the original message.
+        events, _ = mod.parse_timeline_events("codex", path, full=True)
+        self.assertEqual(events[0]["text"], raw)
+
+    def test_codex_question_reply_preserves_literal_and_unknown_messages(self) -> None:
+        tag = "send_user_message_question_reply"
+        pair = '{"question":"Continue?", "answer":"Yes"}'
+        wrapped = f"<{tag}>[{pair}]</{tag}>"
+        for text in (
+            f"Example: {wrapped}",
+            f"{wrapped}\nWhat does this mean?",
+            f"<{tag}>[{pair}]",
+            f"<{tag}>[broken]</{tag}>",
+            f"<{tag}>[{pair}, {{\"other\":\"keep me\"}}]</{tag}>",
+        ):
+            with self.subTest(text=text):
+                rec = {"type": "response_item", "payload": {
+                    "type": "message", "role": "user", "content": text,
+                }}
+                self.assertEqual(mod._extract_reader_user_info("codex", rec), (text, False))
+
     def test_last_mode_reader_prompt_filtering_cleaning_and_media_boundaries(self) -> None:
         # 1. Claude: skip noise/sidechain/compact/non-human; normalize <command-message>; empty human boundary
         cl_sid = "41414141-1111-4414-8414-414141414141"
@@ -3772,7 +3839,7 @@ class SessionReaderTest(unittest.TestCase):
         )
         self.assertIn("\n\n*(attachment)*\n\n## Claude", Path(self._run_open(cl_pane, mode="last")[0]["path"]).read_text(encoding="utf-8"))
 
-        # 2. Codex: skip <skill>/<codex_internal_context>/<hook_prompt>; keep <send_user_message_question_reply>;
+        # 2. Codex: skip <skill>/<codex_internal_context>/<hook_prompt>; preserve non-JSON examples;
         #    strip <image> wrapper only when media block present; emit *(image)* when media-only
         cx_sid = "42424242-1111-4424-8424-424242424242"
         chome = self.home / ".codex"
