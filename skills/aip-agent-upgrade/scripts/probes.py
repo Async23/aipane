@@ -2384,7 +2384,7 @@ def probe_single_tool(
         if pre or (channel and channel != "stable"):
             rec["gates"].append("cross-track")
             rec["reasons"].append("Kimi adapter tracks latest.json only")
-        rec["planned_command"] = [kbin, "upgrade"]
+        rec["planned_command"] = [kbin, "upgrade", "--yes"]
 
         if offline:
             rec["network"]["probe_status"] = "offline-skipped"

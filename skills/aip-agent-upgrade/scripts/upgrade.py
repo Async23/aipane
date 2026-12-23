@@ -264,6 +264,38 @@ def _snapshot_pi_versions(pi_bin: str, timeout: float) -> dict[str, str | None]:
     return snap
 
 
+def _version_reached(actual: str | None, candidate: str | None) -> bool:
+    """Return True iff measured post-upgrade version reaches or exceeds candidate."""
+    if not actual or not candidate:
+        return False
+    cmp = probes.compare_semver(actual, candidate)
+    if cmp is not None:
+        return cmp >= 0
+    return actual == candidate
+
+
+def _measure_dual_version(internal: dict[str, Any], timeout: float) -> tuple[str | None, str | None, bool]:
+    """Freshly measure resolved/entry version and (if wrapped) launch version."""
+    eff_bin = internal.get("entry_path") or internal.get("resolved_path")
+    res_ver: str | None = None
+    if eff_bin:
+        rc_v, out_v, err_v, _ = probes.run_readonly_cmd([eff_bin, "--version"], timeout=min(timeout, 6.0))
+        if rc_v == 0:
+            res_ver = probes.extract_version((out_v or err_v).strip())
+
+    wrap_bin = internal.get("wrapper_entry_path")
+    launch_ver: str | None = None
+    if wrap_bin:
+        rc_w, out_w, err_w, _ = probes.run_readonly_cmd([wrap_bin, "--version"], timeout=min(timeout, 6.0))
+        if rc_w == 0:
+            launch_ver = probes.extract_version((out_w or err_w).strip())
+    else:
+        launch_ver = res_ver
+
+    consistent = bool(res_ver and launch_ver and res_ver == launch_ver)
+    return res_ver, launch_ver, consistent
+
+
 def _execute_tool_upgrade(
     tool: dict[str, Any],
     *,
@@ -272,6 +304,7 @@ def _execute_tool_upgrade(
     lock_map: dict[str, threading.Lock],
     grok_baseline: dict[str, Any] | None,
     search_path: str,
+    brew_state: dict[str, Any] | None = None,
 ) -> bool:
     """Execute one eligible tool upgrade in-place. Returns True if anything mutated."""
     t0 = time.monotonic()
@@ -279,6 +312,7 @@ def _execute_tool_upgrade(
     cmd = tool.get("planned_command")
     ext = tool.get("extensions")
     is_pi = isinstance(ext, dict)
+    is_brew = tool.get("adapter") in ("homebrew-cask", "homebrew-formula")
     mutated = False
     before_ver = tool["versions"]["before"]
     cand_ver = tool["versions"]["candidate"]
@@ -287,16 +321,20 @@ def _execute_tool_upgrade(
         before_ver is not None and cand_ver is not None and cmp is None and before_ver != cand_ver
     )
 
-    def _run_with_lock(argv: list[str]) -> tuple[int, str, str, bool]:
+    def _run_cmd(
+        argv: list[str],
+        *,
+        env_override: dict[str, str | None] | None = None,
+    ) -> tuple[int, str, str, bool]:
         env = dict(os.environ)
         env.update(internal.get("env_extra") or {})
-        cwd = internal.get("cwd")
-        ld = tool.get("lock_domain")
-        if ld:
-            lock = lock_map.setdefault(ld, threading.Lock())
-            with lock:
-                return run_managed_cmd(argv, timeout=timeout, env=env, cwd=cwd)
-        return run_managed_cmd(argv, timeout=timeout, env=env, cwd=cwd)
+        if env_override:
+            for k, v in env_override.items():
+                if v is None:
+                    env.pop(k, None)
+                else:
+                    env[k] = v
+        return run_managed_cmd(argv, timeout=timeout, env=env, cwd=internal.get("cwd"))
 
     if needs_cli_upgrade:
         if not isinstance(cmd, list) or not cmd:
@@ -314,8 +352,19 @@ def _execute_tool_upgrade(
             if resolved_cmd:
                 exec_argv[0] = resolved_cmd
 
-        rc, out, err, timed_out = _run_with_lock(exec_argv)
-        tail = probes._tail_text((err + "\n" + out).strip(), max_chars=500, max_lines=10)
+        ld = tool.get("lock_domain")
+        seen_brew_seq = 0
+        if ld:
+            lock = lock_map.setdefault(ld, threading.Lock())
+            with lock:
+                if is_brew and brew_state is not None:
+                    seen_brew_seq = int(brew_state.get("update_seq", 0))
+                rc, out, err, timed_out = _run_cmd(exec_argv)
+        else:
+            rc, out, err, timed_out = _run_cmd(exec_argv)
+
+        combined_cli_out = (err + "\n" + out).strip()
+        tail = probes._tail_text(combined_cli_out, max_chars=500, max_lines=10)
         if rc != 0:
             tool["status"] = "失败"
             tool["action"] = "blocked"
@@ -325,29 +374,120 @@ def _execute_tool_upgrade(
                 tool["verify"]["evidence"].append(tail)
             tool["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
             return False
-        mutated = True
         if tail:
             tool["verify"]["evidence"].append(tail)
 
-    # Refresh measured CLI versions (dual-path)
-    if needs_cli_upgrade or is_pi:
-        eff_bin = internal.get("entry_path") or internal.get("resolved_path")
-        if eff_bin:
-            rc_v, out_v, err_v, _ = probes.run_readonly_cmd([eff_bin, "--version"], timeout=min(timeout, 6.0))
-            if rc_v == 0:
-                tool["versions"]["resolved_check"] = probes.extract_version((out_v or err_v).strip())
-                tool["versions"]["final"] = tool["versions"]["resolved_check"]
-        wrap_bin = internal.get("wrapper_entry_path")
-        if wrap_bin:
-            rc_w, out_w, err_w, _ = probes.run_readonly_cmd([wrap_bin, "--version"], timeout=min(timeout, 6.0))
-            if rc_w == 0:
-                tool["versions"]["launch_check"] = probes.extract_version((out_w or err_w).strip())
-        else:
-            tool["versions"]["launch_check"] = tool["versions"]["resolved_check"]
-        if tool["versions"]["resolved_check"] and tool["versions"]["launch_check"]:
-            tool["versions"]["consistent"] = (
-                tool["versions"]["resolved_check"] == tool["versions"]["launch_check"]
+        # Fresh dual-path version check (never keep stale pre-upgrade values)
+        res_ver, launch_ver, consistent = _measure_dual_version(internal, timeout)
+
+        # Lazy Homebrew index refresh: if `brew upgrade` exited 0 under HOMEBREW_NO_AUTO_UPDATE=1
+        # but the local index was stale (version still below candidate), run `brew update` once per
+        # batch under the shared homebrew lock and retry the upgrade.
+        if is_brew and brew_state is not None and not _version_reached(res_ver, cand_ver):
+            brew_lock = lock_map.setdefault(ld or "homebrew", threading.Lock())
+            retried = False
+            with brew_lock:
+                if int(brew_state.get("update_seq", 0)) == 0 and brew_state.get("update_error") is None:
+                    rc_u, out_u, err_u, to_u = _run_cmd(
+                        [exec_argv[0], "update"],
+                        env_override={"HOMEBREW_NO_AUTO_UPDATE": None},
+                    )
+                    if rc_u == 0:
+                        brew_state["update_seq"] = 1
+                    else:
+                        u_reason = f"brew update timed out after {timeout}s" if to_u else f"brew update exited {rc_u}"
+                        brew_state["update_error"] = u_reason
+                        u_tail = probes._tail_text((err_u + "\n" + out_u).strip(), max_chars=500, max_lines=10)
+                        if u_tail:
+                            tool["verify"]["evidence"].append(u_tail)
+                if brew_state.get("update_error"):
+                    tool["reasons"] = probes._dedupe(tool["reasons"] + [str(brew_state["update_error"])])
+                elif int(brew_state.get("update_seq", 0)) > seen_brew_seq:
+                    retried = True
+                    rc2, out2, err2, to2 = _run_cmd(exec_argv)
+                    combined_cli_out = (err2 + "\n" + out2).strip()
+                    tail2 = probes._tail_text(combined_cli_out, max_chars=500, max_lines=10)
+                    tool["verify"]["evidence"].append("refreshed Homebrew index via brew update and retried")
+                    if rc2 != 0:
+                        tool["status"] = "失败"
+                        tool["action"] = "blocked"
+                        reason2 = (
+                            f"retry command timed out after {timeout}s" if to2 else f"retry command exited {rc2}"
+                        )
+                        tool["reasons"].append(reason2)
+                        if tail2:
+                            tool["verify"]["evidence"].append(tail2)
+                        tool["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+                        return False
+                    if tail2:
+                        tool["verify"]["evidence"].append(tail2)
+            if retried:
+                res_ver, launch_ver, consistent = _measure_dual_version(internal, timeout)
+
+        tool["versions"]["resolved_check"] = res_ver
+        tool["versions"]["launch_check"] = launch_ver
+        tool["versions"]["final"] = res_ver
+        tool["versions"]["consistent"] = consistent
+
+        cli_changed = bool(res_ver and (before_ver is None or res_ver != before_ver))
+        if not res_ver or not launch_ver or not consistent:
+            mutated = cli_changed
+            tool["status"] = "失败"
+            tool["action"] = "verify-failed"
+            if not res_ver or not launch_ver:
+                tool["reasons"].append("post-upgrade version check failed")
+            else:
+                tool["reasons"].append(
+                    f"dual-path version mismatch after upgrade: resolved ({res_ver}) != launch ({launch_ver})"
+                )
+            tool["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+            return mutated
+
+        if not _version_reached(res_ver, cand_ver):
+            mutated = cli_changed
+            cmp_before = probes.compare_semver(before_ver, res_ver) if before_ver else None
+            is_downgrade = cmp_before is not None and cmp_before < 0
+            is_kimi_rollout_hold = (
+                tool["adapter"] == "kimi-native"
+                and "staged-rollout" in tool.get("advisories", [])
+                and not is_downgrade
+                and "to update manually, run:" not in combined_cli_out.lower()
             )
+            if is_kimi_rollout_hold:
+                tool["status"] = "已拦截"
+                tool["action"] = "blocked"
+                tool["gates"] = probes._dedupe(tool["gates"] + ["staged-rollout"])
+                tool["reasons"].append(
+                    f"staged rollout kept version at {res_ver} (manifest reports {cand_ver})"
+                )
+            else:
+                tool["status"] = "失败"
+                tool["action"] = "verify-failed"
+                if res_ver == before_ver:
+                    tool["reasons"].append(
+                        f"post-upgrade version unchanged ({res_ver}; expected {cand_ver})"
+                    )
+                elif is_downgrade:
+                    tool["reasons"].append(
+                        f"unexpected downgrade after upgrade ({before_ver} -> {res_ver}; expected {cand_ver})"
+                    )
+                else:
+                    tool["reasons"].append(
+                        f"post-upgrade version {res_ver} did not reach candidate {cand_ver}"
+                    )
+            tool["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
+            return mutated
+
+        mutated = True
+    elif is_pi:
+        res_ver, launch_ver, consistent = _measure_dual_version(internal, timeout)
+        if res_ver:
+            tool["versions"]["resolved_check"] = res_ver
+            tool["versions"]["final"] = res_ver
+        if launch_ver:
+            tool["versions"]["launch_check"] = launch_ver
+        if res_ver and launch_ver:
+            tool["versions"]["consistent"] = consistent
 
     # Pi user extensions handled sequentially inside Pi's own worker
     if is_pi:
@@ -804,6 +944,7 @@ def execute(
             break
 
     lock_map: dict[str, threading.Lock] = {}
+    brew_state: dict[str, Any] = {"update_seq": 0, "update_error": None}
     mutated_keys: set[str] = set()
     mutated_tools: list[dict[str, Any]] = []
 
@@ -818,6 +959,7 @@ def execute(
                     lock_map=lock_map,
                     grok_baseline=grok_baseline,
                     search_path=eff_path,
+                    brew_state=brew_state,
                 ): t
                 for t in eligible_non_self
             }
@@ -836,6 +978,7 @@ def execute(
             lock_map=lock_map,
             grok_baseline=grok_baseline,
             search_path=eff_path,
+            brew_state=brew_state,
         ):
             mutated_keys.add(t["key"])
             mutated_tools.append(t)

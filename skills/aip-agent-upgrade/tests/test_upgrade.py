@@ -565,10 +565,11 @@ class MockHttpAndUpgradeFlowTests(unittest.TestCase):
         self.assertEqual(g["network"]["estimated_bytes"], 987654)
         self.assertTrue(any("agent->" in ev for ev in g["verify"]["evidence"]))
 
-        # Kimi staged rollout advisory
+        # Kimi staged rollout advisory & non-interactive --yes flag
         k = by_k["k"]
         self.assertEqual(k["versions"]["candidate"], "2.11.0")
         self.assertIn("staged-rollout", k["advisories"])
+        self.assertIn("--yes", k["planned_command"])
 
         # Agy no-redirect 302
         a = by_k["a"]
@@ -856,12 +857,15 @@ fi
         fake_brew = make_exec(
             self.bin_brew / "brew",
             f"""#!/usr/bin/env python3
+from pathlib import Path
 import sys, time
 if sys.argv[1] == "upgrade":
     tok = sys.argv[-1]
     with open({str(intervals_file)!r}, "a") as fh:
         fh.write(f"START {{tok}} {{time.monotonic():.4f}}\\n")
     time.sleep(0.25)
+    target = Path({str(self.caskroom)!r}) / tok / "0.179.0" / "bin" / tok
+    target.write_text("#!/usr/bin/env sh\\necho 0.180.0\\n", encoding="utf-8")
     with open({str(intervals_file)!r}, "a") as fh:
         fh.write(f"END {{tok}} {{time.monotonic():.4f}}\\n")
     sys.exit(0)
@@ -893,8 +897,14 @@ sys.exit(1)
         by_k = {t["key"]: t for t in payload["tools"]}
         self.assertIn("plan-drift", by_k["a"]["gates"])
         self.assertEqual(by_k["b"]["status"], "已升级")
+        self.assertEqual(by_k["b"]["versions"]["final"], "0.180.0")
 
         # 2. Both run concurrently -> lock_domain serializes them (zero overlap!)
+        # Reset cask-b back to 0.179.0 so both casks require upgrading in this batch.
+        (self.caskroom / "cask-b" / "0.179.0" / "bin" / "cask-b").write_text(
+            "#!/usr/bin/env sh\necho 0.179.0\n",
+            encoding="utf-8",
+        )
         intervals_file.unlink(missing_ok=True)
         rc2, payload2, _ = upgrade.execute(
             ["apply", "--smoke", "none", "--json"],
@@ -1010,6 +1020,274 @@ sys.exit(1)
         self.assertEqual(rec["action"], "self-upgrade-last")
         self.assertEqual(rec["status"], "已拦截")
         self.assertIn("self-ancestor", rec["gates"])
+
+    def test_homebrew_stale_index_triggers_single_brew_update_and_retry(self) -> None:
+        state_file = self.root / "brew-updated"
+        log_file = self.root / "brew-calls.log"
+        make_exec(
+            self.bin_brew / "brew",
+            f"""#!/usr/bin/env python3
+from pathlib import Path
+import os, sys
+log = Path({str(log_file)!r})
+state = Path({str(state_file)!r})
+cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+with log.open("a", encoding="utf-8") as fh:
+    fh.write(f"{{cmd}} {{' '.join(sys.argv[2:])}} NO_AUTO={{os.environ.get('HOMEBREW_NO_AUTO_UPDATE', '')}}\\n")
+if cmd == "update":
+    if os.environ.get("HOMEBREW_NO_AUTO_UPDATE"):
+        sys.stderr.write("HOMEBREW_NO_AUTO_UPDATE should be unset during brew update\\n")
+        sys.exit(2)
+    state.write_text("1", encoding="utf-8")
+    print("Updated Homebrew")
+    sys.exit(0)
+if cmd == "upgrade":
+    tok = sys.argv[-1]
+    if not state.exists():
+        print(f"Warning: Not upgrading {{tok}}, the latest version is already installed")
+        sys.exit(0)
+    target = Path({str(self.caskroom)!r}) / tok / "0.179.0" / "bin" / tok
+    target.write_text("#!/usr/bin/env sh\\necho 0.180.0\\n", encoding="utf-8")
+    print(f"Upgraded {{tok}} to 0.180.0")
+    sys.exit(0)
+sys.exit(1)
+""",
+        )
+        for tok in ("cask-a", "cask-b"):
+            b = make_exec(self.caskroom / tok / "0.179.0" / "bin" / tok, "#!/usr/bin/env sh\necho 0.179.0\n")
+            os.symlink(b, self.bin_brew / tok)
+
+        help_file = self.root / "help-brew-stale.txt"
+        help_file.write_text("Tools:\n  a  CaskA  (cask-a)\n  b  CaskB  (cask-b)\n", encoding="utf-8")
+
+        rc, payload, _ = upgrade.execute(
+            ["apply", "--smoke", "none", "--json"],
+            help_text_path=str(help_file),
+            search_path=self.search_path,
+            home=str(self.home),
+            brew_caskroom=str(self.caskroom),
+            repo_root=str(self.fake_repo),
+            no_git=True,
+            no_process_scan=True,
+            endpoints=self.endpoints,
+        )
+        self.assertEqual(rc, 0)
+        assert payload is not None
+        by_k = {t["key"]: t for t in payload["tools"]}
+        self.assertEqual(by_k["a"]["status"], "已升级")
+        self.assertEqual(by_k["a"]["versions"]["final"], "0.180.0")
+        self.assertEqual(by_k["b"]["status"], "已升级")
+        self.assertEqual(by_k["b"]["versions"]["final"], "0.180.0")
+
+        calls = log_file.read_text(encoding="utf-8").splitlines()
+        update_calls = [line for line in calls if line.startswith("update ")]
+        self.assertEqual(len(update_calls), 1)
+        self.assertTrue(
+            any(
+                "refreshed Homebrew index via brew update and retried" in ev
+                for t in payload["tools"]
+                for ev in t["verify"]["evidence"]
+            )
+        )
+
+    def test_post_upgrade_unchanged_version_fails_and_keeps_sessions_unstale(self) -> None:
+        make_exec(
+            self.bin_brew / "brew",
+            """#!/usr/bin/env sh
+if [ "$1" = "update" ]; then
+  echo "Already up-to-date."
+  exit 0
+fi
+if [ "$1" = "upgrade" ]; then
+  echo "Warning: Not upgrading codex, the latest version is already installed"
+  exit 0
+fi
+exit 1
+""",
+        )
+        b = make_exec(self.caskroom / "codex" / "0.179.0" / "bin" / "codex", "#!/usr/bin/env sh\necho 0.179.0\n")
+        os.symlink(b, self.bin_brew / "codex")
+        help_file = self.root / "help-codex-noop.txt"
+        help_file.write_text("Tools:\n  x  Codex  (codex)\n", encoding="utf-8")
+
+        fake_ps = [(4242, 1, f"{self.bin_brew / 'codex'} --resume")]
+        with mock.patch.object(inventory, "collect_process_table", return_value=fake_ps):
+            rc, payload, _ = upgrade.execute(
+                ["apply", "--smoke", "none", "--json"],
+                help_text_path=str(help_file),
+                search_path=self.search_path,
+                home=str(self.home),
+                brew_caskroom=str(self.caskroom),
+                repo_root=str(self.fake_repo),
+                no_git=True,
+                no_process_scan=False,
+                endpoints=self.endpoints,
+            )
+        self.assertEqual(rc, 1)
+        assert payload is not None
+        x = payload["tools"][0]
+        self.assertEqual(x["status"], "失败")
+        self.assertEqual(x["action"], "verify-failed")
+        self.assertEqual(x["versions"]["final"], "0.179.0")
+        self.assertTrue(any("unchanged" in r for r in x["reasons"]))
+        self.assertEqual(len(payload["open_sessions"]), 1)
+        self.assertFalse(payload["open_sessions"][0]["stale"])
+
+    def test_kimi_upgrade_passes_yes_and_handles_success_rollout_and_manual_noop(self) -> None:
+        kimi_ver = self.root / "kimi-ver"
+        kimi_mode = self.root / "kimi-mode"
+        kimi_args_log = self.root / "kimi-args.log"
+        kimi_ver.write_text("2.10.1", encoding="utf-8")
+        kimi_mode.write_text("upgrade", encoding="utf-8")
+        make_exec(
+            self.bin_local / "kimi",
+            f"""#!/usr/bin/env sh
+if [ "$1" = "--version" ]; then
+  cat {kimi_ver}
+  exit 0
+fi
+if [ "$1" = "upgrade" ]; then
+  echo "$@" >> {kimi_args_log}
+  MODE="$(cat {kimi_mode})"
+  if [ "$2" != "--yes" ]; then
+    echo "A newer version of @moonshot-ai/kimi-code is available (2.10.1 -> 2.11.0)."
+    echo "To update manually, run: curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash"
+    exit 0
+  fi
+  if [ "$MODE" = "upgrade" ]; then
+    printf "2.11.0\\n" > {kimi_ver}
+    echo "Updated @moonshot-ai/kimi-code to 2.11.0."
+    exit 0
+  fi
+  if [ "$MODE" = "rollout-hold" ]; then
+    echo "Kimi Code is already up to date (v2.10.1)."
+    exit 0
+  fi
+  if [ "$MODE" = "manual-noop" ]; then
+    echo "A newer version of @moonshot-ai/kimi-code is available (2.10.1 -> 2.11.0)."
+    echo "To update manually, run: curl -fsSL https://code.kimi.com/kimi-code/install.sh | bash"
+    exit 0
+  fi
+fi
+exit 1
+""",
+        )
+        help_file = self.root / "help-kimi-apply.txt"
+        help_file.write_text("Tools:\n  k  Kimi Code  (kimi)\n", encoding="utf-8")
+
+        # 1. Normal upgrade succeeds with --yes
+        rc1, p1, _ = upgrade.execute(
+            ["apply", "--smoke", "none", "--json"],
+            help_text_path=str(help_file),
+            search_path=self.search_path,
+            home=str(self.home),
+            brew_caskroom=str(self.caskroom),
+            repo_root=str(self.fake_repo),
+            no_git=True,
+            no_process_scan=True,
+            endpoints=self.endpoints,
+        )
+        self.assertEqual(rc1, 0)
+        assert p1 is not None
+        self.assertEqual(p1["tools"][0]["status"], "已升级")
+        self.assertEqual(p1["tools"][0]["versions"]["final"], "2.11.0")
+        self.assertIn("upgrade --yes", kimi_args_log.read_text(encoding="utf-8"))
+
+        # 2. Rollout hold keeps version at 2.10.1 -> exit 3, gated staged-rollout (never 已升级)
+        kimi_ver.write_text("2.10.1", encoding="utf-8")
+        kimi_mode.write_text("rollout-hold", encoding="utf-8")
+        rc2, p2, _ = upgrade.execute(
+            ["apply", "--smoke", "none", "--json"],
+            help_text_path=str(help_file),
+            search_path=self.search_path,
+            home=str(self.home),
+            brew_caskroom=str(self.caskroom),
+            repo_root=str(self.fake_repo),
+            no_git=True,
+            no_process_scan=True,
+            endpoints=self.endpoints,
+        )
+        self.assertEqual(rc2, 3)
+        assert p2 is not None
+        self.assertEqual(p2["tools"][0]["status"], "已拦截")
+        self.assertIn("staged-rollout", p2["tools"][0]["gates"])
+        self.assertEqual(p2["tools"][0]["versions"]["final"], "2.10.1")
+
+        # 3. Manual-only hint without installing -> exit 1, 失败
+        kimi_ver.write_text("2.10.1", encoding="utf-8")
+        kimi_mode.write_text("manual-noop", encoding="utf-8")
+        rc3, p3, _ = upgrade.execute(
+            ["apply", "--smoke", "none", "--json"],
+            help_text_path=str(help_file),
+            search_path=self.search_path,
+            home=str(self.home),
+            brew_caskroom=str(self.caskroom),
+            repo_root=str(self.fake_repo),
+            no_git=True,
+            no_process_scan=True,
+            endpoints=self.endpoints,
+        )
+        self.assertEqual(rc3, 1)
+        assert p3 is not None
+        self.assertEqual(p3["tools"][0]["status"], "失败")
+        self.assertEqual(p3["tools"][0]["action"], "verify-failed")
+
+    def test_post_upgrade_dual_path_mismatch_fails_verification(self) -> None:
+        # Realistic wrapper-manual + default_target topology (mirrors claude-window -> claude)
+        (self.fake_repo / "cmd" / "pane.zsh").write_text(
+            "Tools:\n  c  Claude Code  (${AIPANE_CLAUDE_LAUNCH_CMD})\n",
+            encoding="utf-8",
+        )
+        (self.fake_repo / "lib" / "core.zsh").write_text(
+            'typeset -g AIPANE_CLAUDE_LAUNCH_CMD="${AIPANE_CLAUDE_LAUNCH_CMD:-claude}"\n',
+            encoding="utf-8",
+        )
+        ver_file = self.root / "claude-real-ver"
+        ver_file.write_text("2.1.352", encoding="utf-8")
+        native_claude = make_exec(
+            self.home / ".local" / "share" / "claude" / "versions" / "2.1.352",
+            f"""#!/usr/bin/env sh
+if [ "$1" = "--version" ]; then
+  echo "$(cat {ver_file}) (Claude Code)"
+  exit 0
+fi
+if [ "$1" = "update" ]; then
+  printf "2.1.353\\n" > {ver_file}
+  echo "Updated to 2.1.353"
+  exit 0
+fi
+exit 1
+""",
+        )
+        os.symlink(native_claude, self.bin_local / "claude")
+        # Python wrapper keeps reporting stale 2.1.352 even after underlying binary upgrades to 2.1.353
+        make_exec(
+            self.bin_local / "claude-window",
+            "#!/usr/bin/env python3\nimport sys\nif '--version' in sys.argv:\n    print('2.1.352 (Claude Code)')\n",
+        )
+        help_file = self.root / "help-wrap-mismatch.txt"
+        help_file.write_text("Tools:\n  c  Claude Code  (claude-window)\n", encoding="utf-8")
+
+        rc, payload, _ = upgrade.execute(
+            ["apply", "--smoke", "none", "--json"],
+            help_text_path=str(help_file),
+            search_path=self.search_path,
+            home=str(self.home),
+            brew_caskroom=str(self.caskroom),
+            repo_root=str(self.fake_repo),
+            no_git=True,
+            no_process_scan=True,
+            endpoints=self.endpoints,
+        )
+        self.assertEqual(rc, 1)
+        assert payload is not None
+        c = payload["tools"][0]
+        self.assertEqual(c["status"], "失败")
+        self.assertEqual(c["action"], "verify-failed")
+        self.assertFalse(c["versions"]["consistent"])
+        self.assertEqual(c["versions"]["resolved_check"], "2.1.353")
+        self.assertEqual(c["versions"]["launch_check"], "2.1.352")
+        self.assertTrue(any("dual-path version mismatch" in r for r in c["reasons"]))
 
 
 if __name__ == "__main__":
