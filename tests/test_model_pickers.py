@@ -122,6 +122,8 @@ class PickerParityTests(unittest.TestCase):
                 )
                 for page in pages:
                     with self.subTest(width=width, view=view, page=page.border_label):
+                        self.assertEqual(page.ghost, pages[0].ghost)
+                        self.assertLessEqual(ui.cell_width(page.ghost), 27)
                         row = next(r for r in page.rows if "alpha" in r.search_text and "xhigh" in r.search_text)
                         for token in ("xh", "xhigh", "128K", "图片", "image", "16K", "lab"):
                             self.assertIn(token, row.search_text.split())

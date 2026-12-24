@@ -192,7 +192,7 @@ def picker_page(items: Sequence[mc.ModelCandidate], *, env: Mapping[str, str], c
         border_label=EXPANDED_LABEL if expanded else MODEL_LABEL,
         subtitle="只选择本次模型 · 档位仅供筛选，启动后用 /model 调整",
         subtitle_narrow="只选模型 · /model 调档",
-        ghost="名称、来源或可用档位，如 kimi xh", preview_lines=5,
+        ghost=ui.MODEL_SEARCH_HINT, preview_lines=5,
         match_effort_words=True,
     )
 

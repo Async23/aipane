@@ -39,7 +39,7 @@ row. Neither action changes the native account or `defaultModel`.
 
 Press `Ctrl+R` to reload the local catalog and billing labels while keeping
 the current search. Press `Ctrl+T` to see available effort levels. A search
-such as `kimi xh` also opens this view and finds models that declare `xhigh`.
+such as `qwen xh` also opens this view and finds models that declare `xhigh`.
 The preview shows the configured effort, context options, output limit,
 input types and global compaction threshold when available. Search for
 `image` to find models that declare image input. Press `Esc` to clear the

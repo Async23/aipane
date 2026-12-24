@@ -57,7 +57,7 @@ SOURCE_LABELS: dict[str, str] = {
 
 BORDER_LABEL_MODEL = " Claude Code · 选择模型 "
 BORDER_LABEL_FLAT = " Claude Code · 全部档位 "
-GHOST_TEXT = "模型名，或模型名加档位"
+GHOST_TEXT = tui_picker.MODEL_SEARCH_HINT
 
 EMPTY_HINT_WIDE = "↑/↓ 选 · ←/→ 调档 · Ctrl+O 压缩 · Ctrl+T 展开 · Ctrl+R 刷新 · Enter"
 EMPTY_HINT_NARROW = "←/→ 调档 · Ctrl+O 压缩 · Enter · Esc"

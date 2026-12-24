@@ -39,6 +39,7 @@ ROW_CHROME_WIDTH = 8
 # FZF_COLUMNS excludes both padded border edges and --padding=0,1.
 FZF_FRAME_WIDTH = 6
 SEARCH_PAD_WIDTH = 320
+MODEL_SEARCH_HINT = "模型名、来源、档位可组合"
 
 DEFAULT_EFFORT_SHORT: dict[str, str] = {
     "minimal": "min",

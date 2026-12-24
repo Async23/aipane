@@ -21,6 +21,7 @@ import compaction_sync
 from tui_picker import (
     DynamicBindings,
     EFFORT_SEARCH_TERMS,
+    MODEL_SEARCH_HINT,
     PickerPage,
     PickerRow,
     PickerServer,
@@ -1555,7 +1556,7 @@ def build_picker_page(
         border_label=border_label,
         subtitle=subtitle_wide,
         subtitle_narrow=subtitle_narrow,
-        ghost="名称或档位，如 grok xh",
+        ghost=MODEL_SEARCH_HINT,
         preview_lines=4,
         match_effort_words=True,
     )
