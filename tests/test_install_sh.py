@@ -15,6 +15,8 @@ INSTALL_SH = REPO_ROOT / "install.sh"
 DOCTOR_BIN = REPO_ROOT / "bin" / "aipane-doctor"
 
 EXPECTED_LINKS = (
+    "aipane-models",
+    "aipane-mcode-launch",
     "aipane-doctor",
     "aipane-sessions",
     "aipane-cleanup",

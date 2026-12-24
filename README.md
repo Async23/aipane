@@ -132,8 +132,14 @@ Keep `-c check_for_update_on_startup=false` on Codex when customizing its launch
 [Codex activity reporting](docs/tmux-window-wrap.md#codex-launcher-and-activity).
 For optional pre-launch model pickers, see
 [Claude Code model picker](docs/claude-model-picker.md),
-[Antigravity CLI](docs/antigravity-integration.md), and
-[Pi model & thinking picker](docs/pi-model-picker.md).
+[Antigravity CLI](docs/antigravity-integration.md),
+[Pi model & thinking picker](docs/pi-model-picker.md), and
+[MiniMax Code](docs/mcode-integration.md#pre-launch-model-picker).
+
+`aipane-models` can share a local model inventory across Claude Code, Pi and MiniMax Code.
+[Set up the inventory and `ai all` routes](docs/model-inventory.md) to include MiniMax custom providers,
+Codex profiles and declared dsh-TUI plugin models. Use `aipane-models sync --dry-run` to preview file changes.
+
 MiniMax Code's TUI has no CLI permission flag and defaults to `auto`; for unattended parity, set `permissionMode: bypassPermissions` in `~/.minimax/config.yaml` (see [MiniMax Code integration](docs/mcode-integration.md)).
 
 ## `ai` Launcher

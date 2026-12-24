@@ -26,7 +26,7 @@ import model_catalog as mc
 
 DEFAULT_DAYS = 30
 DEFAULT_PER_AGENT_LIMIT = 80
-_CACHE_VERSION = 1
+_CACHE_VERSION = 2
 _CACHE_MAX_ENTRIES = 2500
 _TAIL_BYTES = 131_072
 _HEAD_BYTES = 65_536
@@ -138,12 +138,29 @@ def _discover_codex_recent(
 
 def _parse_codex_fast(path: Path) -> tuple[str, str]:
     """Scan a Codex rollout JSONL in reverse, stopping at the first model line."""
+    route = ""
+    try:
+        with path.open("rb") as stream:
+            # The first event embeds instructions and may exceed the normal
+            # head budget. Avoid reading any subsequent prompt into memory.
+            first = stream.readline(1_048_576)
+    except OSError:
+        return "", ""
+    if b'"session_meta"' in first:
+        try:
+            meta = json.loads(first)
+        except ValueError:
+            meta = {}
+        if isinstance(meta, dict) and meta.get("type") == "session_meta":
+            payload = meta.get("payload")
+            if isinstance(payload, dict):
+                route = str(payload.get("model_provider") or "")
     for line in aid._iter_lines_reverse(path):  # type: ignore[attr-defined]
         if "thread_settings_applied" not in line and '"turn_context"' not in line:
             continue
         mid = _codex_model_from_line(line)
         if mid:
-            return "", mid
+            return ("" if route == "openai" else route), mid
     return "", ""
 
 
@@ -255,12 +272,12 @@ def _parse_session_model(
         mid, _, _ = aid._parse_kimi_wire(path)  # type: ignore[attr-defined]
         return "", mid
     if tool == "d":
-        mid, _, _ = aid._parse_dsh_session_zstd(path)  # type: ignore[attr-defined]
-        return "", mid
+        mid, route, _ = aid._parse_dsh_session_zstd(path, include_provider=True)  # type: ignore[attr-defined]
+        return route, mid
     if tool == "a":
         return _parse_agy_fast(sid, path, home, env)
     if tool == "m":
-        mid, _, _, _ = aid.extract_mcode_identity(db_path=mcode_db, session_id=sid)
+        mid, _, _, _ = aid.extract_mcode_identity(db_path=mcode_db, session_id=sid, prefer_usage=True)
         return "", mid
     return "", ""
 
@@ -271,6 +288,12 @@ def _stat_target(tool: str, sid: str, path: Path, home: Path, env: Mapping[str, 
         if summary.is_file():
             return summary
     if tool == "m" and mcode_db.is_file():
+        wal = Path(str(mcode_db) + "-wal")
+        try:
+            if wal.stat().st_size:
+                return wal
+        except OSError:
+            pass
         return mcode_db
     return path
 
@@ -313,6 +336,10 @@ def _match_candidate(
     for c in cands:
         if c.model_id.lower() == raw_low and _route_matches(c):
             return c
+    # For a known foreign route, never charge a namesake on another
+    # provider for this session, even if an old model has been removed.
+    if tool in ("x", "d", "m") and norm_route:
+        return next((c for c in cands if c.canonical_id == canon and _route_matches(c)), None)
     # 2. Exact model_id (any route, default route preferred)
     exact_any = [c for c in cands if c.model_id.lower() == raw_low]
     if exact_any:

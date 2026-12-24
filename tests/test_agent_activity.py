@@ -806,7 +806,7 @@ class AgentActivityTests(unittest.TestCase):
         pane = PaneActivity(
             pane_id="%12",
             current_command="codex",
-            pane_tty="/dev/ttys031",
+            pane_tty="/dev/aipane-test-legacy",  # Never resolve a real foreground Codex.
             socket_path="/private/tmp/tmux/default",
             server_pid="30402",
             marker="codex",
@@ -1032,7 +1032,7 @@ class AgentActivityTests(unittest.TestCase):
             pane = PaneActivity(
                 pane_id="%12",
                 current_command="codex",
-                pane_tty="/dev/ttys031",
+                pane_tty="/dev/aipane-test-legacy",  # Never resolve a real foreground Codex.
                 socket_path="/private/tmp/tmux/default",
                 server_pid="30402",
                 marker="codex",

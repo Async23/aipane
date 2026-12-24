@@ -440,7 +440,7 @@ def _stat_signature(path: Path) -> tuple[bool, int, int, int]:
 
 
 @contextmanager
-def _proper_lock_dirs(target_paths: list[Path]) -> Iterator[None]:
+def _proper_lock_dirs(target_paths: list[Path], *, remove_legacy_files: bool = True) -> Iterator[None]:
     """Acquire proper-lockfile compatible `<path>.lock` directory locks in sorted order."""
     lock_dirs: list[Path] = []
     seen: set[str] = set()
@@ -472,6 +472,8 @@ def _proper_lock_dirs(target_paths: list[Path]) -> Iterator[None]:
                 except FileExistsError:
                     # Clean up legacy regular-file `.lock` artifacts (proper-lockfile only uses directories).
                     if lock_dir.is_file() or lock_dir.is_symlink():
+                        if not remove_legacy_files:
+                            raise CompactionSyncError(f"已有外部配置锁，未改动 {lock_dir}") from None
                         try:
                             lock_dir.unlink()
                             continue
@@ -491,7 +493,7 @@ def _proper_lock_dirs(target_paths: list[Path]) -> Iterator[None]:
                 pass
 
 
-def _stage_json_file(target: Path, payload: Mapping[str, Any], *, default_mode: int = 0o600) -> Path:
+def _stage_json_file(target: Path, payload: Mapping[str, Any] | str, *, default_mode: int = 0o600) -> Path:
     """Create and fsync a staged temp file alongside target without modifying target yet."""
     real_target = _resolve_write_target(target)
     real_target.parent.mkdir(parents=True, exist_ok=True)
@@ -503,7 +505,8 @@ def _stage_json_file(target: Path, payload: Mapping[str, Any], *, default_mode: 
     except OSError as err:
         raise CompactionSyncError(f"无法读取目标文件权限 {real_target}：{err}") from err
 
-    serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    # Also accept pre-rendered YAML for the all-or-nothing model sync.
+    serialized = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     fd = -1
     temp_path: Path | None = None
     try:
@@ -535,7 +538,7 @@ def _stage_json_file(target: Path, payload: Mapping[str, Any], *, default_mode: 
 
 
 def _commit_staged_writes(
-    staged_items: list[tuple[Path, Mapping[str, Any], int, tuple[bool, int, int, int]]],
+    staged_items: list[tuple[Path, Mapping[str, Any] | str, int, tuple[bool, int, int, int]]],
 ) -> None:
     """Two-phase commit: verify stat unchanged, stage all files, replace all, rollback on failure."""
     if not staged_items:
@@ -556,6 +559,10 @@ def _commit_staged_writes(
             tmp = _stage_json_file(real_target, payload, default_mode=default_mode)
             temp_files.append(tmp)
             plan.append((real_target, tmp, orig_bytes, orig_mode))
+
+        for (target, _, _, expected_sig), (real, _, _, _) in zip(staged_items, plan):
+            if _resolve_write_target(target) != real or _stat_signature(real) != expected_sig:
+                raise CompactionSyncError(f"并发写入冲突，配置文件在暂存期间被其他进程修改：{target}")
 
         committed: list[tuple[Path, bytes | None, int]] = []
         try:

@@ -25,6 +25,7 @@ import agy_launch
 import agy_sessions
 import cliproxy_efforts
 import pi_launch
+import model_config
 
 
 TOOL_ORDER: tuple[str, ...] = ("c", "x", "d", "g", "p", "k", "a", "m")
@@ -872,6 +873,51 @@ def _load_agy(
     return candidates, warnings
 
 
+def codex_routes(
+    env: Mapping[str, str], home: Path,
+) -> dict[str, tuple[str, tuple[str, ...], dict]]:
+    """Resolve v2 profile files, legacy profiles, and standalone providers.
+
+    A provider name alone makes manual routing possible, but does not establish
+    that it serves every model cached for the default OpenAI account.
+    """
+    root = _expand_home(env.get("CODEX_HOME") or "~/.codex", home)
+    cfg = _read_toml_dict(root / "config.toml")
+    providers = cfg.get("model_providers") or {}
+    profiles = dict(cfg.get("profiles") or {})
+    for path in sorted(root.glob("*.config.toml")):
+        profiles[path.name.removesuffix(".config.toml")] = _read_toml_dict(path)
+    routes: dict[str, tuple[str, tuple[str, ...], dict]] = {}
+    for provider, data in providers.items():
+        if model_config.safe_id(provider) and isinstance(data, dict):
+            routes[provider] = (provider, ("-c", f"model_provider={json.dumps(provider)}"), data)
+    try:
+        overrides = model_config.read_registry(env, home).get("codex_profiles", {})
+    except (OSError, ValueError):
+        overrides = {}
+    if not isinstance(overrides, dict):
+        overrides = {}
+    for name, data in profiles.items():
+        if not isinstance(data, dict) or not model_config.safe_id(name) or "/" in name:
+            continue
+        provider = _clean_str(data.get("model_provider"))
+        if not model_config.safe_id(provider):
+            continue
+        if provider not in providers and provider not in (data.get("model_providers") or {}) and provider != "openai":
+            continue
+        args = ("--profile", name)
+        override = overrides.get(name) or {}
+        if not isinstance(override, dict) or override.get("provider", provider) != provider:
+            override = {}
+        if model_config.safe_id(override.get("model")):
+            data = {**data, "model": override["model"]}
+        if model_config.safe_id(effort := override.get("effort")):
+            data = {**data, "model_reasoning_effort": effort}
+            args += ("-c", f"model_reasoning_effort={json.dumps(effort)}")
+        routes[name] = (provider, args, data)
+    return routes
+
+
 def _load_codex(
     env: Mapping[str, str],
     home: Path,
@@ -957,6 +1003,31 @@ def _load_codex(
                 ),
             )
 
+    for route, (provider, args, data) in codex_routes(env, home).items():
+        primary = _clean_str(data.get("model"))
+        entries: dict[str, dict] = {primary: {}} if primary else {}
+        local_catalog = _clean_str(data.get("model_catalog_json"))
+        if local_catalog:
+            path = _expand_home(local_catalog, home)
+            entries_raw = _read_json_dict(path if path.is_absolute() else cfg_dir / path).get("models")
+            for entry in entries_raw if isinstance(entries_raw, list) else []:
+                if isinstance(entry, dict):
+                    entries[_clean_str(entry.get("slug") or entry.get("id"))] = entry
+        for mid, item in entries.items():
+            hidden = item.get("visibility") == "hide" or item.get("hidden") is True
+            if not model_config.safe_id(mid) or (hidden and not include_hidden):
+                continue
+            candidates.append(ModelCandidate(
+                key=f"x:{route}:{mid}", tool="x", tool_name=TOOL_NAMES["x"],
+                harness=TOOL_HARNESS["x"], model_id=mid,
+                canonical_id=canonicalize_model_id(mid, provider=provider),
+                display_name=_clean_str(item.get("display_name")) or mid,
+                route=route, route_label=route, provider=provider,
+                context_window=_safe_int(item.get("context_window") or data.get("model_context_window")),
+                default_effort=_clean_str(data.get("model_reasoning_effort") or item.get("default_reasoning_level")),
+                launch_args=(*args, "--model", mid), is_default_route=False,
+                hidden=hidden, search_extra=f"{provider} {route} {mid}",
+            ))
     return candidates, []
 
 
@@ -1230,17 +1301,88 @@ def _strip_yaml_scalar(raw: str) -> str:
 
 
 def _resolve_mcode_config_path(env: Mapping[str, str], home: Path) -> Path:
-    for key in ("MCODE_CONFIG_DIR", "MINIMAX_DATA_DIR", "MAVIS_DATA_DIR"):
-        custom = (env.get(key) or "").strip()
-        if custom:
-            base = _expand_home(custom, home)
-            if base.suffix.lower() in (".yaml", ".yml") and base.is_file():
-                return base
-            return base / "config.yaml"
-    return home / ".minimax" / "config.yaml"
+    return model_config.mcode_path(env, home)
 
 
 def _load_mcode(
+    env: Mapping[str, str],
+    home: Path,
+    *,
+    include_hidden: bool = False,
+) -> tuple[list[ModelCandidate], list[str]]:
+    """Keep full MCode model keys, including the namespace and any nested slashes."""
+    path = _resolve_mcode_config_path(env, home)
+    try:
+        cfg = model_config.mcode_config(path.read_text(encoding="utf-8"), path)
+    except FileNotFoundError:
+        return [], []
+    except ImportError:
+        items, _ = _load_mcode_legacy(env, home)
+        return items, ["未安装 PyYAML，MiniMax Code 仅扫描基础目录"]
+    default = _clean_str(cfg.get("defaultModel"))
+    default_effort = _clean_str((cfg.get("defaultModelThinking") or {}).get("effort"))
+    default_ctx = _safe_int(cfg.get("defaultModelContextWindow"))
+    candidates: list[ModelCandidate] = []
+    seen: set[str] = set()
+    for section, prefix in (("provider", ""), ("custom_provider", "custom_provider:")):
+        providers = cfg.get(section) or {}
+        for name, prov in providers.items():
+            if not isinstance(prov, dict) or not model_config.safe_id(name):
+                continue
+            provider = prefix + name
+            models = prov.get("models") or {}
+            if not isinstance(models, dict):
+                continue
+            order = prov.get("model_order")
+            ids = list(order) if isinstance(order, list) else []
+            for mid in [*ids, *models]:
+                if not model_config.safe_id(mid) or mid not in models:
+                    continue
+                info = models[mid] or {}
+                if not isinstance(info, dict):
+                    continue
+                full_id = f"{provider}/{mid}"
+                if full_id in seen:
+                    continue
+                seen.add(full_id)
+                hidden = prov.get("enabled") is False or info.get("enabled") is False
+                if hidden and not include_hidden:
+                    continue
+                thinking = info.get("thinking") or {}
+                efforts = tuple(x for x in thinking.get("effortOptions", []) if isinstance(x, str))
+                eff = _clean_str(thinking.get("defaultEffort"))
+                is_default = default == full_id or (not prefix and default == mid)
+                ctx = _safe_int((info.get("limit") or {}).get("context"))
+                if is_default:
+                    ctx = max(default_ctx, ctx)
+                    eff = default_effort or eff
+                label = _clean_str(prov.get("name")) or name
+                if prefix:
+                    sub_label, _ = _route_label_from_model_prefix(mid)
+                    if sub_label:
+                        label = f"{sub_label} · {label}"
+                title = _clean_str(info.get("name"))
+                candidates.append(ModelCandidate(
+                    key=f"m:{provider}:{full_id}", tool="m", tool_name=TOOL_NAMES["m"],
+                    harness=TOOL_HARNESS["m"], model_id=full_id,
+                    canonical_id=canonicalize_model_id(mid, provider=name),
+                    display_name=title if title and (prefix or len(title) >= len(mid)) else mid,
+                    provider=provider, route=provider, route_label=label, hidden=hidden,
+                    default_effort=eff if eff != "default" else "", supported_efforts=efforts,
+                    context_window=ctx, is_default_route=not prefix, is_tool_default=is_default,
+                    launch_args=("--model", full_id), search_extra=f"{mid} {full_id} {label}",
+                ))
+    if model_config.safe_id(default) and default not in seen and not any(c.is_tool_default for c in candidates):
+        candidates.insert(0, ModelCandidate(
+            key=f"m::{default}", tool="m", tool_name=TOOL_NAMES["m"], harness=TOOL_HARNESS["m"],
+            model_id=default, canonical_id=canonicalize_model_id(default),
+            display_name=default.split("/", 1)[-1], route_label="默认", default_effort=default_effort,
+            context_window=default_ctx, is_tool_default=True, launch_args=("--model", default),
+        ))
+    return candidates, []
+
+
+def _load_mcode_legacy(
     env: Mapping[str, str],
     home: Path,
 ) -> tuple[list[ModelCandidate], list[str]]:
@@ -1491,71 +1633,121 @@ def _load_mcode(
     return candidates, []
 
 
+def _dsh_plugins(entries: object, root: Path, seen: set[int]) -> list[dict]:
+    """Inspect only enabled Cordis nodes and declarative model manifests."""
+    if not isinstance(entries, list) or id(entries) in seen:
+        return []
+    seen.add(id(entries))
+    found: list[dict] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("disabled") or entry.get("enabled") is False:
+            continue
+        for section in ("insert", "children"):
+            found.extend(_dsh_plugins(entry.get(section), root, seen))
+        name = _clean_str(entry.get("name"))
+        plugin = _clean_str(entry.get("id"))
+        cfg = entry.get("config") or {}
+        if isinstance(cfg, dict) and cfg.get("provider") and cfg.get("models"):
+            found.append(cfg)
+        if not name:
+            continue
+        # Restrict sidecar discovery to plugins under the configured DSH home.
+        folders = [root / "plugins" / key for key in (plugin, name) if key and "/" not in key]
+        if Path(name).is_absolute():
+            folders.insert(0, Path(name).parent)
+        for folder in folders:
+            path = (folder / "aipane-models.json").resolve()
+            if not path.is_relative_to(root.resolve()) or not path.is_file():
+                continue
+            data = _read_json_dict(path)
+            found.extend(data.get("providers", [data]))
+            break
+    return found
+
+
 def _load_dsh(
     env: Mapping[str, str],
     home: Path,
+    *,
+    include_hidden: bool = False,
 ) -> tuple[list[ModelCandidate], list[str]]:
-    cfg_raw = (env.get("DSH_HOME") or "").strip()
-    dsh_home = _expand_home(cfg_raw, home) if cfg_raw else home / ".dsh"
-    provider = "deepseek-official"
-    model = "deepseek-flash"
+    root = _expand_home(env.get("DSH_HOME") or "~/.dsh", home)
+    # A full TUI route wins over /model, then the harness default. Never
+    # combine a provider from one source with a model from a different one.
+    routes: dict[str, tuple[str, str]] = {}
+
+    def remember(key: str, data: object) -> None:
+        if not isinstance(data, dict):
+            return
+        pid, mid = _clean_str(data.get("provider")), _clean_str(data.get("model"))
+        if model_config.safe_id(pid) and model_config.safe_id(mid):
+            routes[key] = (pid, mid.removeprefix(pid + "/"))
+
+    remember("persisted", _read_json_dict(home / ".dsh-tui/model.json"))
+    plugins: list[dict] = []
+    warnings: list[str] = []
     for rel in ("profiles/dsh-tui/cordis.patch.yml", "profiles/headless/cordis.patch.yml"):
-        patch_path = dsh_home / rel
-        if not patch_path.is_file():
+        path = root / rel
+        if not path.is_file():
             continue
+        raw = path.read_text(encoding="utf-8", errors="replace")
         try:
-            text = patch_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        block = re.search(r"id:\s*agent-default-model(.*?)(?=\n-\s+id:|\Z)", text, re.DOTALL)
-        if block:
-            pm = re.search(r"^\s*provider:\s*['\"]?([^\s'\"#]+)", block.group(1), re.MULTILINE)
-            mm = re.search(r"^\s*model:\s*['\"]?([^\s'\"#]+)", block.group(1), re.MULTILINE)
-            if pm:
-                provider = pm.group(1).strip()
-            if mm:
-                model = mm.group(1).strip()
+            entries = model_config.safe_yaml(raw, path, cordis=True)
+        except (ImportError, ValueError):
+            # Preserve the base launch even if a Cordis runtime tag is unknown.
+            warnings.append("dsh 插件目录读取失败，请检查 PyYAML 和 Cordis 配置")
+            for key in ("dsh-tui", "agent-default-model"):
+                block = re.search(rf"id:\s*{key}\s*(.*?)(?=\n-\s+id:|\Z)", raw, re.DOTALL)
+                if block:
+                    fields = dict(re.findall(r"^\s*(provider|model):\s*['\"]?([^\s'\"#]+)", block[1], re.MULTILINE))
+                    remember(key, fields)
             break
-
-    full_default = f"{provider}/{model}" if "/" not in model else model
-    entries: list[tuple[str, str, bool]] = [(provider, model.split("/", 1)[-1], True)]
-    for extra in ("deepseek-chat", "deepseek-reasoner"):
-        if extra != model and f"{provider}/{extra}" != full_default:
-            entries.append((provider, extra, False))
-
+        plugins.extend(_dsh_plugins(entries, root, set()))
+        for entry in entries or []:
+            if not isinstance(entry, dict) or entry.get("disabled") or entry.get("enabled") is False:
+                continue
+            if entry.get("id") in ("agent-default-model", "dsh-tui"):
+                remember(entry["id"], entry.get("config"))
+        break
+    default = (routes.get("dsh-tui") or routes.get("persisted") or routes.get("agent-default-model")
+               or ("deepseek-official", "deepseek-flash"))
+    # The built-in aliases are DeepSeek entries, never fabricated plugin models.
+    rows: dict[tuple[str, str], dict] = {default: {}}
+    if "agent-default-model" in routes:
+        rows.setdefault(routes["agent-default-model"], {})
+    for mid in ("deepseek-flash", "deepseek-chat", "deepseek-reasoner"):
+        rows.setdefault(("deepseek-official", mid), {})
+    for plugin in plugins:
+        if not isinstance(plugin, dict) or plugin.get("enabled") is False:
+            continue
+        pid = plugin.get("provider") or plugin.get("id")
+        models = plugin.get("models")
+        if not model_config.safe_id(pid):
+            continue
+        if isinstance(models, dict):
+            models = [dict(v or {}, id=k) for k, v in models.items() if isinstance(v, dict) or v is None]
+        for raw_item in models if isinstance(models, list) else []:
+            item = {"id": raw_item} if isinstance(raw_item, str) else raw_item
+            if isinstance(item, dict) and model_config.safe_id(item.get("id")):
+                rows[pid, item["id"]] = item
     candidates: list[ModelCandidate] = []
-    seen: set[str] = set()
-    for prov, mid, is_def in entries:
+    for (prov, mid), info in rows.items():
+        is_def = (prov, mid) == default
+        hidden = info.get("enabled") is False
+        if (hidden and not include_hidden) or not model_config.safe_id(prov) or not model_config.safe_id(mid):
+            continue
         full_id = f"{prov}/{mid}"
-        if full_id in seen:
-            continue
-        seen.add(full_id)
-        canon = canonicalize_model_id(mid, provider=prov)
-        if not canon:
-            continue
-        candidates.append(
-            ModelCandidate(
-                key=f"d:{prov}:{mid}",
-                tool="d",
-                tool_name=TOOL_NAMES["d"],
-                harness=TOOL_HARNESS["d"],
-                model_id=full_id,
-                canonical_id=canon,
-                display_name=mid,
-                provider=prov,
-                route=prov,
-                route_label=prov,
-                is_default_route=(prov == "deepseek-official"),
-                is_tool_default=is_def,
-                # Default model launches bare; non-default model gets a deterministic --patch on launch.
-                launch_args=(),
-                needs_dsh_patch=not is_def,
-                dsh_provider=prov,
-                dsh_model=mid,
-                search_extra=f"{mid} {full_id}",
-            )
-        )
-    return candidates, []
+        candidates.append(ModelCandidate(
+            key=f"d:{prov}:{mid}", tool="d", tool_name=TOOL_NAMES["d"], harness=TOOL_HARNESS["d"],
+            model_id=full_id, canonical_id=canonicalize_model_id(mid, provider=prov),
+            display_name=_clean_str(info.get("name")) or mid, provider=prov, route=prov,
+            route_label=prov, context_window=_safe_int(info.get("contextWindow")),
+            supported_efforts=tuple(x for x in info.get("efforts", []) if isinstance(x, str)),
+            default_effort=_clean_str(info.get("effectiveEffort")), hidden=hidden,
+            is_default_route=prov == "deepseek-official", is_tool_default=is_def,
+            needs_dsh_patch=not is_def, dsh_provider=prov, dsh_model=mid, search_extra=full_id,
+        ))
+    return candidates, warnings
 
 
 def materialize_launch_args(
@@ -1568,12 +1760,14 @@ def materialize_launch_args(
         return candidate.launch_args
     patch_dir = state_root(env) / "all" / "patches"
     patch_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    body = (
-        "- id: agent-default-model\n"
+    config = (
         "  config:\n"
         f"    provider: {json.dumps(candidate.dsh_provider or 'deepseek-official', ensure_ascii=False)}\n"
         f"    model: {json.dumps(candidate.dsh_model, ensure_ascii=False)}\n"
     )
+    # An explicit dsh-tui config and a persisted /model both outrank the
+    # agent default. Pin the selected pair on both nodes for this launch.
+    body = "".join(f"- id: {key}\n{config}" for key in ("agent-default-model", "dsh-tui"))
     digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
     patch_path = patch_dir / f"{digest}.yml"
     if not patch_path.is_file() or patch_path.read_text(encoding="utf-8", errors="replace") != body:
@@ -1617,7 +1811,7 @@ def load_catalog(
             elif tool == "x":
                 items, warns = _load_codex(src, home, include_hidden=include_hidden)
             elif tool == "d":
-                items, warns = _load_dsh(src, home)
+                items, warns = _load_dsh(src, home, include_hidden=include_hidden)
             elif tool == "g":
                 items, warns = _load_grok(src, home, executable, include_hidden=include_hidden, refresh=refresh)
             elif tool == "p":
@@ -1627,7 +1821,7 @@ def load_catalog(
             elif tool == "a":
                 items, warns = _load_agy(src, home, argv, executable, refresh=refresh)
             elif tool == "m":
-                items, warns = _load_mcode(src, home)
+                items, warns = _load_mcode(src, home, include_hidden=include_hidden)
             else:
                 items, warns = [], []
         except Exception as exc:

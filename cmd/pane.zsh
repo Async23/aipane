@@ -500,6 +500,13 @@ _aipane_all_cli() {
     fi
     item_args=("${fields[@]:1}")
     _aipane_prepare_launch "$tool" "${item_args[@]}" || return 1
+    # Only profile-based Codex picks need opt-in, per-process gateway credentials.
+    # A registry record must never contain the key or a command expanding it.
+    if [[ "$tool" == x && "${item_args[1]:-}" == --profile &&
+          -f "${AIPANE_MODELS_CONFIG:-$HOME/.config/aipane/models.json}" ]]; then
+      local route_launcher="$AIPANE_ROOT/lib/codex_route.py"
+      REPLY="python3 ${(q)route_launcher} ${(q)item_args[2]} $REPLY"
+    fi
     tools+=("$tool")
     commands+=("$REPLY")
     sids+=("$REPLY_SID")

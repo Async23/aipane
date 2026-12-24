@@ -6,6 +6,8 @@
 set -eu
 
 ENTRYPOINT_NAMES="
+aipane-models
+aipane-mcode-launch
 aipane-doctor
 aipane-sessions
 aipane-cleanup

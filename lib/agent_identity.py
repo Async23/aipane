@@ -1208,7 +1208,7 @@ def extract_kimi_identity(
     return "", "", "", ""
 
 
-def _parse_dsh_session_zstd(path: Path) -> tuple[str, str, str]:
+def _parse_dsh_session_zstd(path: Path, *, include_provider: bool = False) -> tuple[str, str, str]:
     try:
         proc = subprocess.run(
             ["zstd", "-dc", str(path)],
@@ -1220,6 +1220,7 @@ def _parse_dsh_session_zstd(path: Path) -> tuple[str, str, str]:
         return "", "", ""
     if proc.returncode != 0 or not proc.stdout:
         return "", "", ""
+    provider = ""
     model_id = ""
     effort = ""
     for line in reversed(proc.stdout.decode("utf-8", errors="replace").splitlines()):
@@ -1233,13 +1234,15 @@ def _parse_dsh_session_zstd(path: Path) -> tuple[str, str, str]:
         header = data.get("header") if isinstance(data, dict) else None
         cfg = header.get("config") if isinstance(header, dict) else None
         if isinstance(cfg, dict):
+            if include_provider and isinstance(cfg.get("provider"), str):
+                provider = cfg["provider"].strip()
             cand = cfg.get("model")
             if isinstance(cand, str) and cand.strip():
                 model_id = cand.strip()
             effort = normalize_effort(cfg.get("reasoningEffort") or cfg.get("effort"))
             if model_id:
                 break
-    return model_id, "", effort
+    return model_id, provider, effort
 
 
 def extract_dsh_identity(
@@ -1278,11 +1281,24 @@ def extract_dsh_identity(
     return "", "", "", ""
 
 
+def _mcode_last_used_model(conn: sqlite3.Connection, session_id: str) -> str:
+    try:
+        row = conn.execute(
+            "SELECT model FROM local_runtime_token_usage WHERE session_id = ? "
+            "AND trim(model) <> '' ORDER BY ts DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+    except sqlite3.Error:
+        return ""
+    return row[0].strip() if row and isinstance(row[0], str) else ""
+
+
 def extract_mcode_identity(
     *,
     extra_data_json: str = "",
     db_path: Path | None = None,
     session_id: str = "",
+    prefer_usage: bool = False,
 ) -> tuple[str, str, str, str]:
     if extra_data_json:
         try:
@@ -1300,6 +1316,10 @@ def extract_mcode_identity(
         try:
             uri = f"{db_path.resolve().as_uri()}?mode=ro"
             with closing(sqlite3.connect(uri, uri=True, timeout=0.5)) as conn:
+                # One-off --model overrides appear in token usage even when
+                # the saved session still points to the native default.
+                if prefer_usage and (used := _mcode_last_used_model(conn, session_id)):
+                    return used, "", "", "mcode_token_usage"
                 row = conn.execute(
                     "SELECT extra_data_json FROM local_runtime_sessions WHERE session_id = ? LIMIT 1",
                     (session_id,),
@@ -1308,12 +1328,8 @@ def extract_mcode_identity(
                     mid, disp, eff, src = extract_mcode_identity(extra_data_json=row[0])
                     if mid:
                         return mid, disp, eff, src
-                row2 = conn.execute(
-                    "SELECT model FROM local_runtime_token_usage WHERE session_id = ? ORDER BY ts DESC LIMIT 1",
-                    (session_id,),
-                ).fetchone()
-                if row2 and isinstance(row2[0], str) and row2[0].strip():
-                    return row2[0].strip(), "", "", "mcode_token_usage"
+                if not prefer_usage and (used := _mcode_last_used_model(conn, session_id)):
+                    return used, "", "", "mcode_token_usage"
         except (sqlite3.Error, OSError):
             pass
     return "", "", "", ""

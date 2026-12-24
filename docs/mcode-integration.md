@@ -20,6 +20,34 @@ or the optional `air m` alias) runs `mcode --session` to open the
 native interactive session browser, and exact recovery (`ai-restore`) runs
 `mcode --session <id>` (`^mvs_[0-9a-f]{32}$`).
 
+## Pre-launch model picker
+
+Run `./install.sh` in the checkout. To enable the picker, put this in the shell
+configuration before sourcing `init.zsh` and start a new shell.
+
+```zsh
+export AIPANE_MCODE_LAUNCH_CMD="$HOME/.local/bin/aipane-mcode-launch"
+```
+
+Sign in to MiniMax Code before starting a session, including sessions on custom
+providers. With PyYAML 6 available to `python3`, `ai m` reads both `provider` and
+`custom_provider` from `~/.minimax/config.yaml`. Search by name, full model ID,
+provider or billing label. A choice such as `custom_provider:local/org/example`
+passes through as a single `--model` value. The picker remembers its last choice
+until the native default changes. `AIPANE_MCODE_DEFAULT_MODEL` can pin a preferred
+row. Neither action changes the native account or `defaultModel`.
+
+Explicit arguments, `ai -r m`, selections from `ai all` and non-interactive
+calls bypass the picker. The preview shows supported effort levels. Use the
+native `/model` menu to change effort in an interactive session. The CLI's
+`exec` effort option does not apply to the TUI. Compaction stays under MiniMax
+Code's native settings.
+
+For local gateway routes shared with Claude Code and Pi, follow the
+[model inventory guide](model-inventory.md). Those routes use environment
+variables supplied by the launcher. A direct `mcode` invocation inherits only
+the variables already in your shell.
+
 ## Install
 
 Link the local `mcode` hook and focus entrypoints into `~/.local/bin`:
@@ -190,6 +218,7 @@ tui:
 ## Verification
 
 ```bash
+python3 -m unittest discover -s tests -p 'test_model_*.py'
 python3 -m unittest tests.test_mcode_notify tests.test_agent_activity tests.test_agent_sessions tests.test_live_sessions -v
 python3 -m unittest discover -s skills/aip-cold-critique/tests -p 'test_*.py' -v
 ./tests/ai-contracts.zsh

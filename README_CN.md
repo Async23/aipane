@@ -127,7 +127,11 @@ export AIPANE_AGY_LAUNCH_CMD="agy"
 export AIPANE_MCODE_LAUNCH_CMD="mcode"
 ```
 
-加载这些覆盖值后，`ai --help` 会显示实际生效的启动命令。自定义 Codex 启动命令时建议保留 `-c check_for_update_on_startup=false`，原因见 [Codex 活动状态上报说明](docs/tmux-window-wrap.md#codex-launcher-and-activity)。可选的启动前模型菜单及安装方式见 [Claude Code 模型菜单](docs/claude-model-picker.md)、[Antigravity CLI](docs/antigravity-integration.md) 与 [Pi 模型与思考档位菜单](docs/pi-model-picker.md)。MiniMax Code 交互模式不接受权限 CLI 参数，默认 `auto`；若希望与其他启动器保持免确认一致，可在 `~/.minimax/config.yaml` 设置 `permissionMode: bypassPermissions`（详见 [MiniMax Code 集成](docs/mcode-integration.md)）。
+加载这些覆盖值后，`ai --help` 会显示实际生效的启动命令。自定义 Codex 启动命令时建议保留 `-c check_for_update_on_startup=false`，原因见 [Codex 活动状态上报说明](docs/tmux-window-wrap.md#codex-launcher-and-activity)。可选的启动前模型菜单及安装方式见 [Claude Code 模型菜单](docs/claude-model-picker.md)、[Antigravity CLI](docs/antigravity-integration.md)、[Pi 模型与思考档位菜单](docs/pi-model-picker.md) 和 [MiniMax Code 模型菜单](docs/mcode-integration.md#pre-launch-model-picker)。
+
+`aipane-models` 可以用同一份本机清单维护 Claude Code、Pi 和 MiniMax Code 的模型。运行 `aipane-models sync --dry-run` 可预览要更新的文件。[共享模型清单与 `ai all` 路线配置](docs/model-inventory.md) 还介绍了如何让 `ai all` 识别 MiniMax 自定义提供方、Codex profile 和 dsh-TUI 插件声明的模型。
+
+MiniMax Code 交互模式不接受权限 CLI 参数，默认 `auto`；若希望与其他启动器保持免确认一致，可在 `~/.minimax/config.yaml` 设置 `permissionMode: bypassPermissions`（详见 [MiniMax Code 集成](docs/mcode-integration.md)）。
 
 ## `ai` 启动器
 

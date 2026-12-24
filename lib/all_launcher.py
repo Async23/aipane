@@ -317,6 +317,19 @@ def parse_manual_spec(
             launch_args = (f"--route={route_low}", "--model", model_id)
         else:
             launch_args = ("--model", model_id)
+    elif tool == "x" and route:
+        target = mc.codex_routes(env, mc._home_dir(env)).get(route)
+        if target is None:
+            raise ValueError("未找到对应的 Codex profile 或 provider")
+        provider, args, _ = target
+        launch_args = (*args, "--model", model_id)
+    elif tool == "m" and route:
+        full_id = f"{route}/{model_id}"
+        if not route.startswith("custom_provider:"):
+            rows, _ = mc._load_mcode(env, mc._home_dir(env))
+            if any(c.provider == f"custom_provider:{route}" for c in rows) and not any(c.provider == route for c in rows):
+                full_id = f"custom_provider:{route}/{model_id}"
+        launch_args = ("--model", full_id)
     elif tool == "p":
         if route:
             launch_args = ("--provider", route, "--model", model_id)
@@ -509,7 +522,7 @@ def _build_page(
     header_wide = (
         f"{tui_picker.cell('Agent', agent_w)}  "
         f"{tui_picker.cell('模型', model_w)}  "
-        f"{tui_picker.cell('路线 / 来源', route_w)}  "
+        f"{tui_picker.cell('路线 / 来源' if route_w >= 11 else '路线', route_w)}  "
         f"{tui_picker.cell('使用', usage_w)}  "
         f"{tui_picker.cell('档位', effort_w)}"
     ).rstrip()
