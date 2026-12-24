@@ -771,7 +771,7 @@ class MultiSelectPickerTests(unittest.TestCase):
             "  raise SystemExit(130)\n"
         )
 
-        def run_case(cfg: dict, keys: list[bytes]) -> tuple[int, str, bytes]:
+        def run_case(cfg: dict, keys: list[bytes | tuple[bytes, bytes]]) -> tuple[int, str, bytes]:
             master, slave = pty.openpty()
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 80, 0, 0))
 
@@ -792,40 +792,55 @@ class MultiSelectPickerTests(unittest.TestCase):
             os.close(slave)
             buf = b""
 
-            def drain(duration: float) -> None:
+            def drain(duration: float, until: bytes = b"") -> None:
                 nonlocal buf
+                start = len(buf)
                 deadline = time.monotonic() + duration
                 while time.monotonic() < deadline:
                     ready, _, _ = select.select([master], [], [], 0.02)
                     if not ready:
                         continue
                     try:
-                        chunk = os.read(master, 4096)
+                        chunk = os.read(master, 65536)
                     except OSError:
                         break
                     if not chunk:
                         break
+                    # Newer fzf sends two cursor queries at startup. A read
+                    # may contain both, or split either one across chunks.
+                    pending = buf[-3:] + chunk
                     buf += chunk
-                    if b"\x1b[6n" in chunk:
+                    for _ in range(pending.count(b"\x1b[6n")):
                         os.write(master, b"\x1b[1;1R")
+                    if until and until in buf[start:]:
+                        return
+                if until:
+                    self.fail(f"missing picker output {until!r}: {buf[-400:]!r}")
 
-            drain(0.3)
-            for key in keys:
-                if proc.poll() is not None:
-                    break
-                os.write(master, key)
-                drain(0.2)
-            drain(0.3)
-            assert proc.stdout is not None
-            out = proc.stdout.read().decode("utf-8", errors="replace").strip()
-            proc.stdout.close()
-            rc = proc.wait(timeout=5)
-            os.close(master)
-            return rc, out, buf
+            try:
+                drain(5, until=b"Item")
+                for step in keys:
+                    if proc.poll() is not None:
+                        break
+                    key, expected = step if isinstance(step, tuple) else (step, b"")
+                    os.write(master, key)
+                    drain(5 if expected else 0.2, until=expected)
+                drain(0.3)
+                # The harness only emits a small JSON response. Bound the
+                # wait before reading it, even if fzf misses the final key.
+                out, _ = proc.communicate(timeout=5)
+                return proc.returncode, out.decode("utf-8", errors="replace").strip(), buf
+            finally:
+                os.close(master)
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3)
+                if proc.stdout is not None:
+                    proc.stdout.close()
 
         rc, out, buf = run_case(
             {"rows": ["a", "b", "c"], "tpl": "SEL=__COUNT__", "max": 1},
-            [b"\t", b"\t", b"\r"],
+            [(b"\t", b"SEL=1"), (b"\t", b"SEL=2"), b"\r"],
         )
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads(out)["k"], ["a", "b"])

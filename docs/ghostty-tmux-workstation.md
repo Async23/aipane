@@ -144,6 +144,9 @@ sourcing `tmux-workstation.conf` when needed:
 set -g @aipane-close-window-popup-command '/absolute/path/to/tmux-close-window-popup'
 ```
 
+To open a menu, right-click a window tab or a pane top bar and release the
+button. Click a menu item or press its displayed key to choose it.
+
 The window tab's right-click menu (including Option/right-click) uses the same
 check for **Kill**, and the pane top bar's right-click menu uses the same
 last-pane check for **Close**. Because **Kill** closes the entire window, it checks
