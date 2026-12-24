@@ -49,7 +49,7 @@ if len(sys.argv) > 4:
     bindings = tui_picker.DynamicBindings(
         helper_command=("sh", "-c", 'cat "$1"', "render", str(records)),
         state_file=records, allow_step=False, allow_view_toggle=False, allow_refresh=False,
-        render_on_resize=True,
+        render_on_resize=True, refresh_with_key="keyed" in sys.argv[5:],
     )
 try:
     selected = tui_picker.select(page, bindings=bindings)
@@ -936,6 +936,24 @@ class TuiPickerPTYTests(unittest.TestCase):
         self.assertIn("Enter 启动".encode("utf-8"), p.output)
         p.send(b"\r")
         p.finish("SELECTED=beta")
+
+    def test_pending_model_applies_until_load_or_a_new_search(self):
+        # Recreate the instant when fzf has the new rows but hasn't handled
+        # load yet. The highlighted row still has the previous numeric index.
+        rows = tuple(tui_picker.PickerRow(**item) for item in SAMPLE_ROWS)
+        page = tui_picker.PickerPage("Model", "Model", rows)
+        for query, expected in ((b"", "gamma"), (b"alpha", "alpha")):
+            with self.subTest(query=query), tempfile.TemporaryDirectory() as tmp:
+                records = Path(tmp) / "records"
+                p = PickerPTY(STATIC_HARNESS, [json.dumps(SAMPLE_ROWS), "2", str(records), "keyed"])
+                self.addCleanup(p.close)
+                p.wait_for("beta-detail")
+                tui_picker.refresh_action(page, records, "gamma", "", columns=96)
+                if query:
+                    p.send(query)
+                    p.wait_for("alpha-detail")
+                p.send(b"\r")
+                p.finish("SELECTED=" + expected)
 
     def test_hidden_search_matches_wide_and_narrow_without_leakage(self):
         for cols, lines in ((96, 24), (60, 14)):

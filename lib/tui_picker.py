@@ -662,7 +662,8 @@ def refresh_action(
     # grows the result set. A delayed load from a previous toggle must also
     # leave the pending position for the right list.
     index = target or (1 if words else page.default_index)
-    write_records_atomic(records_file.parent / "refresh.pos", f"{index} {len(page.rows)}\n")
+    pending_key = key if target is not None else ""
+    write_records_atomic(records_file.parent / "refresh.pos", f"{index} {len(page.rows)} {pending_key}\n")
     return reload_action(
         records_file,
         pos=index,
@@ -916,10 +917,24 @@ def _build_dynamic_binds(
     is_flat_expr = _sh_is_flat_expr(bindings)
     binds: list[str] = []
 
+    row_key = "key={1}; "
+    clear_pending = ""
+    if bindings.refresh_with_key:
+        # The old list may still be on screen, or the new one may have
+        # arrived without its load event. In both cases the intended row
+        # is the one queued by the previous toggle/refresh.
+        move = _sh_quote(bindings.state_file.parent / "refresh.pos")
+        row_key += (
+            f'if [ -f {move} ]; then read -r p n pending < {move}; '
+            'if [ -n "$pending" ]; then key=$pending; FZF_POS=$p; fi; fi; '
+        )
+        # A changed search has its own result set and cursor.
+        clear_pending = f'if [ -f {move} ]; then rm -f {move}; fi; '
+
     def step_cmd(delta: int) -> str:
         if use_socket:
-            return f"printf 'step\\037%s\\037{delta}\\037%s\\n' {{1}} \"$FZF_POS\" | {nc} -U {sock}"
-        return f'{helper} step --state {state} --key {{1}} --delta {delta} --pos "$FZF_POS"'
+            return f"{row_key}printf 'step\\037%s\\037{delta}\\037%s\\n' \"$key\" \"$FZF_POS\" | {nc} -U {sock}"
+        return f'{row_key}{helper} step --state {state} --key "$key" --delta {delta} --pos "$FZF_POS"'
 
     def render_cmd(view: str = "") -> str:
         if use_socket:
@@ -934,8 +949,8 @@ def _build_dynamic_binds(
 
     def toggle_view_cmd() -> str:
         if use_socket:
-            return f"key={{1}}; printf 'toggle-view\\037%s\\037%s\\037%s\\n' \"$key\" \"$FZF_POS\" \"$FZF_QUERY\" | {nc} -U {sock}"
-        return f'key={{1}}; {helper} toggle-view --state {state} --key "$key" --pos "$FZF_POS" --query "$FZF_QUERY"'
+            return f"{row_key}printf 'toggle-view\\037%s\\037%s\\037%s\\n' \"$key\" \"$FZF_POS\" \"$FZF_QUERY\" | {nc} -U {sock}"
+        return f'{row_key}{helper} toggle-view --state {state} --key "$key" --pos "$FZF_POS" --query "$FZF_QUERY"'
 
     def toggle_route_cmd() -> str:
         if use_socket:
@@ -951,11 +966,11 @@ def _build_dynamic_binds(
         if use_socket:
             return (
                 "printf 'sync-compaction\\037%s\\037%s\\037%s\\n' "
-                f"{{1}} \"$FZF_POS\" \"$FZF_QUERY\" | {nc} -U {sock}"
+                f"\"$key\" \"$FZF_POS\" \"$FZF_QUERY\" | {nc} -U {sock}"
             )
         return (
             f'{helper} sync-compaction --state {state} '
-            '--key {1} --pos "$FZF_POS" --query "$FZF_QUERY"'
+            '--key "$key" --pos "$FZF_POS" --query "$FZF_QUERY"'
         )
 
     if resize_header_flag:
@@ -1052,7 +1067,7 @@ def _build_dynamic_binds(
                 "fi"
             )
         search = fzf_action("transform-search", _effort_search()) + "+" if page.match_effort_words else ""
-        binds.append(f"--bind=change:{search}transform:{change_script}")
+        binds.append(f"--bind=change:{search}transform:{clear_pending}{change_script}")
 
         # Layered Esc: clear query -> collapse flat view -> abort.
         esc_script = (
@@ -1068,7 +1083,7 @@ def _build_dynamic_binds(
         )
         binds.append(f"--bind=esc:transform:{esc_script}")
     else:
-        binds.append(f"--bind=change:transform:{footer_fn}_f 0")
+        binds.append(f"--bind=change:transform:{clear_pending}{footer_fn}_f 0")
         binds.append(
             '--bind=esc:transform:if [ -n "$FZF_QUERY" ]; then '
             "printf '%s' 'clear-query'; else printf '%s' 'abort'; fi"
@@ -1090,11 +1105,11 @@ def _build_dynamic_binds(
         # replaces the catalog. An ordinal alone can point at another model.
         if use_socket:
             command = (
-                "key={1}; printf 'refresh-view\\037%s\\037%s\\n' "
+                f"{row_key}printf 'refresh-view\\037%s\\037%s\\n' "
                 f'"$key" "$FZF_QUERY" | {nc} -U {sock}'
             )
         else:
-            command = f'key={{1}}; {helper} refresh-view --state {state} --key "$key" --query="$FZF_QUERY"'
+            command = f'{row_key}{helper} refresh-view --state {state} --key "$key" --query="$FZF_QUERY"'
         binds.append(
             f"--bind=ctrl-r:transform:{footer_fn}out=$({command}); "
             f"{_sh_append_footer('out', is_flat_expr)}"
@@ -1115,16 +1130,9 @@ def _build_dynamic_binds(
         )
 
     if bindings.allow_compaction_edit:
-        edit_exec = fzf_action(
-            "execute",
-            f'if test -n {{1}} && test "${{FZF_POS:-0}}" -gt 0; then '
-            f"{helper} edit-compaction --state {state} --key {{1}}; fi",
-        )
-        binds.append(
-            f"--bind=ctrl-o:{edit_exec}+transform:"
-            'if test -n {1} && test "${FZF_POS:-0}" -gt 0; then '
-            f"{sync_compaction_cmd()}; fi"
-        )
+        has_row = row_key + 'if test -n "$key" && test "${FZF_POS:-0}" -gt 0; then '
+        edit_exec = fzf_action("execute", f'{has_row}{helper} edit-compaction --state {state} --key "$key"; fi')
+        binds.append(f"--bind=ctrl-o:{edit_exec}+transform:{has_row}{sync_compaction_cmd()}; fi")
 
     return binds
 
@@ -1316,7 +1324,7 @@ def select_with_fzf(
         next_pos_q = _sh_quote(position_file)
         restore_position = (
             f"if [ -f {next_pos_q} ]; then "
-            f'read -r p n < {next_pos_q} 2>/dev/null || true; '
+            f'read -r p n unused < {next_pos_q} 2>/dev/null || true; '
             'if [ -n "$p" ] && { [ -z "$n" ] || [ "$n" = "$FZF_TOTAL_COUNT" ]; }; then '
             f'rm -f {next_pos_q}; printf "pos(%s)" "$p"; fi; fi'
         )
@@ -1526,6 +1534,15 @@ def select_with_fzf(
     selected = stdout.rstrip("\0\n")
     if not selected:
         raise ValueError(f"{page.item_name}选择器没有返回有效选项")
+    # Enter can beat the load event even after the new results are visible.
+    # The old numeric position may point to a completely different model.
+    if bindings is not None and bindings.refresh_with_key and position_file is not None:
+        try:
+            pending = position_file.read_text(encoding="utf-8").rstrip("\n").split(" ", 2)
+        except FileNotFoundError:
+            return selected
+        if len(pending) == 3 and pending[2]:
+            return pending[2]
     return selected
 
 

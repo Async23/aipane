@@ -220,17 +220,23 @@ class PickerParityTests(unittest.TestCase):
                     args = self.launch(picker)
                     self.assertEqual(args[args.index("--model") + 1], target)
 
+    def open_beta_picker(self, tool, *, helper):
+        self.write_catalog()
+        (self.claude / "model-picker-state.json").unlink(missing_ok=True)
+        pi.picker_state_path(environment=self.env).unlink(missing_ok=True)
+        ml.state_path(self.env).unlink(missing_ok=True)
+        picker = self.open_picker(tool, helper=helper)
+        if tool in ("c", "p"):
+            picker.send(b"\x1b[C")
+            picker.wait_for("[HIGH]")
+        return picker
+
     @unittest.skipUnless(shutil.which("fzf"), "requires fzf")
     def test_selected_level_survives_expanding_and_reordering_the_list(self):
         for tool, flag in (("c", "--effort"), ("p", "--thinking")):
             for helper in (False, True):
                 with self.subTest(tool=tool, helper=helper):
-                    self.write_catalog()
-                    (self.claude / "model-picker-state.json").unlink(missing_ok=True)
-                    pi.picker_state_path(environment=self.env).unlink(missing_ok=True)
-                    picker = self.open_picker(tool, helper=helper)
-                    picker.send(b"\x1b[C")
-                    picker.wait_for("[HIGH]")
+                    picker = self.open_beta_picker(tool, helper=helper)
                     picker.send(b"\x14")
                     picker.wait_for("Esc 返回")
                     self.write_catalog(("gamma", "alpha", "beta"))
@@ -239,6 +245,19 @@ class PickerParityTests(unittest.TestCase):
                     args = self.launch(picker)
                     self.assertEqual(args[args.index("--model") + 1], "beta")
                     self.assertEqual(args[args.index(flag) + 1], "high")
+
+    @unittest.skipUnless(shutil.which("fzf"), "requires fzf")
+    def test_batched_toggle_refresh_and_enter_keep_the_selected_model(self):
+        for tool, flag in (("c", "--effort"), ("p", "--thinking"), ("m", None)):
+            for helper in (False, True):
+                with self.subTest(tool=tool, helper=helper):
+                    picker = self.open_beta_picker(tool, helper=helper)
+                    self.write_catalog(("gamma", "alpha", "beta"))
+                    args = self.launch(picker, b"\x14\x12\r")
+                    model = "custom_provider:lab/org/beta" if tool == "m" else "beta"
+                    self.assertEqual(args[args.index("--model") + 1], model)
+                    if flag:
+                        self.assertEqual(args[args.index(flag) + 1], "high")
 
     @unittest.skipUnless(shutil.which("fzf"), "requires fzf")
     def test_refresh_can_find_a_new_model_from_an_empty_search_result(self):
