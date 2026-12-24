@@ -83,6 +83,7 @@ def _compression(item: mc.ModelCandidate) -> str:
 def _identity(item: mc.ModelCandidate, cost: str) -> str:
     return ui.display_text(" ".join((
         item.model_id, item.display_name, item.canonical_id, item.route_label, _source(item), cost,
+        ui.model_search_aliases(item.model_id, item.display_name),
         ui.compact_tokens(item.context_window), str(item.context_window), _compression(item),
         ui.capability_search(item.max_tokens, item.inputs),
         *(ui.compact_tokens(x) for x in item.context_options),
@@ -193,7 +194,7 @@ def picker_page(items: Sequence[mc.ModelCandidate], *, env: Mapping[str, str], c
         subtitle="只选择本次模型 · 档位仅供筛选，启动后用 /model 调整",
         subtitle_narrow="只选模型 · /model 调档",
         ghost=ui.MODEL_SEARCH_HINT, preview_lines=5,
-        match_effort_words=True,
+        model_search=True,
     )
 
 

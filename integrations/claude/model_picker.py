@@ -599,6 +599,7 @@ class ClaudePickerSession:
         parts = [
             entry.model,
             entry.label,
+            tui_picker.model_search_aliases(entry.model, entry.label),
             entry.billing_source,
             entry.provider,
             entry.inventory_provider,
@@ -706,7 +707,7 @@ class ClaudePickerSession:
                 default_index=default_index,
                 border_label=BORDER_LABEL_FLAT,
                 preview_lines=4,
-                match_effort_words=True,
+                model_search=True,
                 subtitle=sub_w,
                 subtitle_narrow=sub_n,
                 ghost=GHOST_TEXT,
@@ -776,7 +777,7 @@ class ClaudePickerSession:
             default_index=default_index,
             border_label=BORDER_LABEL_MODEL,
             preview_lines=4,
-            match_effort_words=True,
+            model_search=True,
             subtitle=sub_w,
             subtitle_narrow=sub_n,
             ghost=GHOST_TEXT,
@@ -1007,10 +1008,8 @@ class ClaudePickerSession:
         for idx, row in enumerate(page.rows, 1):
             if row.key == key:
                 if query_tokens:
-                    haystack = (
-                        f"{tui_picker.strip_ansi(row.wide_summary)} {row.search_text}"
-                    ).casefold()
-                    if not all(tok in haystack for tok in query_tokens):
+                    haystack = f"{row.wide_summary} {row.search_text}"
+                    if not tui_picker.matches_terms(haystack, query_tokens):
                         need_clear_query = True
                         target_pos = idx
                 else:
@@ -1077,7 +1076,7 @@ class ClaudePickerSession:
         direct = [
             e
             for e in self.entries
-            if all(tok in self._base_search_text(e).casefold() for tok in prefix)
+            if tui_picker.matches_terms(self._base_search_text(e), prefix)
             and tokens[-1] in self._entry_identity_words(e)
         ]
         if len(direct) == 1:
@@ -1085,7 +1084,7 @@ class ClaudePickerSession:
         matches = [
             e
             for e in self.entries
-            if all(tok in self._base_search_text(e).casefold() for tok in prefix)
+            if tui_picker.matches_terms(self._base_search_text(e), prefix)
             and last_effort in e.levels
         ]
         if len(matches) == 1:

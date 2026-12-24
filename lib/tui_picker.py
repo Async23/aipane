@@ -132,7 +132,7 @@ class PickerPage:
     subtitle_narrow: str = ""
     wide_threshold: int = WIDE_THRESHOLD
     preview_lines: int | None = None
-    match_effort_words: bool = False
+    model_search: bool = False
 
 
 @dataclass(frozen=True)
@@ -259,6 +259,20 @@ def capability_search(output: int, inputs: Sequence[str]) -> str:
     )))
 
 
+def model_search_aliases(*names: str) -> str:
+    """Index version shortcuts from names and IDs only, never from quota or token limits."""
+    aliases: list[str] = []
+    for name in names:
+        label = display_text(name).casefold().split(" · ", 1)[0].rsplit("/", 1)[-1]
+        # Kimi K3.2 Flash -> k32, 32 flash, 3.2f, 32flash.
+        joined = re.sub(r"(?<=[0-9])\.(?=[0-9])", "", label)
+        if joined != label:
+            aliases.extend((joined, re.sub(r"[-_ ]+", "", label), re.sub(r"[-_ ]+", "", joined)))
+        # Give version numbers and model sizes (e.g. 35B) a word boundary.
+        aliases.extend(re.findall(r"(?<![0-9])[0-9]{2}(?![0-9])", joined))
+    return " ".join(dict.fromkeys(aliases))
+
+
 def effort_filter(
     query: str, aliases: Mapping[str, str],
     models: Iterable[tuple[str, str, Sequence[str]]],
@@ -271,8 +285,7 @@ def effort_filter(
         return False
     supported = False
     for identity, search_text, choices in models:
-        haystack = search_text.casefold()
-        if not all(token in haystack for token in others):
+        if not matches_terms(search_text, others):
             continue
         words = set(re.findall(r"[a-z0-9]+", identity.casefold()))
         if all(token in words for token in levels):
@@ -282,18 +295,21 @@ def effort_filter(
     return supported
 
 
-def _matches_terms(haystack: str, words: Sequence[str], *, match_effort_words: bool) -> bool:
+def matches_terms(haystack: str, words: Sequence[str], *, model_search: bool = True) -> bool:
+    """Mirror the picker search for text input, refresh and automatic effort expansion."""
     text = strip_ansi(haystack).casefold()
     return all(
         re.search(rf"(?<![a-z0-9]){word}(?![a-z0-9])", text) is not None
-        if match_effort_words and word in EFFORT_WORDS else word in text
+        if model_search and (word in EFFORT_WORDS or re.fullmatch(r"[0-9]{2}", word)) else word in text
         for word in words
     )
 
 
-def _effort_search() -> str:
+def _model_search() -> str:
     """Override only the fzf search expression. Never interpret a query as shell code."""
     patterns = ["".join(f"[{c}{c.upper()}]" for c in token) for token in EFFORT_WORDS]
+    # Bare 32 finds K3.2, while 32K still searches capacities.
+    patterns.append("[0-9][0-9]")
     terms = "|".join(f'*" "{pattern}" "*' for pattern in patterns)
     return (
         f'case " $FZF_QUERY " in {terms}) '
@@ -652,7 +668,7 @@ def refresh_action(
     target = None
     for row in page.rows:
         summary = row.wide_summary if wide else row.narrow_summary
-        if not _matches_terms(f"{summary} {row.search_text}", words, match_effort_words=page.match_effort_words):
+        if not matches_terms(f"{summary} {row.search_text}", words, model_search=page.model_search):
             continue
         position += 1
         if row.key == key:
@@ -1066,7 +1082,7 @@ def _build_dynamic_binds(
                 "else _f 0; fi; "
                 "fi"
             )
-        search = fzf_action("transform-search", _effort_search()) + "+" if page.match_effort_words else ""
+        search = fzf_action("transform-search", _model_search()) + "+" if page.model_search else ""
         binds.append(f"--bind=change:{search}transform:{clear_pending}{change_script}")
 
         # Layered Esc: clear query -> collapse flat view -> abort.
@@ -1465,7 +1481,7 @@ def select_with_fzf(
         command.extend(_build_dynamic_binds(
             bindings, page, hints, fzf_wide_threshold, resize_script, resize_header_flag
         ))
-        if page.match_effort_words:
+        if page.model_search:
             command.append("--ignore-case")
     else:
         command.append(f"--bind=resize:transform:{resize_script}")
@@ -2037,9 +2053,9 @@ def select_with_text(
                 matched = [
                     (idx, row)
                     for idx, row in enumerate(current.rows, 1)
-                    if _matches_terms(
+                    if matches_terms(
                         f"{row.key} {row.wide_summary} {row.narrow_summary} {row.search_text}",
-                        tokens, match_effort_words=current.match_effort_words,
+                        tokens, model_search=current.model_search,
                     )
                 ]
                 if len(matched) == 1:

@@ -38,6 +38,8 @@ from tui_picker import (
     format_effort_bar,
     format_records,
     fzf_action,
+    matches_terms,
+    model_search_aliases,
     picker_columns,
     refresh_action,
     reload_action,
@@ -1239,10 +1241,11 @@ def _model_name_words(entry: PiModel) -> set[str]:
 def _model_identity_haystack(entry: PiModel) -> str:
     return (
         f"{entry.key} {entry.model_id} {entry.display_name} "
+        f"{model_search_aliases(entry.model_id, entry.display_name)} "
         f"{entry.provider} {entry.provider_label} {entry.billing_source} "
         f"{compact_tokens(entry.context_window)} {entry.context_window} "
         f"{capability_search(entry.max_tokens, entry.inputs)}"
-    ).casefold()
+    )
 
 
 def should_auto_flat(catalog: PiCatalog, query: str) -> bool:
@@ -1264,7 +1267,7 @@ def should_auto_flat(catalog: PiCatalog, query: str) -> bool:
         matched_models = [
             entry
             for entry in catalog.models
-            if all(ot in _model_identity_haystack(entry) for ot in other_tokens)
+            if matches_terms(_model_identity_haystack(entry), other_tokens)
         ]
         if not matched_models:
             continue
@@ -1448,14 +1451,7 @@ def build_picker_page(
             details = preview(entry, level, ctx_short)
             level_aliases = entry.thinking_search_terms(level)
             search_tokens = " ".join(filter(None, [
-                entry.key,
-                entry.model_id,
-                entry.display_name,
-                entry.provider,
-                entry.provider_label,
-                entry.billing_source,
-                ctx_short,
-                capability_search(entry.max_tokens, entry.inputs), str(entry.context_window), badge,
+                _model_identity_haystack(entry), badge,
                 compaction_sync.format_window_label(entry.compaction_window) if entry.compaction_window else "",
                 *level_aliases,
             ]))
@@ -1525,14 +1521,7 @@ def build_picker_page(
             for lvl in entry.thinking_levels:
                 level_tokens.extend(entry.thinking_search_terms(lvl))
             search_tokens = " ".join(filter(None, [
-                entry.key,
-                entry.model_id,
-                entry.display_name,
-                entry.provider,
-                entry.provider_label,
-                entry.billing_source,
-                ctx_short,
-                capability_search(entry.max_tokens, entry.inputs), str(entry.context_window), badge,
+                _model_identity_haystack(entry), badge,
                 compaction_sync.format_window_label(entry.compaction_window) if entry.compaction_window else "",
                 *level_tokens,
             ]))
@@ -1558,7 +1547,7 @@ def build_picker_page(
         subtitle_narrow=subtitle_narrow,
         ghost=MODEL_SEARCH_HINT,
         preview_lines=4,
-        match_effort_words=True,
+        model_search=True,
     )
 
 
@@ -1689,7 +1678,7 @@ class _PiPickerSession:
                     subtitle=flat_page.subtitle,
                     subtitle_narrow=flat_page.subtitle_narrow,
                     ghost=flat_page.ghost,
-                    match_effort_words=True,
+                    model_search=True,
                 )
             # Shortlist became empty: cleanly collapse state back to model view.
             self.ui_state["shortlist"] = []
@@ -2230,7 +2219,7 @@ def run_interactive_picker(
                                 if not want_lvl or lvl != want_lvl:
                                     ok = False
                                     break
-                            elif tok not in entry_haystack:
+                            elif not matches_terms(entry_haystack, (tok,)):
                                 ok = False
                                 break
                         if ok:

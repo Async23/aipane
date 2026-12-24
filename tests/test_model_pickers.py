@@ -207,6 +207,74 @@ class PickerParityTests(unittest.TestCase):
         picker.finish("NATIVE_DONE")
         return json.loads((self.home / "argv.json").read_text())
 
+    def write_version_catalog(self):
+        # Put a 32K output limit before the wanted version, as a decoy.
+        self.write_catalog(("alpha", "beta", "kimi-k3.2-flash"))
+        self.put(self.registry, {
+            "version": 1,
+            "providers": {"lab": {"base_url": "http://localhost:8888/v1", "api": "openai-completions"}},
+            "models": [{"id": "alpha", "name": "Alpha", "provider": "lab", "targets": "c",
+                        "context": 131072, "output": 32768, "input": ["text"]}],
+        })
+        path = self.agent / "models.json"
+        pi_models = json.loads(path.read_text())
+        pi_models["providers"]["lab"]["models"][0]["maxTokens"] = 32768
+        self.put(path, pi_models)
+        config = json.loads(self.config.read_text())
+        config["custom_provider"]["lab"]["models"]["org/alpha"]["limit"]["output"] = 32768
+        self.put(self.config, config)
+
+    def test_compact_version_uses_display_name_or_id_and_keeps_model_sizes(self):
+        for name in ("Kimi K3.2 Flash", "org/kimi-k3.2-flash"):
+            terms = ui.model_search_aliases(name)
+            for query in ("32", "k32", "32 flash", "32f", "32flash", "3.2f"):
+                with self.subTest(name=name, query=query):
+                    self.assertTrue(ui.matches_terms(terms, query.split()))
+        self.assertTrue(ui.matches_terms(ui.model_search_aliases("Qwen 4 35B"), ["35"]))
+        self.assertFalse(ui.matches_terms(ui.model_search_aliases("Qwen 4 35B"), ["43"]))
+        self.assertFalse(ui.matches_terms(ui.model_search_aliases("Model 3.20"), ["32"]))
+        self.assertFalse(ui.matches_terms(ui.model_search_aliases("model · $3.2"), ["32"]))
+
+    def test_text_menu_supports_compact_versions_without_stealing_row_numbers(self):
+        self.write_version_catalog()
+        for tool in ("c", "p", "m"):
+            for term, expected in (("32 flash", "kimi-k3.2-flash"), ("32k", "alpha"), ("2", "beta")):
+                with self.subTest(tool=tool, term=term):
+                    args = self.launch(self.open_picker(tool, text=True), term.encode() + b"\r")
+                    self.assertTrue(args[args.index("--model") + 1].endswith(expected), args[:4])
+
+    @unittest.skipUnless(shutil.which("fzf"), "requires fzf")
+    def test_compact_version_is_distinct_from_output_limit(self):
+        self.write_version_catalog()
+        for tool in ("c", "p", "m"):
+            for term, expected in (("32", "kimi-k3.2-flash"), ("32k", "alpha")):
+                with self.subTest(tool=tool, term=term):
+                    picker = self.open_picker(tool)
+                    picker.send(term.encode())
+                    picker.wait_for("1/3")
+                    # "32" and "32k" both have one result, with different previews.
+                    picker.wait_for("输出 32K" if term == "32k" else "kimi-k3.2-flash")
+                    args = self.launch(picker)
+                    self.assertTrue(args[args.index("--model") + 1].endswith(expected), args[:4])
+
+    @unittest.skipUnless(shutil.which("fzf"), "requires fzf")
+    def test_compact_version_combines_with_name_and_effort_across_refresh(self):
+        for tool, flag in (("c", "--effort"), ("p", "--thinking"), ("m", None)):
+            with self.subTest(tool=tool):
+                self.write_catalog()
+                picker = self.open_picker(tool, helper=True, width=52)
+                picker.send(b"32 flash xh")
+                picker.wait_for("0/2")
+                self.write_version_catalog()
+                picker.send(b"\x12")
+                picker.wait_for({"c": "1/12", "p": "1/9", "m": "1/3"}[tool])
+                args = self.launch(picker)
+                self.assertTrue(args[args.index("--model") + 1].endswith("kimi-k3.2-flash"))
+                if flag:
+                    self.assertEqual(args[args.index(flag) + 1], "xhigh")
+                else:
+                    self.assertEqual(len(args), 2)
+
     @unittest.skipUnless(shutil.which("fzf"), "requires fzf")
     def test_refresh_reorders_and_adds_models_without_retargeting_enter(self):
         for tool, target in (("c", "beta"), ("p", "beta"), ("m", "custom_provider:lab/org/beta")):
