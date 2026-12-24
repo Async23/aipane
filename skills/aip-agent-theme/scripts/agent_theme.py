@@ -111,6 +111,37 @@ AGY_DIVIDER_ONLY_MAP: dict[str, tuple[str, ...]] = {
     "90": ("terminal", "adaptive"),
 }
 
+# Empirically verified on agy v1.6.3 under seasonalThemesOptIn="winter-2026"
+# across truecolor and 256-color captures. Kept separate from divider colors
+# because 38;2;60;64;67 / 38;5;238 identify light/colorblind-light here,
+# whereas on dividers they identify dark/colorblind-dark.
+AGY_EXITED_CONFIG_FG_MAP: dict[str, tuple[str, ...]] = {
+    "38;2;147;161;161": ("solarized dark",),
+    "38;5;109": ("solarized dark",),
+    "38;2;88;110;117": ("solarized light",),
+    "38;5;60": ("solarized light",),
+    "38;2;154;165;206": ("tokyo night",),
+    "38;5;110": ("tokyo night",),
+    "38;2;60;64;67": ("light", "colorblind-friendly light"),
+    "38;5;238": ("light", "colorblind-friendly light"),
+    "38;2;189;193;198": ("dark", "colorblind-friendly dark"),
+    "38;5;146": ("dark", "colorblind-friendly dark"),
+    "37": ("terminal", "adaptive"),
+}
+
+# Family-only fallback from the `>` prompt glyph when neither a monochrome
+# divider nor an "Exited /config" line is visible. Never yields `exact` alone.
+AGY_PROMPT_ONLY_MAP: dict[str, tuple[str, ...]] = {
+    "38;2;38;139;210": ("solarized dark", "solarized light"),
+    "38;5;32": ("solarized dark", "solarized light"),
+    "38;2;66;133;244": ("light", "colorblind-friendly light"),
+    "38;5;69": ("light", "colorblind-friendly light"),
+    "38;2;138;180;248": ("dark", "colorblind-friendly dark"),
+    "38;2;122;162;247": ("tokyo night",),
+    "38;5;111": ("dark", "colorblind-friendly dark", "tokyo night"),
+    "94": ("terminal", "adaptive"),
+}
+
 AGY_UNIQUE_ANSI_SCHEMES: frozenset[str] = frozenset(
     {"solarized dark", "solarized light", "tokyo night"}
 )
@@ -240,6 +271,11 @@ SGR_SEQ_RE = re.compile(r"\x1b\[([0-9;]*)m")
 RGB_FG_RE = re.compile(r"38;2;(\d+;\d+;\d+)")
 RGB_BG_RE = re.compile(r"48;2;(\d+);(\d+);(\d+)")
 DIVIDER_PLAIN_RE = re.compile(r"^\s*─{10,}\s*$")
+SEARCH_DIVIDER_PLAIN_RE = re.compile(r"^\s*─{5,}\s*$")
+EXITED_CONFIG_FG_RE = re.compile(
+    r"\x1b\[(?:[0-9;]*;)?(38;2;\d+;\d+;\d+|38;5;\d+|3[0-7]|9[0-7])(?:;[0-9;]*)*m"
+    r"Exited /config(?:\s+command)?\b"
+)
 COLOR_SCHEME_LINE_RE = re.compile(r">\s*Color Scheme\s+(.+)$", re.MULTILINE)
 BRAILLE_SPINNER_CHARS = frozenset("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣷⣯⣟⡿⢿⣻⣽⣾")
 BUSY_PHRASES: tuple[str, ...] = (
@@ -403,6 +439,13 @@ def extract_fg_color(ansi_line: str) -> str:
         i = 0
         while i < len(parts):
             code = parts[i]
+            if code in {"48", "58"} and i + 1 < len(parts):
+                if parts[i + 1] == "2":
+                    i += 5
+                    continue
+                if parts[i + 1] == "5":
+                    i += 3
+                    continue
             if code == "38" and i + 4 < len(parts) and parts[i + 1] == "2":
                 return ";".join(parts[i : i + 5])
             if code == "38" and i + 2 < len(parts) and parts[i + 1] == "5":
@@ -412,6 +455,45 @@ def extract_fg_color(ansi_line: str) -> str:
                 if (30 <= num <= 37) or (90 <= num <= 97):
                     return code
             i += 1
+    return ""
+
+
+def extract_monochrome_fg_color(ansi_line: str) -> str:
+    """Return the foreground SGR token if the line uses exactly one foreground color.
+
+    Returns empty string for unstyled lines and multi-color gradients (such as
+    winter-2026 seasonal composer dividers).
+    """
+    colors: set[str] = set()
+    for seq in SGR_SEQ_RE.findall(ansi_line):
+        if not seq:
+            continue
+        parts = seq.split(";")
+        i = 0
+        while i < len(parts):
+            code = parts[i]
+            if code in {"48", "58"} and i + 1 < len(parts):
+                if parts[i + 1] == "2":
+                    i += 5
+                    continue
+                if parts[i + 1] == "5":
+                    i += 3
+                    continue
+            if code == "38" and i + 4 < len(parts) and parts[i + 1] == "2":
+                colors.add(";".join(parts[i : i + 5]))
+                i += 5
+                continue
+            if code == "38" and i + 2 < len(parts) and parts[i + 1] == "5":
+                colors.add(";".join(parts[i : i + 3]))
+                i += 3
+                continue
+            if code.isdigit():
+                num = int(code)
+                if (30 <= num <= 37) or (90 <= num <= 97):
+                    colors.add(code)
+            i += 1
+    if len(colors) == 1:
+        return next(iter(colors))
     return ""
 
 
@@ -818,34 +900,101 @@ def _find_agy_prompt_divider_indices(plain_lines: Sequence[str]) -> tuple[int, i
     return None
 
 
+def _find_agy_monochrome_divider_fg(
+    ansi_lines: Sequence[str],
+    plain_lines: Sequence[str],
+    pair: tuple[int, int] | None,
+) -> str:
+    """Return a monochrome divider foreground color, skipping seasonal gradients.
+
+    Priority:
+    1. Prompt box top/bottom divider (when monochrome).
+    2. `/config` Search input underline directly beneath `Search:`.
+    3. Any other monochrome full-width divider below the prompt (e.g. Swarm bar).
+    4. When no prompt box is visible, the bottom-most monochrome divider.
+    """
+    if pair is not None:
+        top, bottom = pair
+        div_fg = extract_monochrome_fg_color(ansi_lines[top]) or extract_monochrome_fg_color(
+            ansi_lines[bottom]
+        )
+        if div_fg:
+            return div_fg
+        for idx in range(bottom + 1, len(plain_lines) - 1):
+            if plain_lines[idx].lstrip().startswith("Search:") and SEARCH_DIVIDER_PLAIN_RE.match(
+                plain_lines[idx + 1]
+            ):
+                sdiv_fg = extract_monochrome_fg_color(ansi_lines[idx + 1])
+                if sdiv_fg:
+                    return sdiv_fg
+        for idx in range(len(plain_lines) - 1, bottom, -1):
+            if DIVIDER_PLAIN_RE.match(plain_lines[idx]):
+                other_fg = extract_monochrome_fg_color(ansi_lines[idx])
+                if other_fg:
+                    return other_fg
+        return ""
+
+    for idx in range(len(plain_lines) - 1, -1, -1):
+        if DIVIDER_PLAIN_RE.match(plain_lines[idx]):
+            div_fg = extract_monochrome_fg_color(ansi_lines[idx])
+            if div_fg:
+                return div_fg
+    return ""
+
+
+def _extract_agy_exited_config_fg(
+    ansi_lines: Sequence[str],
+    plain_lines: Sequence[str],
+) -> str:
+    """Return the foreground SGR token of the latest `⎿ Exited /config` status line."""
+    for idx in range(len(plain_lines) - 1, -1, -1):
+        if not plain_lines[idx].lstrip().startswith("⎿"):
+            continue
+        match = EXITED_CONFIG_FG_RE.search(ansi_lines[idx])
+        if match:
+            return match.group(1)
+    return ""
+
+
 def detect_agy_ansi_theme(captured_ansi: str) -> ThemeDetection:
     ansi_lines = captured_ansi.splitlines()
     plain_lines = [strip_ansi(line) for line in ansi_lines]
     pair = _find_agy_prompt_divider_indices(plain_lines)
 
-    div_fg = ""
     prompt_fg = ""
     if pair is not None:
         top, bottom = pair
-        div_fg = extract_fg_color(ansi_lines[top]) or extract_fg_color(ansi_lines[bottom])
         for idx in range(top + 1, bottom):
             if plain_lines[idx].lstrip().startswith(">"):
                 prompt_fg = extract_fg_color(ansi_lines[idx])
                 break
-    else:
-        for idx in range(len(plain_lines) - 1, -1, -1):
-            if DIVIDER_PLAIN_RE.match(plain_lines[idx]):
-                div_fg = extract_fg_color(ansi_lines[idx])
-                if div_fg:
-                    break
+
+    div_fg = _find_agy_monochrome_divider_fg(ansi_lines, plain_lines, pair)
 
     candidates: tuple[str, ...] = ()
+    exact: str | None = None
     if div_fg and prompt_fg and (div_fg, prompt_fg) in AGY_PALETTE_PAIR_MAP:
         candidates = AGY_PALETTE_PAIR_MAP[(div_fg, prompt_fg)]
+        exact = candidates[0] if len(candidates) == 1 else None
     elif div_fg and div_fg in AGY_DIVIDER_ONLY_MAP:
         candidates = AGY_DIVIDER_ONLY_MAP[div_fg]
+        exact = candidates[0] if len(candidates) == 1 else None
+    else:
+        exited_fg = _extract_agy_exited_config_fg(ansi_lines, plain_lines)
+        if exited_fg and exited_fg in AGY_EXITED_CONFIG_FG_MAP:
+            exited_cands = AGY_EXITED_CONFIG_FG_MAP[exited_fg]
+            if prompt_fg and prompt_fg in AGY_PROMPT_ONLY_MAP:
+                prompt_cands = set(AGY_PROMPT_ONLY_MAP[prompt_fg])
+                intersect = tuple(s for s in exited_cands if s in prompt_cands)
+                candidates = intersect
+            else:
+                candidates = exited_cands
+            exact = candidates[0] if len(candidates) == 1 else None
+        elif prompt_fg and prompt_fg in AGY_PROMPT_ONLY_MAP:
+            # Prompt color alone only narrows the theme family; never mark exact.
+            candidates = AGY_PROMPT_ONLY_MAP[prompt_fg]
+            exact = None
 
-    exact = candidates[0] if len(candidates) == 1 else None
     return ThemeDetection(
         candidates=candidates,
         exact=exact,
@@ -1014,6 +1163,7 @@ def _post_verify_agy_pane(
     target_scheme: str,
     *,
     closed_ok: bool,
+    verified_open_det: ThemeDetection | None = None,
 ) -> tuple[bool, ThemeDetection, str]:
     cap_ansi = tmux.capture_pane(pane_id, ansi=True)
     cap_plain = strip_ansi(cap_ansi)
@@ -1031,8 +1181,19 @@ def _post_verify_agy_pane(
         return False, det, f"prompt not clean after switch: {prompt_lines}"
 
     if target_scheme in AGY_UNIQUE_ANSI_SCHEMES:
-        if det.exact != target_scheme:
-            return False, det, f"ANSI post-check mismatch: expected {target_scheme}, got {det.label}"
+        if det.exact == target_scheme:
+            return True, det, ""
+        # Narrow short seasonal panes (e.g. 24x15) may push "Exited /config" off-screen
+        # once a banner sits above the composer; accept only when live /config ANSI
+        # already verified the exact scheme and post-close family does not contradict it.
+        if (
+            det.exact is None
+            and verified_open_det is not None
+            and verified_open_det.exact == target_scheme
+            and (not det.candidates or target_scheme in det.candidates)
+        ):
+            return True, verified_open_det, ""
+        return False, det, f"ANSI post-check mismatch: expected {target_scheme}, got {det.label}"
     else:
         if det.candidates and target_scheme not in det.candidates:
             return False, det, f"ANSI palette family mismatch: expected {target_scheme}, got {det.label}"
@@ -1232,6 +1393,7 @@ def switch_agy_pane(
         pane.pane_id,
         target_scheme,
         closed_ok=closed_ok,
+        verified_open_det=last_det,
     )
     if not ok:
         result["status"] = "failed"

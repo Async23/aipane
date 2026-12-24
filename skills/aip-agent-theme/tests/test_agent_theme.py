@@ -730,6 +730,244 @@ class AgyTests(unittest.TestCase):
             self.assertFalse(tmux.panes["%362"]["settings_open"])
 
 
+class AgySeasonalBorderTests(unittest.TestCase):
+    GRADIENT_DIV = (
+        "\x1b[38;2;108;148;26m─────"
+        "\x1b[38;2;56;146;44m─"
+        "\x1b[38;2;20;150;96m──"
+        "\x1b[38;2;15;147;133m─"
+        "\x1b[38;2;33;135;190m─"
+        "\x1b[38;2;81;121;204m─"
+        "\x1b[38;2;139;105;200m───"
+        "\x1b[38;2;119;92;197m──"
+    )
+
+    EXITED_TC: dict[str, str] = {
+        "terminal": "37",
+        "light": "38;2;60;64;67",
+        "solarized light": "38;2;88;110;117",
+        "colorblind-friendly light": "38;2;60;64;67",
+        "dark": "38;2;189;193;198",
+        "solarized dark": "38;2;147;161;161",
+        "colorblind-friendly dark": "38;2;189;193;198",
+        "tokyo night": "38;2;154;165;206",
+        "adaptive": "37",
+    }
+
+    EXITED_256: dict[str, str] = {
+        "terminal": "37",
+        "light": "38;5;238",
+        "solarized light": "38;5;60",
+        "colorblind-friendly light": "38;5;238",
+        "dark": "38;5;146",
+        "solarized dark": "38;5;109",
+        "colorblind-friendly dark": "38;5;146",
+        "tokyo night": "38;5;110",
+        "adaptive": "37",
+    }
+
+    PALETTES_256: dict[str, tuple[str, str]] = {
+        "terminal": ("90", "94"),
+        "light": ("38;5;253", "38;5;69"),
+        "solarized light": ("38;5;254", "38;5;32"),
+        "colorblind-friendly light": ("38;5;253", "38;5;69"),
+        "dark": ("38;5;238", "38;5;111"),
+        "solarized dark": ("38;5;23", "38;5;32"),
+        "colorblind-friendly dark": ("38;5;238", "38;5;111"),
+        "tokyo night": ("38;5;239", "38;5;111"),
+        "adaptive": ("90", "94"),
+    }
+
+    def _render_seasonal(
+        self,
+        scheme: str,
+        *,
+        use_256: bool = False,
+        include_swarm_div: bool = False,
+        include_exited: bool = False,
+        exited_wrapped: bool = False,
+        settings_open: bool = False,
+        search_div_len: int = 20,
+        search_text: str = "color",
+        display_val: str | None = None,
+        prompt_sgr_override: str | None = None,
+        above_extra: list[str] | None = None,
+    ) -> str:
+        div_sgr, prompt_sgr = (self.PALETTES_256 if use_256 else AGY_PALETTES_TC)[scheme]
+        if prompt_sgr_override is not None:
+            prompt_sgr = prompt_sgr_override
+        exited_sgr = (self.EXITED_256 if use_256 else self.EXITED_TC)[scheme]
+        lines: list[str] = list(above_extra or [])
+        if include_exited:
+            msg = "Exited /config" if exited_wrapped else "Exited /config command"
+            lines.append(f"\x1b[1m\x1b[{prompt_sgr}m> /config\x1b[0m")
+            lines.append(f"\x1b[1m\x1b[{prompt_sgr}m  ⎿  \x1b[0m\x1b[{exited_sgr}m{msg}\x1b[39m")
+        lines.append(self.GRADIENT_DIV)
+        lines.append(f"\x1b[{prompt_sgr}m>\x1b[39m")
+        lines.append(self.GRADIENT_DIV)
+        if settings_open:
+            lines.append("Settings")
+            lines.append("")
+            lines.append(f"  Search: {search_text}")
+            lines.append(f"          \x1b[{div_sgr}m" + ("─" * search_div_len) + "\x1b[39m")
+            lines.append("")
+            val = scheme if display_val is None else display_val
+            lines.append(f"> Color Scheme {val}")
+        else:
+            if include_swarm_div:
+                lines.append("  ● Swarm(demo)  Done")
+                lines.append(f"\x1b[{div_sgr}m" + ("─" * 40) + "\x1b[39m")
+            lines.append("  ~  Gemini Neon xhigh  ctx 10%")
+        return "\n".join(lines)
+
+    def test_extract_monochrome_fg_color_rejects_gradients_and_bg(self) -> None:
+        self.assertEqual(mod.extract_monochrome_fg_color(self.GRADIENT_DIV), "")
+        self.assertEqual(mod.extract_monochrome_fg_color("─" * 20), "")
+        self.assertEqual(
+            mod.extract_monochrome_fg_color("\x1b[38;2;238;232;213m──────────\x1b[39m"),
+            "38;2;238;232;213",
+        )
+        # Background RGB bytes 30/31/32 must not be mistaken for ANSI fg codes 30-37.
+        self.assertEqual(
+            mod.extract_monochrome_fg_color("\x1b[48;2;30;31;32m──────────\x1b[49m"),
+            "",
+        )
+
+    def test_detect_seasonal_via_search_divider_swarm_divider_and_exited_line(self) -> None:
+        for use_256 in (False, True):
+            for scheme in mod.AGY_CANONICAL_SCHEMES:
+                # 1. /config Search underline works even in very narrow panes (8 dashes)
+                det_search = mod.detect_agy_ansi_theme(
+                    self._render_seasonal(
+                        scheme, use_256=use_256, settings_open=True, search_div_len=8
+                    )
+                )
+                # 2. Swarm bottom monochrome divider
+                det_swarm = mod.detect_agy_ansi_theme(
+                    self._render_seasonal(scheme, use_256=use_256, include_swarm_div=True)
+                )
+                # 3. Full and wrapped Exited /config status line
+                det_exit = mod.detect_agy_ansi_theme(
+                    self._render_seasonal(scheme, use_256=use_256, include_exited=True)
+                )
+                det_wrap = mod.detect_agy_ansi_theme(
+                    self._render_seasonal(
+                        scheme, use_256=use_256, include_exited=True, exited_wrapped=True
+                    )
+                )
+                for label, det in (
+                    ("search", det_search),
+                    ("swarm", det_swarm),
+                    ("exit", det_exit),
+                    ("wrap", det_wrap),
+                ):
+                    if scheme in mod.AGY_UNIQUE_ANSI_SCHEMES:
+                        self.assertEqual(det.exact, scheme, f"{label} 256={use_256} {scheme}: {det}")
+                    else:
+                        self.assertIsNone(det.exact, f"{label} 256={use_256} {scheme}: {det}")
+                        self.assertIn(scheme, det.candidates, f"{label} 256={use_256} {scheme}: {det}")
+
+        # Cross-context disambiguation: 38;2;60;64;67 / 38;5;238 means light family on
+        # "Exited /config" but dark family on dividers.
+        self.assertEqual(
+            mod.detect_agy_ansi_theme(
+                self._render_seasonal("light", include_exited=True)
+            ).candidates,
+            ("light", "colorblind-friendly light"),
+        )
+        self.assertEqual(
+            mod.detect_agy_ansi_theme(
+                self._render_seasonal("dark", include_swarm_div=True)
+            ).candidates,
+            ("dark", "colorblind-friendly dark"),
+        )
+
+        # Prompt-only fallback narrows family without setting exact.
+        det_prompt_only = mod.detect_agy_ansi_theme(self._render_seasonal("solarized light"))
+        self.assertIsNone(det_prompt_only.exact)
+        self.assertEqual(det_prompt_only.candidates, ("solarized dark", "solarized light"))
+
+        # Quoted text without `⎿` prefix must not be mistaken for Exited /config.
+        det_quoted = mod.detect_agy_ansi_theme(
+            self._render_seasonal(
+                "solarized light",
+                above_extra=["\x1b[38;2;147;161;161mExited /config command\x1b[39m"],
+            )
+        )
+        self.assertIsNone(det_quoted.exact)
+
+        # Contradicting prompt and Exited /config colors produce empty candidates.
+        det_conflict = mod.detect_agy_ansi_theme(
+            self._render_seasonal(
+                "solarized dark",
+                include_exited=True,
+                prompt_sgr_override="38;2;138;180;248",
+            )
+        )
+        self.assertIsNone(det_conflict.exact)
+        self.assertEqual(det_conflict.candidates, ())
+
+    def test_seasonal_switch_narrow_and_missing_post_exit(self) -> None:
+        # Simulate a narrow 21x31 winter-2026 pane with hard-clipped "solari" in /config
+        # and no visible Exited /config line after closing (e.g. pushed off-screen by banner).
+        order = list(mod.AGY_CANONICAL_SCHEMES)
+        state = {"scheme": "solarized dark", "open": False, "search": ""}
+        owner = self
+
+        class SeasonalTmux:
+            def capture_pane(self, pane_id: str, *, ansi: bool = False) -> str:
+                txt = owner._render_seasonal(
+                    state["scheme"],
+                    settings_open=state["open"],
+                    search_text=state["search"],
+                    search_div_len=11,
+                    display_val=state["scheme"][:6],
+                )
+                return txt if ansi else mod.strip_ansi(txt)
+
+            def send_literal(self, pane_id: str, text: str) -> None:
+                if state["open"]:
+                    state["search"] += text
+
+            def send_key(self, pane_id: str, key: str) -> None:
+                if key == "Enter" and not state["open"]:
+                    state["open"] = True
+                elif key == "Right" and state["open"]:
+                    idx = order.index(state["scheme"])
+                    state["scheme"] = order[(idx + 1) % len(order)]
+                elif key == "Escape":
+                    if state["search"]:
+                        state["search"] = ""
+                    else:
+                        state["open"] = False
+
+        pane = _make_pane("%35", agent="agy", width=21, height=31)
+        res = mod.switch_agy_pane(SeasonalTmux(), pane, "solarized light", sleep_fn=lambda _: None)
+        self.assertEqual(res["status"], "switched", res)
+        self.assertEqual(state["scheme"], "solarized light")
+
+        # Post-verify still rejects a contradicting post-close Exited /config color even
+        # when the open /config frame matched target_scheme.
+        open_det = mod.detect_agy_ansi_theme(
+            self._render_seasonal("solarized light", settings_open=True, search_div_len=11)
+        )
+
+        class ContradictTmux:
+            def capture_pane(self, pane_id: str, *, ansi: bool = False) -> str:
+                txt = owner._render_seasonal("solarized dark", include_exited=True)
+                return txt if ansi else mod.strip_ansi(txt)
+
+        ok, _, err = mod._post_verify_agy_pane(
+            ContradictTmux(),
+            "%35",
+            "solarized light",
+            closed_ok=True,
+            verified_open_det=open_det,
+        )
+        self.assertFalse(ok)
+        self.assertIn("ANSI post-check mismatch", err)
+
+
 # ---------------------------------------------------------------------------
 # Unit tests: Codex detection, readiness & state machine
 # ---------------------------------------------------------------------------
