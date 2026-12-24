@@ -934,7 +934,7 @@ def _build_dynamic_binds(
     binds: list[str] = []
 
     row_key = "key={1}; "
-    clear_pending = ""
+    on_change = ""
     if bindings.refresh_with_key:
         # The old list may still be on screen, or the new one may have
         # arrived without its load event. In both cases the intended row
@@ -945,7 +945,25 @@ def _build_dynamic_binds(
             'if [ -n "$pending" ]; then key=$pending; FZF_POS=$p; fi; fi; '
         )
         # A changed search has its own result set and cursor.
-        clear_pending = f'if [ -f {move} ]; then rm -f {move}; fi; '
+        on_change = f'if [ -f {move} ]; then rm -f {move}; fi; '
+
+    wait_for_reload = ""
+    if page.model_search:
+        # fzf can process Enter from the same paste before replacing the old
+        # matches. Queue it for this search only. A new edit cancels it.
+        pending = _sh_quote(bindings.state_file.parent / "search.pending")
+        on_change += f'echo searching > {pending}; '
+        binds.append(
+            f'--bind=enter:transform:if [ -s {pending} ]; then echo enter > {pending}; '
+            'else echo accept-non-empty; fi'
+        )
+        binds.append(
+            f'--bind=result:transform:if [ -s {pending} ]; then read -r state < {pending}; '
+            f': > {pending}; if [ "$state" = enter ]; then echo accept-non-empty; fi; fi'
+        )
+        # Auto-expansion can first return a match from the old model list.
+        # Only the reloaded list contains the requested effort.
+        wait_for_reload = 'case "$out" in *reload-sync*) printf "unbind(result)+" ;; esac; '
 
     def step_cmd(delta: int) -> str:
         if use_socket:
@@ -1052,6 +1070,7 @@ def _build_dynamic_binds(
                 f"{token_check}"
                 f'if [ "$has_tok" = "1" ] || [ -f {auto_flag} ]; then '
                 f"out=$({sync_query_cmd()}); "
+                f"{wait_for_reload}"
                 f"{_sh_append_footer('out', is_flat_expr)}; "
                 "else "
                 "_f 0; "
@@ -1083,7 +1102,7 @@ def _build_dynamic_binds(
                 "fi"
             )
         search = fzf_action("transform-search", _model_search()) + "+" if page.model_search else ""
-        binds.append(f"--bind=change:{search}transform:{clear_pending}{change_script}")
+        binds.append(f"--bind=change:{search}transform:{on_change}{change_script}")
 
         # Layered Esc: clear query -> collapse flat view -> abort.
         esc_script = (
@@ -1099,7 +1118,7 @@ def _build_dynamic_binds(
         )
         binds.append(f"--bind=esc:transform:{esc_script}")
     else:
-        binds.append(f"--bind=change:transform:{clear_pending}{footer_fn}_f 0")
+        binds.append(f"--bind=change:transform:{on_change}{footer_fn}_f 0")
         binds.append(
             '--bind=esc:transform:if [ -n "$FZF_QUERY" ]; then '
             "printf '%s' 'clear-query'; else printf '%s' 'abort'; fi"
@@ -1350,6 +1369,10 @@ def select_with_fzf(
     else:
         load_actions.append(f"pos({default_index})+unbind(load)")
 
+    if bindings is not None and page.model_search:
+        # A result suppressed during auto-expansion may already be in the
+        # same event batch as load. Consume a queued Enter after restoring pos.
+        load_actions.append("rebind(result)+trigger(result)")
     if bindings is not None and bindings.render_on_resize:
         # A streaming reload-sync can cache the previous header. Refresh it once
         # the resized rows have loaded, after any requested position is applied.

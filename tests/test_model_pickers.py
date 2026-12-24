@@ -258,6 +258,26 @@ class PickerParityTests(unittest.TestCase):
                     self.assertTrue(args[args.index("--model") + 1].endswith(expected), args[:4])
 
     @unittest.skipUnless(shutil.which("fzf"), "requires fzf")
+    def test_enter_immediately_after_paste_uses_the_new_results(self):
+        self.write_version_catalog()
+        for tool, flag in (("c", "--effort"), ("p", "--thinking"), ("m", None)):
+            with self.subTest(tool=tool, query="32"):
+                picker = self.open_picker(tool)
+                args = self.launch(picker, b"\x1b[200~32\x1b[201~\r")
+                self.assertTrue(args[args.index("--model") + 1].endswith("kimi-k3.2-flash"), args)
+            with self.subTest(tool=tool, query="32 flash xh"):
+                picker = self.open_picker(tool, helper=True)
+                # An unmatched paste must not confirm the previous default.
+                picker.send(b"\x1b[200~missing\x1b[201~\r")
+                picker.wait_for("0/3")
+                args = self.launch(picker, b"\x15\x1b[200~32 flash xh\x1b[201~\r")
+                self.assertTrue(args[args.index("--model") + 1].endswith("kimi-k3.2-flash"), args)
+                if flag:
+                    self.assertEqual(args[args.index(flag) + 1], "xhigh")
+                else:
+                    self.assertEqual(len(args), 2)
+
+    @unittest.skipUnless(shutil.which("fzf"), "requires fzf")
     def test_compact_version_combines_with_name_and_effort_across_refresh(self):
         for tool, flag in (("c", "--effort"), ("p", "--thinking"), ("m", None)):
             with self.subTest(tool=tool):
