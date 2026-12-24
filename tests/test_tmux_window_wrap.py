@@ -4713,7 +4713,7 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
         _, master_fd = self.attach_client(width=100)
         self.wait_for_active_label(master_fd, "1:手册", timeout=3)
         command = json.loads(captured_path.read_text())
-        # Stop automatic redraw jobs so each replay has an exact before/after.
+        # Stop scheduling automatic redraws. Already launched jobs can still finish.
         self.tmux("set-option", "-t", self.session_id, "status", "off")
         pane = self.tmux(
             "display-message", "-p", "-t", "wrap:1", "#{pane_id}",
@@ -4745,6 +4745,13 @@ class WindowWrapTmuxIntegrationTests(unittest.TestCase):
             command.replace("#{@tmux-window-wrap-activity-dark-active}", work, 1),
             command.replace("#{E:@tmux-window-wrap-tone-anchors}", work, 1),
         ]
+        # Commit a complete frame above the request IDs from client startup.
+        # A late background render can no longer change the baseline while
+        # we measure whether each incomplete command leaves it untouched.
+        self.tmux("set-option", "-t", self.session_id, "@tmux-window-wrap-render-request", "999")
+        self.tmux("run-shell", "-t", pane, command)
+        self.assertEqual(state().split("|", 2)[:2], ["0", "999"])
+
         for request, partial in enumerate(timed_out, start=1000):
             with self.subTest(request=request):
                 self.tmux(
