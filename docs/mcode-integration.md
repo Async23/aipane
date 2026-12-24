@@ -37,11 +37,24 @@ passes through as a single `--model` value. The picker remembers its last choice
 until the native default changes. `AIPANE_MCODE_DEFAULT_MODEL` can pin a preferred
 row. Neither action changes the native account or `defaultModel`.
 
+Press `Ctrl+R` to reload the local catalog and billing labels while keeping
+the current search. Press `Ctrl+T` to see available effort levels. A search
+such as `kimi xh` also opens this view and finds models that declare `xhigh`.
+The preview shows the configured effort, context options, output limit,
+input types and global compaction threshold when available. Search for
+`image` to find models that declare image input. Press `Esc` to clear the
+query, return to the main list, then cancel. The text menu accepts a number,
+a search phrase or `r` to refresh.
+
+Both views launch the highlighted model with `--model` alone. Effort search
+filters the list. Interactive `mcode` 0.9.2 takes `--effort` only in its
+`exec` subcommand. To change effort after launch, use the native `/model`
+menu, which can persist a new default. The launcher leaves `config.yaml`
+and global compaction settings untouched. See the
+[comparison of all three launch menus](model-inventory.md#启动菜单能力对照).
+
 Explicit arguments, `ai -r m`, selections from `ai all` and non-interactive
-calls bypass the picker. The preview shows supported effort levels. Use the
-native `/model` menu to change effort in an interactive session. The CLI's
-`exec` effort option does not apply to the TUI. Compaction stays under MiniMax
-Code's native settings.
+calls bypass the picker.
 
 For local gateway routes shared with Claude Code and Pi, follow the
 [model inventory guide](model-inventory.md). Those routes use environment

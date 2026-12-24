@@ -194,6 +194,10 @@ class ModelCandidate:
     needs_dsh_patch: bool = False
     dsh_provider: str = ""
     dsh_model: str = ""
+    max_tokens: int = 0
+    inputs: tuple[str, ...] = ()
+    context_options: tuple[int, ...] = ()
+    compaction_trigger: int | float | None = None
 
 
 @dataclass(frozen=True)
@@ -1320,8 +1324,13 @@ def _load_mcode(
         items, _ = _load_mcode_legacy(env, home)
         return items, ["未安装 PyYAML，MiniMax Code 仅扫描基础目录"]
     default = _clean_str(cfg.get("defaultModel"))
-    default_effort = _clean_str((cfg.get("defaultModelThinking") or {}).get("effort"))
+    prefs = cfg.get("defaultModelThinking")
+    default_effort = _clean_str(prefs.get("effort")) if isinstance(prefs, dict) else ""
     default_ctx = _safe_int(cfg.get("defaultModelContextWindow"))
+    management = cfg.get("contextManagement")
+    trigger = management.get("compactionTriggerAt") if isinstance(management, dict) else None
+    if not (type(trigger) is int and trigger > 0 or type(trigger) is float and 0 < trigger <= 1):
+        trigger = None
     candidates: list[ModelCandidate] = []
     seen: set[str] = set()
     for section, prefix in (("provider", ""), ("custom_provider", "custom_provider:")):
@@ -1348,11 +1357,27 @@ def _load_mcode(
                 hidden = prov.get("enabled") is False or info.get("enabled") is False
                 if hidden and not include_hidden:
                     continue
-                thinking = info.get("thinking") or {}
-                efforts = tuple(x for x in thinking.get("effortOptions", []) if isinstance(x, str))
+                thinking = info["thinking"] if isinstance(info.get("thinking"), dict) else {}
+                raw_levels = thinking.get("effortOptions")
+                efforts = tuple(dict.fromkeys(
+                    x.strip() for x in raw_levels if isinstance(x, str) and x.strip()
+                )) if isinstance(raw_levels, list) else ()
                 eff = _clean_str(thinking.get("defaultEffort"))
                 is_default = default == full_id or (not prefix and default == mid)
-                ctx = _safe_int((info.get("limit") or {}).get("context"))
+                limits = info["limit"] if isinstance(info.get("limit"), dict) else {}
+                ctx = _safe_int(limits.get("context"))
+                sizes = info.get("contextWindowOptions")
+                windows = tuple(dict.fromkeys(
+                    x for x in sizes if type(x) is int and x > 0
+                )) if isinstance(sizes, list) else ()
+                modalities = info.get("modalities")
+                inputs = modalities.get("input") if isinstance(modalities, dict) else None
+                capabilities = info.get("capabilities")
+                if not isinstance(inputs, list) and isinstance(capabilities, dict):
+                    if capabilities.get("support_image") is True:
+                        inputs = ["text", "image"]
+                    elif capabilities.get("support_image") is False:
+                        inputs = ["text"]
                 if is_default:
                     ctx = max(default_ctx, ctx)
                     eff = default_effort or eff
@@ -1370,6 +1395,9 @@ def _load_mcode(
                     provider=provider, route=provider, route_label=label, hidden=hidden,
                     default_effort=eff if eff != "default" else "", supported_efforts=efforts,
                     context_window=ctx, is_default_route=not prefix, is_tool_default=is_default,
+                    max_tokens=_safe_int(limits.get("output")), context_options=windows,
+                    inputs=tuple(x for x in inputs if isinstance(x, str)) if isinstance(inputs, list) else (),
+                    compaction_trigger=trigger,
                     launch_args=("--model", full_id), search_extra=f"{mid} {full_id} {label}",
                 ))
     if model_config.safe_id(default) and default not in seen and not any(c.is_tool_default for c in candidates):

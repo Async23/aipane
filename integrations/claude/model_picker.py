@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 import json
 import os
 from pathlib import Path
@@ -22,8 +22,10 @@ if _LIB_DIR not in sys.path:
     sys.path.insert(0, _LIB_DIR)
 
 import compaction_sync
+import model_config
 import tui_picker
-from tui_picker import cell, cell_width, display_text
+from cliproxy_efforts import picker_routes
+from tui_picker import cell, cell_width, compact_tokens, display_text
 
 
 SETTINGS_EFFORT_LEVELS = ("low", "medium", "high", "xhigh")
@@ -34,40 +36,12 @@ EFFORT_SHORT_MAP: dict[str, str] = {
     "medium": "med",
     "xhigh": "xh",
 }
-EFFORT_ALIASES: dict[str, str] = {
-    "default": "default",
-    "auto": "default",
-    "默认": "default",
-    "low": "low",
-    "med": "medium",
-    "medium": "medium",
-    "high": "high",
-    "xh": "xhigh",
-    "xhigh": "xhigh",
-    "extra": "xhigh",
-    "extra_high": "xhigh",
-    "max": "max",
+EFFORT_SEARCH_SYNONYMS = {
+    level: " ".join(tui_picker.EFFORT_SEARCH_TERMS[level]) for level in ("default", *NATIVE_EFFORT_LEVELS)
 }
-EFFORT_SEARCH_SYNONYMS: dict[str, str] = {
-    "default": "default auto 默认",
-    "low": "low",
-    "medium": "medium med",
-    "high": "high",
-    "xhigh": "xhigh xh extra",
-    "max": "max",
-}
-AUTO_FLAT_TOKENS: tuple[str, ...] = (
-    "default",
-    "auto",
-    "low",
-    "med",
-    "medium",
-    "high",
-    "xh",
-    "xhigh",
-    "extra",
-    "max",
-)
+EFFORT_ALIASES = {alias: level for level, terms in EFFORT_SEARCH_SYNONYMS.items() for alias in terms.split()}
+EFFORT_ALIASES["extra_high"] = "xhigh"
+AUTO_FLAT_TOKENS = tuple(EFFORT_ALIASES)
 SOURCE_LABELS: dict[str, str] = {
     "env": EFFORT_ENV,
     "cli": "CLI --effort",
@@ -85,11 +59,11 @@ BORDER_LABEL_MODEL = " Claude Code · 选择模型 "
 BORDER_LABEL_FLAT = " Claude Code · 全部档位 "
 GHOST_TEXT = "模型名，或模型名加档位"
 
-EMPTY_HINT_WIDE = "↑/↓ 选 · ←/→ 调档 · Ctrl+O 压缩 · Ctrl+T 展开 · Enter 启动 · Esc"
+EMPTY_HINT_WIDE = "↑/↓ 选 · ←/→ 调档 · Ctrl+O 压缩 · Ctrl+T 展开 · Ctrl+R 刷新 · Enter"
 EMPTY_HINT_NARROW = "←/→ 调档 · Ctrl+O 压缩 · Enter · Esc"
 ACTIVE_HINT_WIDE = "↑/↓ 选 · ←/→ 调档 · Ctrl+O 压缩 · Enter 启动 · Esc 清空 · Ctrl+C 取消"
 ACTIVE_HINT_NARROW = "↑/↓ 选 · ←/→ 调档 · Esc 清空 · Enter"
-FLAT_EMPTY_HINT_WIDE = "↑/↓ 选 · Ctrl+O 压缩 · Ctrl+T 返回 · Enter 启动 · Esc 返回"
+FLAT_EMPTY_HINT_WIDE = "↑/↓ 选 · Ctrl+O 压缩 · Ctrl+T 按模型 · Ctrl+R 刷新 · Enter · Esc 返回"
 FLAT_EMPTY_HINT_NARROW = "Ctrl+O 压缩 · Enter · Esc 返回"
 FLAT_ACTIVE_HINT_WIDE = "↑/↓ 选 · Ctrl+O 压缩 · Enter 启动 · Esc 清空 · Ctrl+C 取消"
 FLAT_ACTIVE_HINT_NARROW = "↑/↓ 选 · Esc 清空 · Enter 启动"
@@ -120,38 +94,13 @@ class ModelEntry:
     initial_source: str
     base_effort: str
     compaction_override_note: str = ""
+    inventory_provider: str = ""
+    max_tokens: int = 0
+    inputs: tuple[str, ...] = ()
 
 
 def _entry_from_dict(item: Mapping[str, Any]) -> ModelEntry:
-    return ModelEntry(
-        index=int(item["index"]),
-        model=str(item["model"]),
-        label=str(item["label"]),
-        description=str(item["description"]),
-        context_tokens=int(item["context_tokens"]),
-        auto_compact_window=item["auto_compact_window"],
-        billing_source=str(item["billing_source"]),
-        provider=str(item["provider"]),
-        levels=tuple(item["levels"]),
-        initial_effort=str(item["initial_effort"]),
-        initial_source=str(item["initial_source"]),
-        base_effort=str(item["base_effort"]),
-        compaction_override_note=str(item.get("compaction_override_note") or ""),
-    )
-
-
-def compact_tokens(value: int) -> str:
-    # Binary-configured tiers (e.g. 1,048,576 = 1M, 524,288 = 512K) display as
-    # clean labels in the list while exact counts stay visible in the preview.
-    if value >= 1_048_576 and value % 1_048_576 == 0:
-        return f"{value // 1_048_576}M"
-    if value >= 1_000_000:
-        return f"{value / 1_000_000:g}M"
-    if value >= 1_024 and value % 1_024 == 0 and value % 1_000 != 0:
-        return f"{value // 1_024}K"
-    if value >= 1_000:
-        return f"{value / 1_000:g}K"
-    return str(value)
+    return ModelEntry(**{**item, "levels": tuple(item["levels"]), "inputs": tuple(item.get("inputs", ()))})
 
 
 def canonical_effort(value: object) -> str | None:
@@ -281,6 +230,21 @@ def _compaction_override_note(
     return ""
 
 
+def _inventory_metadata() -> dict[str, dict]:
+    """Optional display information, never a source of Claude routes or effort levels."""
+    try:
+        rows = model_config.read_registry(os.environ, Path.home()).get("models")
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(rows, list):
+        return {}
+    return {
+        row["id"]: row for row in rows
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+        and "c" in str(row.get("targets", "cpm"))
+    }
+
+
 def _build_entries(
     choices: list[dict],
     models: Mapping[str, Mapping[str, Any]],
@@ -294,9 +258,15 @@ def _build_entries(
     is_resume: bool = False,
 ) -> tuple[ModelEntry, ...]:
     entries: list[ModelEntry] = []
+    inventory = _inventory_metadata()
     for idx, option in enumerate(choices, 1):
         model = option["model"]
         route = models[model]
+        info = inventory.get(model, {})
+        if ((info.get("claude_provider") or "") != (route.get("provider") or "")
+                or info.get("context") != route.get("context_tokens")):
+            info = {}
+        inputs = info.get("input")
         levels, initial, source, base_effort = resolve_model_effort(
             model,
             route,
@@ -333,6 +303,9 @@ def _build_entries(
                 initial_source=source,
                 base_effort=base_effort,
                 compaction_override_note=override_note,
+                inventory_provider=display_text(info.get("provider") or ""),
+                max_tokens=info["output"] if type(info.get("output")) is int else 0,
+                inputs=tuple(display_text(x) for x in inputs if isinstance(x, str)) if isinstance(inputs, list) else (),
             )
         )
     return tuple(entries)
@@ -341,6 +314,28 @@ def _build_entries(
 def _effort_display_token(level: str) -> str:
     short = EFFORT_SHORT_MAP.get(level, level)
     return short.upper() if short.isascii() else short
+
+
+def _picker_overrides(extra: Mapping[str, Any] | None) -> dict:
+    """Whitelist only presentation/effort fields for the standalone fzf helper."""
+    def model_fields(data: Mapping) -> dict:
+        return {key: data[key] for key in ("effortLevel", "autoCompactWindow")
+                if isinstance(data.get(key), (str, int))}
+
+    extra = extra or {}
+    values = model_fields(extra)
+    models = extra.get("modelSettings")
+    if isinstance(models, Mapping):
+        values["modelSettings"] = {key: model_fields(row) for key, row in models.items() if isinstance(row, Mapping)}
+    env = extra.get("env")
+    if isinstance(env, Mapping):
+        values["env"] = {key: env[key] for key in (EFFORT_ENV, "CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+                         if isinstance(env.get(key), (str, int))}
+        # Never send credentials from a different gateway when --settings
+        # overrides the connection used for the initial discovery.
+        if any(key in env for key in ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")):
+            values["keep_discovered_levels"] = True
+    return values
 
 
 class ClaudePickerSession:
@@ -354,6 +349,8 @@ class ClaudePickerSession:
         default_badge: str = "默认",
         is_resume: bool = False,
         cli_effort: str | None = None,
+        cli_autocompact: str | None = None,
+        overrides: dict | None = None,
         columns: int | None = None,
         color: bool | None = None,
         workdir: Path | None = None,
@@ -367,6 +364,8 @@ class ClaudePickerSession:
         self.default_badge = display_text(default_badge) or "默认"
         self.is_resume = is_resume
         self.cli_effort = cli_effort
+        self.cli_autocompact = cli_autocompact
+        self.overrides = overrides or {}
         self._columns = columns
         self.color = tui_picker.color_enabled() if color is None else color
         self.workdir = workdir
@@ -399,28 +398,13 @@ class ClaudePickerSession:
         if self.state_file is None:
             return
         payload = {
-            "entries": [
-                {
-                    "index": e.index,
-                    "model": e.model,
-                    "label": e.label,
-                    "description": e.description,
-                    "context_tokens": e.context_tokens,
-                    "auto_compact_window": e.auto_compact_window,
-                    "billing_source": e.billing_source,
-                    "provider": e.provider,
-                    "levels": list(e.levels),
-                    "initial_effort": e.initial_effort,
-                    "initial_source": e.initial_source,
-                    "base_effort": e.base_effort,
-                    "compaction_override_note": e.compaction_override_note,
-                }
-                for e in self.entries
-            ],
+            "entries": [asdict(entry) for entry in self.entries],
             "default_model": self.default_model,
             "default_badge": self.default_badge,
             "is_resume": self.is_resume,
             "cli_effort": self.cli_effort,
+            "cli_autocompact": self.cli_autocompact,
+            "overrides": self.overrides,
             "columns": self._columns,
             "color": self.color,
             "active_efforts": self.active_efforts,
@@ -437,11 +421,13 @@ class ClaudePickerSession:
         self.active_efforts = dict(data.get("active_efforts", self.active_efforts))
         self.stepped_models = set(data.get("stepped_models", ()))
         raw_entries = data.get("entries")
-        if isinstance(raw_entries, list) and len(raw_entries) == len(self.entries):
+        if isinstance(raw_entries, list) and raw_entries:
             updated = tuple(_entry_from_dict(item) for item in raw_entries)
             self.entries = updated
             self.by_index = {e.index: e for e in updated}
             self.by_model = {e.model: e for e in updated}
+            self.default_model = data["default_model"]
+            self.default_badge = data["default_badge"]
 
     @classmethod
     def load_state(cls, state_file: Path) -> ClaudePickerSession:
@@ -453,6 +439,8 @@ class ClaudePickerSession:
             default_badge=str(data.get("default_badge", "默认")),
             is_resume=bool(data.get("is_resume", False)),
             cli_effort=data.get("cli_effort"),
+            cli_autocompact=data.get("cli_autocompact"),
+            overrides=data.get("overrides"),
             columns=data.get("columns"),
             color=bool(data.get("color", False)),
             workdir=state_file.parent,
@@ -465,6 +453,73 @@ class ClaudePickerSession:
             (self.manual_flat_flag is not None and self.manual_flat_flag.exists())
             or (self.auto_flat_flag is not None and self.auto_flat_flag.exists())
         )
+
+    def refresh(self) -> bool:
+        paths = compaction_sync.resolve_paths()
+        settings = compaction_sync._read_json_dict(paths.claude_settings_path)
+        metadata = compaction_sync._read_json_dict(paths.claude_routing_path)
+        if not settings or not metadata or not isinstance(metadata.get("models"), dict):
+            return False
+        try:
+            options = settings["modelPicker"]["options"]
+            choices = [row for row in options if row.get("model") in metadata["models"]]
+            if not choices:
+                return False
+            if self.overrides.get("keep_discovered_levels"):
+                routes = metadata["models"]
+                for model, route in routes.items():
+                    old = self.by_model.get(model)
+                    if old and not old.provider and not route.get("provider"):
+                        route.setdefault("effort_levels", old.levels)
+            else:
+                routes = picker_routes(metadata, settings, self.overrides)
+            state = compaction_sync._read_json_dict(paths.claude_dir / "model-picker-state.json") or {}
+            entries = _build_entries(
+                choices, routes, settings=settings, extra=self.overrides,
+                cli_effort=self.cli_effort, cli_autocompact=self.cli_autocompact, is_resume=self.is_resume,
+                remembered_efforts=state.get("effort_by_model"),
+                remembered_base_efforts=state.get("base_effort_by_model"),
+            )
+        except (KeyError, TypeError, ValueError, AttributeError, OSError):
+            return False
+        # Preserve manual edits by model identity, never by a stale row number.
+        self.entries = entries
+        self.by_index = {e.index: e for e in entries}
+        self.by_model = {e.model: e for e in entries}
+        self.stepped_models = {
+            e.model for e in entries if e.model in self.stepped_models
+            and self.active_efforts.get(e.model) in e.levels
+        }
+        self.active_efforts = {
+            e.model: self.active_efforts[e.model] if e.model in self.stepped_models else e.initial_effort
+            for e in entries
+        }
+        if self.default_model not in self.by_model or self.default_badge == "默认":
+            model = settings.get("model")
+            self.default_model = model if isinstance(model, str) and model in self.by_model else entries[0].model
+            self.default_badge = "默认"
+        self.save_state()
+        return True
+
+    def refresh_view(self, key: str, query: str) -> str:
+        old = self._entry_from_key(key)
+        refreshed = self.refresh()
+        if refreshed and not key and not self._is_flat_active() and self._should_auto_flat(query):
+            assert self.auto_flat_flag is not None
+            self.auto_flat_flag.touch()
+        entry = self.by_model.get(old.model) if old else None
+        target = ""
+        if entry:
+            target = f"m:{entry.index}"
+            if self._is_flat_active():
+                level = key.split(":", 2)[-1]
+                if level not in entry.levels:
+                    level = self.active_efforts[entry.model]
+                target = f"v:{entry.index}:{level}"
+        page = self.current_page()
+        assert self.records_file is not None
+        return tui_picker.refresh_action(page, self.records_file, target, query, columns=self.columns, color=self.color,
+                                         warning="" if refreshed else "目录刷新失败，保留原列表")
 
     def _effort_source_for(self, entry: ModelEntry) -> str:
         if not entry.levels:
@@ -485,27 +540,24 @@ class ClaudePickerSession:
                 f"支持 {shown} 的模型已预选该档 · Ctrl+T 展开",
                 f"支持时预选 {shown} · Ctrl+T 展开",
             )
-        return ("确认即启动 · Ctrl+T 展开全部档位", "Ctrl+T 展开档位")
+        return ("确认即启动 · Ctrl+T 展开全部档位", "Ctrl+T 展开档位 · Ctrl+R 刷新")
 
     def _entry_details(self, entry: ModelEntry, level: str, *, flat: bool) -> str:
         use_color = self.color
-        meta_parts = [f"{entry.context_tokens:,} tokens"]
+        width = self.columns - tui_picker.ROW_CHROME_WIDTH
+        title = tui_picker.style_bold(entry.model, color=use_color)
+        if self.columns < tui_picker.WIDE_THRESHOLD and entry.model == self.default_model:
+            title += " · " + tui_picker.style_badge(self.default_badge, color=use_color)
+        provider = "Vertex" if entry.provider == "vertex" else entry.provider
+        source = " · ".join(filter(None, (provider, entry.billing_source)))
+        capacity = f"上下文 {compact_tokens(entry.context_tokens)}"
+        limits = tui_picker.model_capabilities(entry.max_tokens, entry.inputs)
+        if limits:
+            capacity += " · " + limits
         if entry.auto_compact_window:
-            cmp_lbl = f"压缩 {compaction_sync.format_window_label(entry.auto_compact_window)} (Ctrl+O)"
-            if entry.compaction_override_note:
-                cmp_lbl += f" · {entry.compaction_override_note}"
-            meta_parts.append(cmp_lbl)
-        elif entry.compaction_override_note:
-            meta_parts.append(entry.compaction_override_note)
-        if entry.provider == "vertex":
-            meta_parts.append("Vertex")
-        elif entry.provider:
-            meta_parts.append(entry.provider)
-        meta_parts.append(entry.billing_source)
-        line1 = (
-            f"{tui_picker.style_bold(entry.model, color=use_color)}"
-            f"{tui_picker.style_dim(' · ' + ' · '.join(meta_parts), color=use_color)}"
-        )
+            source += f" · 压缩 {compaction_sync.format_window_label(entry.auto_compact_window)}"
+        if entry.compaction_override_note:
+            source += " · " + entry.compaction_override_note
 
         if not entry.levels:
             line2 = f"推理 {tui_picker.style_dim('固定（该模型不支持调档）', color=use_color)}"
@@ -519,19 +571,28 @@ class ClaudePickerSession:
                 note = f"启动传入 --effort {level}"
             line2 = f"推理 {pill} {tui_picker.style_dim('· ' + note, color=use_color)}"
         else:
+            src_label = SOURCE_LABELS.get(self._effort_source_for(entry), "默认")
             full_bar = tui_picker.format_effort_bar(
                 entry.levels,
                 level,
                 wide=True,
                 short_map=EFFORT_SHORT_MAP,
+                max_width=max(8, width - cell_width(f"推理 （{src_label}）")),
                 color=use_color,
             )
-            src_label = SOURCE_LABELS.get(self._effort_source_for(entry), "默认")
             line2 = f"推理 {full_bar}{tui_picker.style_dim(f'（{src_label}）', color=use_color)}"
 
-        lines = [line1, line2]
-        if entry.description:
-            lines.append(tui_picker.style_dim(entry.description, color=use_color))
+        if cell_width(title + " · " + source) <= width:
+            title += tui_picker.style_dim(" · " + source, color=use_color)
+            source = ""
+        lines = [title, line2, capacity]
+        if source:
+            lines.append(source)
+        # The inventory generator also writes the capacities into description.
+        # Retain custom notes without showing the two numbers twice.
+        note = re.sub(r"^上下文 [\d.]+[KMGT]i? · 压缩窗口 [\d.]+[KMGT]i?(?: · |$)", "", entry.description)
+        if note and note != entry.billing_source:
+            lines.append(tui_picker.style_dim(note, color=use_color))
         return "\n".join(lines)
 
     def _base_search_text(self, entry: ModelEntry) -> str:
@@ -540,7 +601,11 @@ class ClaudePickerSession:
             entry.label,
             entry.billing_source,
             entry.provider,
+            entry.inventory_provider,
             compact_tokens(entry.context_tokens),
+            str(entry.context_tokens),
+            tui_picker.capability_search(entry.max_tokens, entry.inputs),
+            compaction_sync.format_window_label(entry.auto_compact_window) if entry.auto_compact_window else "",
         ]
         if entry.description:
             parts.append(entry.description)
@@ -640,6 +705,8 @@ class ClaudePickerSession:
                 rows=tuple(rows),
                 default_index=default_index,
                 border_label=BORDER_LABEL_FLAT,
+                preview_lines=4,
+                match_effort_words=True,
                 subtitle=sub_w,
                 subtitle_narrow=sub_n,
                 ghost=GHOST_TEXT,
@@ -694,7 +761,10 @@ class ClaudePickerSession:
                     wide_summary=wide_row,
                     narrow_summary=narrow_row,
                     details=self._entry_details(entry, active, flat=False),
-                    search_text=f"{self._base_search_text(entry)} {full_bar} {badge}",
+                    search_text=" ".join((
+                        self._base_search_text(entry), full_bar, badge,
+                        *(EFFORT_SEARCH_SYNONYMS.get(level, level) for level in entry.levels),
+                    )),
                     plain_label=plain_label,
                 )
             )
@@ -705,6 +775,8 @@ class ClaudePickerSession:
             rows=tuple(rows),
             default_index=default_index,
             border_label=BORDER_LABEL_MODEL,
+            preview_lines=4,
+            match_effort_words=True,
             subtitle=sub_w,
             subtitle_narrow=sub_n,
             ghost=GHOST_TEXT,
@@ -717,16 +789,12 @@ class ClaudePickerSession:
         tui_picker.write_records_atomic(self.records_file, recs)
         return recs
 
-    def _flat_pos_for(self, entry: ModelEntry, level: str) -> int:
-        pos = 1
-        for item in self.entries:
-            levels = item.levels or ("",)
-            if item.index == entry.index:
-                if level in levels:
-                    return pos + levels.index(level)
-                return pos
-            pos += len(levels)
-        return 1
+    def _set_effort(self, entry: ModelEntry, level: str) -> None:
+        self.active_efforts[entry.model] = level
+        if level == entry.initial_effort:
+            self.stepped_models.discard(entry.model)
+        else:
+            self.stepped_models.add(entry.model)
 
     def step(self, key: str, delta: int, pos: str, *, persist: bool = False) -> str:
         if self._is_flat_active() or not key.startswith("m:"):
@@ -743,12 +811,7 @@ class ClaudePickerSession:
         nxt_idx = max(0, min(len(entry.levels) - 1, cur_idx + delta))
         if nxt_idx == cur_idx:
             return ""  # Clamped at min/max boundary: zero flicker
-        new_level = entry.levels[nxt_idx]
-        self.active_efforts[entry.model] = new_level
-        if new_level == entry.initial_effort:
-            self.stepped_models.discard(entry.model)
-        else:
-            self.stepped_models.add(entry.model)
+        self._set_effort(entry, entry.levels[nxt_idx])
         if persist:
             self.save_state()
         self._write_records("model")
@@ -759,34 +822,10 @@ class ClaudePickerSession:
         return set(re.findall(r"[a-z0-9]+", f"{entry.label} {entry.model}".casefold()))
 
     def _should_auto_flat(self, query: str) -> bool:
-        tokens = query.strip().casefold().split()
-        if len(tokens) < 2:
-            return False
-        effort_toks: list[str] = []
-        effort_raw: list[str] = []
-        name_toks: list[str] = []
-        for tok in tokens:
-            canon = EFFORT_ALIASES.get(tok)
-            if canon is not None:
-                effort_toks.append(canon)
-                effort_raw.append(tok)
-            else:
-                name_toks.append(tok)
-        if not effort_toks or not name_toks:
-            return False
-        # Avoid auto-flat when the effort word is literally a whole word in a
-        # matching model's own name (e.g. "qwen max" -> "Qwen 3.8 Max"), while
-        # still triggering on "kimi high" despite "Kimi K3.1 Pro Highspeed".
-        for entry in self.entries:
-            hay = self._base_search_text(entry).casefold()
-            words = self._entry_identity_words(entry)
-            if all(nt in hay for nt in name_toks) and all(rt in words for rt in effort_raw):
-                return False
-        for entry in self.entries:
-            hay = self._base_search_text(entry).casefold()
-            if all(nt in hay for nt in name_toks) and any(et in entry.levels for et in effort_toks):
-                return True
-        return False
+        return tui_picker.effort_filter(query, EFFORT_ALIASES, (
+            (f"{entry.label} {entry.model}", self._base_search_text(entry), entry.levels)
+            for entry in self.entries
+        ))
 
     def sync_query(self, key: str, pos: str, query: str) -> str:
         del key, pos
@@ -816,39 +855,24 @@ class ClaudePickerSession:
         assert self.manual_flat_flag is not None
         assert self.auto_flat_flag is not None
         assert self.records_file is not None
-        has_query = bool(query.strip())
+        entry = self._entry_from_key(key)
+        target = ""
         if self._is_flat_active():
             self.manual_flat_flag.unlink(missing_ok=True)
             self.auto_flat_flag.unlink(missing_ok=True)
-            target_pos: int | None = None
-            if not has_query:
-                target_pos = 1
-                if key.startswith("v:"):
-                    parts = key.split(":", 2)
-                    if len(parts) >= 2 and parts[1].isdecimal():
-                        target_pos = int(parts[1])
-            self._write_records("model")
-            return tui_picker.reload_action(
-                self.records_file,
-                pos=target_pos,
-                border_label=BORDER_LABEL_MODEL,
-            )
-        self.manual_flat_flag.write_text("1", encoding="utf-8")
-        self.auto_flat_flag.unlink(missing_ok=True)
-        target_pos = None
-        if not has_query:
-            target_pos = 1
-            if key.startswith("m:") and key[2:].isdecimal():
-                entry = self.by_index.get(int(key[2:]))
-                if entry is not None:
-                    active = self.active_efforts.get(entry.model, entry.initial_effort)
-                    target_pos = self._flat_pos_for(entry, active)
-        self._write_records("flat")
-        return tui_picker.reload_action(
-            self.records_file,
-            pos=target_pos,
-            border_label=BORDER_LABEL_FLAT,
-        )
+            if entry:
+                target = f"m:{entry.index}"
+                level = key.split(":", 2)[-1]
+                if level in entry.levels:
+                    self._set_effort(entry, level)
+                    self.save_state()
+        else:
+            self.manual_flat_flag.touch()
+            self.auto_flat_flag.unlink(missing_ok=True)
+            if entry:
+                target = f"v:{entry.index}:{self.active_efforts[entry.model]}"
+        return tui_picker.refresh_action(self.current_page(), self.records_file, target, query,
+                                         columns=self.columns, color=self.color)
 
     def current_page(self, view: str | None = None) -> tui_picker.PickerPage:
         if view is None:
@@ -1001,6 +1025,8 @@ class ClaudePickerSession:
     def dispatch(self, raw: str) -> str:
         parts = raw.rstrip("\r\n").split("\x1f")
         action = parts[0] if parts else ""
+        if action == "refresh-view":
+            return self.refresh_view(parts[1], parts[2])
         if action == "step":
             key = parts[1] if len(parts) > 1 else ""
             delta = int(parts[2]) if len(parts) > 2 and parts[2] else 1
@@ -1026,8 +1052,12 @@ class ClaudePickerSession:
             return self.render(view)
         return ""
 
-    def resolve_text_input(self, value: str) -> str | None:
+    def resolve_text_input(self, value: str) -> str | tui_picker.PickerPage | None:
         """Allow plain-text fallback inputs like '1 max' or 'kimi high'."""
+        if value.strip().casefold() == "r":
+            if not self.refresh():
+                print("目录刷新失败，保留原列表", file=sys.stderr)
+            return self.current_page()
         tokens = value.strip().casefold().split()
         if len(tokens) < 2:
             return None
@@ -1181,6 +1211,8 @@ def select_model_and_effort(
             default_badge=default_badge,
             is_resume=is_resume,
             cli_effort=cli_effort,
+            cli_autocompact=cli_autocompact,
+            overrides=_picker_overrides(extra),
             workdir=workdir,
         )
         session.init_workdir_files()
@@ -1199,7 +1231,8 @@ def select_model_and_effort(
                 allow_step=True,
                 allow_view_toggle=True,
                 allow_route_toggle=False,
-                allow_refresh=False,
+                allow_refresh=True,
+                refresh_with_key=True,
                 allow_compaction_edit=True,
                 render_on_resize=True,
                 auto_flat_tokens=AUTO_FLAT_TOKENS,
@@ -1217,7 +1250,7 @@ def select_model_and_effort(
                 page,
                 bindings=bindings,
                 text_resolver=session.resolve_text_input,
-                extra_text_prompt="可输入「序号 档位」",
+                extra_text_prompt="可输入「序号 档位」 · r 刷新",
                 page_builder=session.current_page,
             )
             if not server.socket_path:
@@ -1263,6 +1296,11 @@ def _run_picker_helper(argv: list[str]) -> int:
     p_render.add_argument("--state", required=True)
     p_render.add_argument("--view")
 
+    p_refresh = sub.add_parser("refresh-view")
+    p_refresh.add_argument("--state", required=True)
+    p_refresh.add_argument("--key", default="")
+    p_refresh.add_argument("--query", default="")
+
     p_edit_cmp = sub.add_parser("edit-compaction")
     p_edit_cmp.add_argument("--state", required=True)
     p_edit_cmp.add_argument("--key", default="")
@@ -1275,7 +1313,9 @@ def _run_picker_helper(argv: list[str]) -> int:
 
     ns = parser.parse_args(argv)
     session = ClaudePickerSession.load_state(Path(ns.state))
-    if ns.cmd == "step":
+    if ns.cmd == "refresh-view":
+        out = session.refresh_view(ns.key, ns.query)
+    elif ns.cmd == "step":
         out = session.step(ns.key, ns.delta, ns.pos, persist=True)
     elif ns.cmd == "sync-query":
         out = session.sync_query(ns.key, ns.pos, ns.query)

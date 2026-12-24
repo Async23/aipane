@@ -47,6 +47,22 @@ DEFAULT_EFFORT_SHORT: dict[str, str] = {
     "extra_high": "xh",
 }
 
+# These are searchable spellings only. Each launcher still decides which
+# levels the provider accepts and which (if any) it can pass to the CLI.
+EFFORT_SEARCH_TERMS: dict[str, tuple[str, ...]] = {
+    "default": ("default", "auto", "默认"),
+    "off": ("off", "none"),
+    "minimal": ("minimal", "min"),
+    "low": ("low",),
+    "medium": ("medium", "med"),
+    "high": ("high",),
+    "xhigh": ("xhigh", "xh", "extra"),
+    "max": ("max",),
+}
+# Without word boundaries, "high" also matches "xhigh" and "min"/"max"
+# match every MiniMax route. Leave partial names and fzf operators alone.
+EFFORT_WORDS = ("high", "min", "max")
+
 DEFAULT_AUTO_FLAT_TOKENS: tuple[str, ...] = (
     "off",
     "min",
@@ -115,6 +131,7 @@ class PickerPage:
     subtitle_narrow: str = ""
     wide_threshold: int = WIDE_THRESHOLD
     preview_lines: int | None = None
+    match_effort_words: bool = False
 
 
 @dataclass(frozen=True)
@@ -149,6 +166,7 @@ class DynamicBindings:
     allow_view_toggle: bool = True
     allow_route_toggle: bool = False
     allow_refresh: bool = True
+    refresh_with_key: bool = False
     allow_compaction_edit: bool = False
     auto_flat_tokens: tuple[str, ...] | Callable[[], tuple[str, ...]] | None = None
     use_query_view_sync: bool = False
@@ -204,6 +222,85 @@ def display_text(value: object) -> str:
     """Normalize arbitrary text for plain-text display (ANSI- and control-safe)."""
     cleaned = strip_ansi(str(value))
     return " ".join("".join(c if (c.isprintable() or c == "\u200d") else " " for c in cleaned).split())
+
+
+def compact_tokens(value: int) -> str:
+    """Label decimal and binary model tiers consistently across pickers."""
+    if value <= 0:
+        return "—"
+    if value >= 1_048_576 and value % 1_048_576 == 0:
+        return f"{value // 1_048_576}M"
+    if value >= 1_000_000:
+        return f"{value / 1_000_000:g}M"
+    if value >= 1_024 and value % 1_024 == 0 and value % 1_000 != 0:
+        return f"{value // 1_024}K"
+    if value >= 1_000:
+        return f"{value / 1_000:g}K"
+    return str(value)
+
+
+def model_capabilities(output: int, inputs: Sequence[str]) -> str:
+    """Only show output and input limits actually declared by this route."""
+    parts = []
+    if output > 0:
+        parts.append(f"输出 {compact_tokens(output)}")
+    if inputs:
+        parts.append("/".join(display_text(item) for item in inputs))
+    return " · ".join(parts)
+
+
+def capability_search(output: int, inputs: Sequence[str]) -> str:
+    return " ".join(filter(None, (
+        compact_tokens(output) if output else "",
+        *(display_text(item) for item in inputs),
+        "图片 图像" if "image" in inputs else "",
+        "文本" if "text" in inputs else "",
+    )))
+
+
+def effort_filter(
+    query: str, aliases: Mapping[str, str],
+    models: Iterable[tuple[str, str, Sequence[str]]],
+) -> bool:
+    """Expand 'kimi high', but leave a literal model name like 'qwen max' alone."""
+    tokens = query.strip().casefold().split()
+    levels = [tok for tok in tokens if tok in aliases]
+    others = [tok for tok in tokens if tok not in aliases]
+    if not levels or not others:
+        return False
+    supported = False
+    for identity, search_text, choices in models:
+        haystack = search_text.casefold()
+        if not all(token in haystack for token in others):
+            continue
+        words = set(re.findall(r"[a-z0-9]+", identity.casefold()))
+        if all(token in words for token in levels):
+            return False
+        if any(aliases[token] in choices for token in levels):
+            supported = True
+    return supported
+
+
+def _matches_terms(haystack: str, words: Sequence[str], *, match_effort_words: bool) -> bool:
+    text = strip_ansi(haystack).casefold()
+    return all(
+        re.search(rf"(?<![a-z0-9]){word}(?![a-z0-9])", text) is not None
+        if match_effort_words and word in EFFORT_WORDS else word in text
+        for word in words
+    )
+
+
+def _effort_search() -> str:
+    """Override only the fzf search expression. Never interpret a query as shell code."""
+    patterns = ["".join(f"[{c}{c.upper()}]" for c in token) for token in EFFORT_WORDS]
+    terms = "|".join(f'*" "{pattern}" "*' for pattern in patterns)
+    return (
+        f'case " $FZF_QUERY " in {terms}) '
+        'set -f; sep=""; for word in $FZF_QUERY; do '
+        f'case "$word" in {"|".join(patterns)}) word="\'$word\'" ;; esac; '
+        'printf "%s%s" "$sep" "$word"; sep=" "; done ;; '
+        '*) printf "%s" "$FZF_QUERY" ;; esac'
+    )
 
 
 def style_dim(text: str, *, color: bool = True) -> str:
@@ -540,6 +637,39 @@ def reload_action(
     return "+".join(parts)
 
 
+def refresh_action(
+    page: PickerPage, records_file: Path, key: str, query: str, *, columns: int,
+    warning: str = "", color: bool | None = None,
+) -> str:
+    """Keep a surviving selection across inserts/reordering in an unsorted list."""
+    pad_width = max(SEARCH_PAD_WIDTH, columns + 40)
+    write_records_atomic(records_file, format_records(page, search_pad_width=pad_width, color=color))
+    wide = columns >= page.wide_threshold
+    header = page.subtitle if wide else page.subtitle_narrow or page.subtitle
+    words = query.casefold().split()
+    position = 0
+    target = None
+    for row in page.rows:
+        summary = row.wide_summary if wide else row.narrow_summary
+        if not _matches_terms(f"{summary} {row.search_text}", words, match_effort_words=page.match_effort_words):
+            continue
+        position += 1
+        if row.key == key:
+            target = position
+            break
+    # fzf clamps an inline pos() against the *previous* list if reload-sync
+    # grows the result set. A delayed load from a previous toggle must also
+    # leave the pending position for the right list.
+    index = target or (1 if words else page.default_index)
+    write_records_atomic(records_file.parent / "refresh.pos", f"{index} {len(page.rows)}\n")
+    return reload_action(
+        records_file,
+        pos=index,
+        border_label=page.border_label,
+        header=warning or header,
+    )
+
+
 def _sanitize_field(text: str, *, keep_ansi: bool) -> str:
     cleaned = text if keep_ansi else strip_ansi(text)
     return cleaned.replace("\0", " ").replace("\t", " ").replace("\r", " ").replace("\n", " ")
@@ -798,13 +928,13 @@ def _build_dynamic_binds(
 
     def sync_query_cmd() -> str:
         if use_socket:
-            return f"printf 'sync-query\\037%s\\037%s\\037%s\\n' {{1}} \"$FZF_POS\" \"$FZF_QUERY\" | {nc} -U {sock}"
-        return f'{helper} sync-query --state {state} --key {{1}} --pos "$FZF_POS" --query "$FZF_QUERY"'
+            return f"key={{1}}; printf 'sync-query\\037%s\\037%s\\037%s\\n' \"$key\" \"$FZF_POS\" \"$FZF_QUERY\" | {nc} -U {sock}"
+        return f'key={{1}}; {helper} sync-query --state {state} --key "$key" --pos "$FZF_POS" --query "$FZF_QUERY"'
 
     def toggle_view_cmd() -> str:
         if use_socket:
-            return f"printf 'toggle-view\\037%s\\037%s\\037%s\\n' {{1}} \"$FZF_POS\" \"$FZF_QUERY\" | {nc} -U {sock}"
-        return f'{helper} toggle-view --state {state} --key {{1}} --pos "$FZF_POS" --query "$FZF_QUERY"'
+            return f"key={{1}}; printf 'toggle-view\\037%s\\037%s\\037%s\\n' \"$key\" \"$FZF_POS\" \"$FZF_QUERY\" | {nc} -U {sock}"
+        return f'key={{1}}; {helper} toggle-view --state {state} --key "$key" --pos "$FZF_POS" --query "$FZF_QUERY"'
 
     def toggle_route_cmd() -> str:
         if use_socket:
@@ -920,7 +1050,8 @@ def _build_dynamic_binds(
                 "else _f 0; fi; "
                 "fi"
             )
-        binds.append(f"--bind=change:transform:{change_script}")
+        search = fzf_action("transform-search", _effort_search()) + "+" if page.match_effort_words else ""
+        binds.append(f"--bind=change:{search}transform:{change_script}")
 
         # Layered Esc: clear query -> collapse flat view -> abort.
         esc_script = (
@@ -953,7 +1084,21 @@ def _build_dynamic_binds(
             "fi"
         )
 
-    if bindings.allow_refresh:
+    if bindings.allow_refresh and bindings.refresh_with_key:
+        # The parent/standalone helper sees the old row identity before it
+        # replaces the catalog. An ordinal alone can point at another model.
+        if use_socket:
+            command = (
+                "key={1}; printf 'refresh-view\\037%s\\037%s\\n' "
+                f'"$key" "$FZF_QUERY" | {nc} -U {sock}'
+            )
+        else:
+            command = f'key={{1}}; {helper} refresh-view --state {state} --key "$key" --query="$FZF_QUERY"'
+        binds.append(
+            f"--bind=ctrl-r:transform:{footer_fn}out=$({command}); "
+            f"{_sh_append_footer('out', is_flat_expr)}"
+        )
+    elif bindings.allow_refresh:
         sync_hdr = fzf_action("change-header", "正在同步最新模型列表…")
         reload_ref_q = _sh_quote(fzf_action("reload-sync", refresh_cmd()))
         hdr_wide_q = _sh_quote(fzf_action("change-header", page.subtitle))
@@ -1162,12 +1307,17 @@ def select_with_fzf(
     resize_header_flag = ""
     start_bind = ""
     load_actions: list[str] = []
-    if bindings is not None and bindings.next_pos_file is not None:
-        next_pos_q = _sh_quote(bindings.next_pos_file)
+    position_file = bindings.next_pos_file if bindings is not None else None
+    if bindings is not None and bindings.refresh_with_key:
+        position_file = bindings.state_file.parent / "refresh.pos"
+        start_bind = f"start:pos({default_index}),"
+    if position_file is not None:
+        next_pos_q = _sh_quote(position_file)
         restore_position = (
             f"if [ -f {next_pos_q} ]; then "
-            f'read -r p < {next_pos_q} 2>/dev/null || true; rm -f {next_pos_q}; '
-            f'if [ -n "$p" ]; then printf "pos(%s)" "$p"; fi; fi'
+            f'read -r p n < {next_pos_q} 2>/dev/null || true; '
+            'if [ -n "$p" ] && { [ -z "$n" ] || [ "$n" = "$FZF_TOTAL_COUNT" ]; }; then '
+            f'rm -f {next_pos_q}; printf "pos(%s)" "$p"; fi; fi'
         )
         load_actions.append(fzf_action("transform", restore_position))
     elif bindings is not None and bindings.render_on_resize:
@@ -1306,6 +1456,8 @@ def select_with_fzf(
         command.extend(_build_dynamic_binds(
             bindings, page, hints, fzf_wide_threshold, resize_script, resize_header_flag
         ))
+        if page.match_effort_words:
+            command.append("--ignore-case")
     else:
         command.append(f"--bind=resize:transform:{resize_script}")
         command.append(f"--bind=change:transform:{footer_fn}_f 0")
@@ -1867,12 +2019,9 @@ def select_with_text(
                 matched = [
                     (idx, row)
                     for idx, row in enumerate(current.rows, 1)
-                    if all(
-                        token
-                        in strip_ansi(
-                            f"{row.key} {row.wide_summary} {row.narrow_summary} {row.search_text}"
-                        ).casefold()
-                        for token in tokens
+                    if _matches_terms(
+                        f"{row.key} {row.wide_summary} {row.narrow_summary} {row.search_text}",
+                        tokens, match_effort_words=current.match_effort_words,
                     )
                 ]
                 if len(matched) == 1:
