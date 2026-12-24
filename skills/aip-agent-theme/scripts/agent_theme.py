@@ -11,7 +11,8 @@ agent processes or changing tmux pane layouts.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -21,7 +22,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Callable, Sequence
+from typing import Callable, Iterator, Sequence
 
 try:
     import tomllib  # Python 3.11+
@@ -159,6 +160,9 @@ AGY_PLACEHOLDER_PREFIXES: tuple[str, ...] = (
 )
 
 AGY_MAX_CYCLE_STEPS = 14
+
+TEMP_ENLARGE_MIN_WIDTH = 64
+TEMP_ENLARGE_MIN_HEIGHT = 22
 
 # ---------------------------------------------------------------------------
 # Codex theme definitions
@@ -336,6 +340,21 @@ class ConfigSnapshot:
     stat_key: tuple[int, int] | None
 
 
+@dataclass(frozen=True)
+class WindowGeometry:
+    window_id: str
+    window_width: int
+    window_height: int
+    window_panes: int
+    window_zoomed: bool
+    window_layout: str
+    window_size_option: str
+    active_pane_id: str | None
+    last_pane_id: str | None
+    pane_width: int
+    pane_height: int
+
+
 class TmuxError(RuntimeError):
     """Raised when a tmux invocation fails."""
 
@@ -419,6 +438,116 @@ class TmuxClient:
 
     def send_key(self, pane_id: str, key: str) -> None:
         self.run(["send-keys", "-t", pane_id, key])
+
+    def list_viewed_window_ids(self) -> set[str]:
+        proc = self.run(["list-clients", "-F", "#{window_id}"], check=False)
+        if proc.returncode != 0:
+            return set()
+        return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+    def get_window_geometry(self, pane_id: str) -> WindowGeometry:
+        win_fmt = "\t".join(
+            [
+                "#{window_id}",
+                "#{window_width}",
+                "#{window_height}",
+                "#{window_panes}",
+                "#{window_zoomed_flag}",
+                "#{window_layout}",
+            ]
+        )
+        win_raw = self.run(["display-message", "-p", "-t", pane_id, win_fmt]).stdout.strip()
+        parts = win_raw.split("\t", 5)
+        if len(parts) < 6:
+            raise TmuxError(f"unexpected window geometry output for {pane_id}: {win_raw!r}")
+        win_id, w_str, h_str, panes_str, zoomed_str, layout = parts
+
+        pane_fmt = "\t".join(
+            ["#{pane_id}", "#{pane_active}", "#{pane_last}", "#{pane_width}", "#{pane_height}"]
+        )
+        pane_rows = self.run(["list-panes", "-t", win_id, "-F", pane_fmt]).stdout.splitlines()
+        active_pane_id: str | None = None
+        last_pane_id: str | None = None
+        pane_w = 0
+        pane_h = 0
+        for row in pane_rows:
+            cols = row.split("\t")
+            if len(cols) < 5:
+                continue
+            pid, is_active, is_last, pw_str, ph_str = cols
+            if is_active == "1":
+                active_pane_id = pid
+            if is_last == "1":
+                last_pane_id = pid
+            if pid == pane_id:
+                pane_w = int(pw_str) if pw_str.isdigit() else 0
+                pane_h = int(ph_str) if ph_str.isdigit() else 0
+
+        ws_proc = self.run(
+            ["show-window-options", "-t", win_id, "-v", "window-size"],
+            check=False,
+        )
+        ws_opt = ws_proc.stdout.strip() if ws_proc.returncode == 0 else ""
+
+        return WindowGeometry(
+            window_id=win_id,
+            window_width=int(w_str) if w_str.isdigit() else 0,
+            window_height=int(h_str) if h_str.isdigit() else 0,
+            window_panes=int(panes_str) if panes_str.isdigit() else 1,
+            window_zoomed=(zoomed_str == "1"),
+            window_layout=layout,
+            window_size_option=ws_opt,
+            active_pane_id=active_pane_id,
+            last_pane_id=last_pane_id,
+            pane_width=pane_w,
+            pane_height=pane_h,
+        )
+
+    def get_pane_dimensions(self, pane_id: str) -> tuple[int, int]:
+        raw = self.run(
+            ["display-message", "-p", "-t", pane_id, "#{pane_width}\t#{pane_height}"]
+        ).stdout.strip()
+        parts = raw.split("\t")
+        if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
+            raise TmuxError(f"unexpected pane dimensions for {pane_id}: {raw!r}")
+        return int(parts[0]), int(parts[1])
+
+    def resize_pane_zoom(self, pane_id: str) -> None:
+        self.run(["resize-pane", "-Z", "-t", pane_id])
+
+    def resize_pane(
+        self, pane_id: str, *, width: int | None = None, height: int | None = None
+    ) -> None:
+        args = ["resize-pane", "-t", pane_id]
+        if width is not None:
+            args.extend(["-x", str(width)])
+        if height is not None:
+            args.extend(["-y", str(height)])
+        if len(args) > 3:
+            self.run(args)
+
+    def resize_window(
+        self, window_id: str, *, width: int | None = None, height: int | None = None
+    ) -> None:
+        args = ["resize-window", "-t", window_id]
+        if width is not None:
+            args.extend(["-x", str(width)])
+        if height is not None:
+            args.extend(["-y", str(height)])
+        if len(args) > 3:
+            self.run(args)
+
+    def set_window_size_option(self, window_id: str, value: str | None) -> None:
+        if value:
+            self.run(["set-window-option", "-t", window_id, "window-size", value])
+        else:
+            self.run(["set-window-option", "-t", window_id, "-u", "window-size"], check=False)
+
+    def select_layout(self, window_id: str, layout: str) -> None:
+        self.run(["select-layout", "-t", window_id, layout])
+
+    def select_pane(self, pane_id: str) -> None:
+        self.run(["select-pane", "-t", pane_id])
 
 
 # ---------------------------------------------------------------------------
@@ -531,6 +660,198 @@ def _wait_until(
         if time.monotonic() >= deadline:
             return False, last
         sleep_fn(interval)
+
+
+@contextmanager
+def _temporary_enlarge_pane(
+    tmux: TmuxClient,
+    pane: PaneInfo,
+    *,
+    min_width: int = TEMP_ENLARGE_MIN_WIDTH,
+    min_height: int = TEMP_ENLARGE_MIN_HEIGHT,
+    timeout: float = 4.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> Iterator[tuple[PaneInfo, str] | None]:
+    """Temporarily give a clipped pane enough room to read its TUI picker, then restore.
+
+    Strategy priority (least disruptive first):
+    1. Background window (not displayed on any attached tmux client):
+       - If the window itself is large enough and multi-pane: zoom only this pane
+         (`background_zoom`) -> zero flash, zero focus steal, zero sibling SIGWINCH.
+       - If the window itself is smaller than min_width x min_height: resize the
+         background window (plus zoom if multi-pane) (`background_window_resize`),
+         then restore exact size and `window-size` option.
+    2. Foreground window (currently displayed by an attached client):
+       - Prefer focus-preserving `resize-pane -x/-y` (`foreground_resize`) so keyboard
+         focus never leaves the user's active pane, then restore `window_layout` byte-for-byte.
+       - Only if boxed in by splits so `resize-pane` cannot grow the pane at all,
+         fall back to brief `foreground_zoom` and restore exact zoom + active/last pane.
+    """
+    if not hasattr(tmux, "get_window_geometry"):
+        yield None
+        return
+
+    try:
+        geom = tmux.get_window_geometry(pane.pane_id)
+        viewed_windows = tmux.list_viewed_window_ids()
+    except TmuxError:
+        yield None
+        return
+
+    is_background = geom.window_id not in viewed_windows
+    orig_w = geom.pane_width or pane.width
+    orig_h = geom.pane_height or pane.height
+    need_w = orig_w < min_width
+    need_h = orig_h < min_height
+    if not need_w and not need_h:
+        yield None
+        return
+
+    strategy: str | None = None
+    zoomed_target = False
+    unzoomed_orig = False
+    resized_window = False
+    resized_pane = False
+    enlarged_result: tuple[PaneInfo, str] | None = None
+
+    try:
+        try:
+            if is_background:
+                win_too_small = (need_w and geom.window_width < min_width) or (
+                    need_h and geom.window_height < min_height
+                )
+                if win_too_small:
+                    if geom.window_zoomed and geom.active_pane_id:
+                        tmux.resize_pane_zoom(geom.active_pane_id)
+                        unzoomed_orig = True
+                    target_win_w = (
+                        max(geom.window_width, min_width) if need_w else geom.window_width
+                    )
+                    target_win_h = (
+                        max(geom.window_height, min_height) if need_h else geom.window_height
+                    )
+                    tmux.resize_window(
+                        geom.window_id, width=target_win_w, height=target_win_h
+                    )
+                    resized_window = True
+                    if geom.window_panes > 1:
+                        tmux.resize_pane_zoom(pane.pane_id)
+                        zoomed_target = True
+                    strategy = "background_window_resize"
+                elif geom.window_panes > 1 and not (
+                    geom.window_zoomed and geom.active_pane_id == pane.pane_id
+                ):
+                    if geom.window_zoomed and geom.active_pane_id:
+                        tmux.resize_pane_zoom(geom.active_pane_id)
+                        unzoomed_orig = True
+                    tmux.resize_pane_zoom(pane.pane_id)
+                    zoomed_target = True
+                    strategy = "background_zoom"
+            else:
+                if geom.window_panes > 1 and not (
+                    geom.window_zoomed and geom.active_pane_id == pane.pane_id
+                ):
+                    can_grow_w = need_w and geom.window_width > orig_w + 2
+                    can_grow_h = need_h and geom.window_height > orig_h + 2
+                    if can_grow_w or can_grow_h:
+                        req_w = min(geom.window_width - 2, min_width) if can_grow_w else None
+                        req_h = min(geom.window_height - 2, min_height) if can_grow_h else None
+                        tmux.resize_pane(pane.pane_id, width=req_w, height=req_h)
+                        resized_pane = True
+                        cur_w, cur_h = tmux.get_pane_dimensions(pane.pane_id)
+                        if cur_w > orig_w or cur_h > orig_h:
+                            strategy = "foreground_resize"
+                        elif geom.window_width > orig_w or geom.window_height > orig_h:
+                            tmux.select_layout(geom.window_id, geom.window_layout)
+                            resized_pane = False
+                            cur_geom = tmux.get_window_geometry(pane.pane_id)
+                            if cur_geom.window_zoomed and cur_geom.active_pane_id:
+                                tmux.resize_pane_zoom(cur_geom.active_pane_id)
+                                unzoomed_orig = True
+                            tmux.resize_pane_zoom(pane.pane_id)
+                            zoomed_target = True
+                            strategy = "foreground_zoom"
+                    elif geom.window_width > orig_w or geom.window_height > orig_h:
+                        if geom.window_zoomed and geom.active_pane_id:
+                            tmux.resize_pane_zoom(geom.active_pane_id)
+                            unzoomed_orig = True
+                        tmux.resize_pane_zoom(pane.pane_id)
+                        zoomed_target = True
+                        strategy = "foreground_zoom"
+
+            if strategy is not None:
+                def _dims_text() -> str:
+                    w, h = tmux.get_pane_dimensions(pane.pane_id)
+                    return f"{w}x{h}"
+
+                _wait_until(
+                    _dims_text,
+                    lambda s: (
+                        int(s.split("x")[0]) > orig_w or int(s.split("x")[1]) > orig_h
+                    ),
+                    timeout=min(1.5, timeout),
+                    interval=0.05,
+                    sleep_fn=sleep_fn,
+                )
+                new_w, new_h = tmux.get_pane_dimensions(pane.pane_id)
+                if new_w > orig_w or new_h > orig_h:
+                    sleep_fn(0.15)
+                    enlarged_result = (
+                        replace(pane, width=new_w, height=new_h),
+                        strategy,
+                    )
+        except TmuxError:
+            enlarged_result = None
+
+        yield enlarged_result
+    finally:
+        if zoomed_target:
+            try:
+                cur_geom = tmux.get_window_geometry(pane.pane_id)
+                if cur_geom.window_zoomed:
+                    tmux.resize_pane_zoom(pane.pane_id)
+            except TmuxError:
+                pass
+        if resized_window:
+            try:
+                tmux.resize_window(
+                    geom.window_id,
+                    width=geom.window_width,
+                    height=geom.window_height,
+                )
+            except TmuxError:
+                pass
+            try:
+                tmux.set_window_size_option(
+                    geom.window_id, geom.window_size_option or None
+                )
+            except TmuxError:
+                pass
+        if (resized_window and geom.window_panes > 1) or resized_pane:
+            try:
+                tmux.select_layout(geom.window_id, geom.window_layout)
+            except TmuxError:
+                pass
+        if zoomed_target or unzoomed_orig or resized_window:
+            if geom.last_pane_id and geom.last_pane_id != geom.active_pane_id:
+                try:
+                    tmux.select_pane(geom.last_pane_id)
+                except TmuxError:
+                    pass
+            if geom.active_pane_id:
+                try:
+                    tmux.select_pane(geom.active_pane_id)
+                except TmuxError:
+                    pass
+        if geom.window_zoomed and geom.active_pane_id and (
+            zoomed_target or unzoomed_orig or resized_window or resized_pane
+        ):
+            try:
+                cur_geom = tmux.get_window_geometry(pane.pane_id)
+                if not cur_geom.window_zoomed:
+                    tmux.resize_pane_zoom(geom.active_pane_id)
+            except TmuxError:
+                pass
 
 
 def resolve_appearance_mode(
@@ -1242,7 +1563,33 @@ def inspect_agy_pane(
     return row
 
 
-def switch_agy_pane(
+def _should_retry_agy_transient(result: dict[str, object]) -> bool:
+    if result.get("status") != "failed":
+        return False
+    reason = str(result.get("reason") or "")
+    return (
+        "Settings panel did not open after /config" in reason
+        or "Color Scheme setting not visible after filtering 'color'" in reason
+    )
+
+
+def _should_temp_enlarge_agy(pane: PaneInfo, result: dict[str, object]) -> bool:
+    status = result.get("status")
+    reason = str(result.get("reason") or "")
+    if status == "skipped" and reason.startswith("pane_too_short_ambiguous"):
+        return True
+    if status == "failed" and (
+        pane.height < TEMP_ENLARGE_MIN_HEIGHT or pane.width < TEMP_ENLARGE_MIN_WIDTH
+    ):
+        return (
+            "Color Scheme setting not visible after filtering 'color'" in reason
+            or "Settings panel did not open after /config" in reason
+            or "not reached within" in reason
+        )
+    return False
+
+
+def _switch_agy_pane_once(
     tmux: TmuxClient,
     pane: PaneInfo,
     target_scheme: str,
@@ -1312,6 +1659,14 @@ def switch_agy_pane(
         result["status"] = "failed"
         result["reason"] = "Settings panel did not open after /config"
         return result
+
+    # Allow split-frame overlay render and Search input focus binding to settle
+    # before sending the filter query (prevents dropped 'color' input races).
+    if "Search:" not in open_plain:
+        sleep_fn(min(0.15, step_delay))
+        open_plain = tmux.capture_pane(pane.pane_id, ansi=False)
+    else:
+        sleep_fn(min(0.12, step_delay))
 
     is_short_clipped = "Search:" not in open_plain
 
@@ -1407,6 +1762,88 @@ def switch_agy_pane(
     return result
 
 
+def switch_agy_pane(
+    tmux: TmuxClient,
+    pane: PaneInfo,
+    target_scheme: str,
+    *,
+    timeout: float = 4.0,
+    step_delay: float = 0.22,
+    self_pane_id: str | None = None,
+    include_self: bool = False,
+    allow_temp_resize: bool = True,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, object]:
+    result = _switch_agy_pane_once(
+        tmux,
+        pane,
+        target_scheme,
+        timeout=timeout,
+        step_delay=step_delay,
+        self_pane_id=self_pane_id,
+        include_self=include_self,
+        sleep_fn=sleep_fn,
+    )
+
+    if _should_retry_agy_transient(result):
+        sleep_fn(min(0.25, step_delay))
+        retry_res = _switch_agy_pane_once(
+            tmux,
+            pane,
+            target_scheme,
+            timeout=timeout,
+            step_delay=step_delay,
+            self_pane_id=self_pane_id,
+            include_self=include_self,
+            sleep_fn=sleep_fn,
+        )
+        if retry_res.get("status") in {"switched", "already_target"}:
+            retry_res["retried"] = True
+            return retry_res
+        if retry_res.get("status") != "skipped" or str(retry_res.get("reason", "")).startswith(
+            "pane_too_short_"
+        ):
+            result = retry_res
+
+    if allow_temp_resize and _should_temp_enlarge_agy(pane, result):
+        with _temporary_enlarge_pane(
+            tmux,
+            pane,
+            timeout=timeout,
+            sleep_fn=sleep_fn,
+        ) as enlarged:
+            if enlarged is not None:
+                enlarged_pane, strategy = enlarged
+                _wait_until(
+                    lambda: tmux.capture_pane(enlarged_pane.pane_id, ansi=False),
+                    lambda s: classify_agy_readiness(
+                        enlarged_pane,
+                        s,
+                        self_pane_id=self_pane_id,
+                        include_self=include_self,
+                    ).state
+                    == "idle",
+                    timeout=min(2.0, timeout),
+                    interval=0.08,
+                    sleep_fn=sleep_fn,
+                )
+                enlarged_res = _switch_agy_pane_once(
+                    tmux,
+                    enlarged_pane,
+                    target_scheme,
+                    timeout=timeout,
+                    step_delay=step_delay,
+                    self_pane_id=self_pane_id,
+                    include_self=include_self,
+                    sleep_fn=sleep_fn,
+                )
+                enlarged_res["size"] = f"{pane.width}x{pane.height}"
+                enlarged_res["temp_enlarged"] = strategy
+                return enlarged_res
+
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Codex adapter
 # ---------------------------------------------------------------------------
@@ -1495,9 +1932,15 @@ def resolve_codex_appearance(
 
 def _find_codex_composer_line_index(plain_lines: Sequence[str]) -> int | None:
     """Locate the bottom-most Codex composer line starting with `›`."""
-    # Search bottom 12 lines first (composer always sits near the bottom).
-    start = max(0, len(plain_lines) - 12)
-    for idx in range(len(plain_lines) - 1, start - 1, -1):
+    # Ignore trailing blank terminal rows (common on freshly started or freshly
+    # enlarged panes) and search the bottom 12 content lines.
+    end = len(plain_lines) - 1
+    while end >= 0 and not plain_lines[end].strip():
+        end -= 1
+    if end < 0:
+        return None
+    start = max(0, end - 11)
+    for idx in range(end, start - 1, -1):
         stripped = plain_lines[idx].lstrip()
         if stripped.startswith("›"):
             return idx
@@ -1749,8 +2192,8 @@ def parse_codex_picker_selected(plain_text: str) -> tuple[str | None, bool, bool
     Handles wide side-by-side layout where code preview sits on the right half
     of the same line separated by 2+ spaces.
     """
-    lines = plain_text.splitlines()
-    # Ignore any composer lines if picker hasn't replaced it; inspect bottom 18 lines.
+    lines = [line for line in plain_text.splitlines() if line.strip()]
+    # Ignore trailing blank terminal rows; inspect bottom 18 non-empty lines.
     region = lines[-18:]
     for line in region:
         stripped = line.lstrip()
@@ -1873,7 +2316,34 @@ def inspect_codex_pane(
     return row
 
 
-def switch_codex_pane(
+def _should_retry_codex_transient(result: dict[str, object]) -> bool:
+    if result.get("status") != "failed":
+        return False
+    reason = str(result.get("reason") or "")
+    return (
+        "composer did not echo /theme" in reason
+        or "Codex /theme picker did not open" in reason
+    )
+
+
+def _should_temp_enlarge_codex(pane: PaneInfo, result: dict[str, object]) -> bool:
+    status = result.get("status")
+    reason = str(result.get("reason") or "")
+    if status == "skipped" and reason.startswith("pane_too_short_unverifiable"):
+        return True
+    if status == "failed" and (
+        pane.height < TEMP_ENLARGE_MIN_HEIGHT or pane.width < TEMP_ENLARGE_MIN_WIDTH
+    ):
+        if "theme_not_found" in reason:
+            return False
+        return (
+            "Codex /theme picker did not open" in reason
+            or "not selectable in filtered picker" in reason
+        )
+    return False
+
+
+def _switch_codex_pane_once(
     tmux: TmuxClient,
     pane: PaneInfo,
     target_theme: str,
@@ -2101,6 +2571,96 @@ def switch_codex_pane(
     return result
 
 
+def switch_codex_pane(
+    tmux: TmuxClient,
+    pane: PaneInfo,
+    target_theme: str,
+    *,
+    available_themes: Sequence[str],
+    palette_cache: dict[tuple[str, tuple[str, ...]], str],
+    timeout: float = 4.0,
+    step_delay: float = 0.22,
+    self_pane_id: str | None = None,
+    include_self: bool = False,
+    allow_temp_resize: bool = True,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, object]:
+    result = _switch_codex_pane_once(
+        tmux,
+        pane,
+        target_theme,
+        available_themes=available_themes,
+        palette_cache=palette_cache,
+        timeout=timeout,
+        step_delay=step_delay,
+        self_pane_id=self_pane_id,
+        include_self=include_self,
+        sleep_fn=sleep_fn,
+    )
+
+    if _should_retry_codex_transient(result):
+        sleep_fn(min(0.25, step_delay))
+        retry_res = _switch_codex_pane_once(
+            tmux,
+            pane,
+            target_theme,
+            available_themes=available_themes,
+            palette_cache=palette_cache,
+            timeout=timeout,
+            step_delay=step_delay,
+            self_pane_id=self_pane_id,
+            include_self=include_self,
+            sleep_fn=sleep_fn,
+        )
+        if retry_res.get("status") in {"switched", "already_target"}:
+            retry_res["retried"] = True
+            return retry_res
+        if retry_res.get("status") != "skipped" or str(retry_res.get("reason", "")).startswith(
+            "pane_too_short_"
+        ):
+            result = retry_res
+
+    if allow_temp_resize and _should_temp_enlarge_codex(pane, result):
+        with _temporary_enlarge_pane(
+            tmux,
+            pane,
+            timeout=timeout,
+            sleep_fn=sleep_fn,
+        ) as enlarged:
+            if enlarged is not None:
+                enlarged_pane, strategy = enlarged
+                _wait_until(
+                    lambda: tmux.capture_pane(enlarged_pane.pane_id, ansi=True),
+                    lambda s: classify_codex_readiness(
+                        enlarged_pane,
+                        s,
+                        self_pane_id=self_pane_id,
+                        include_self=include_self,
+                    ).state
+                    == "idle",
+                    timeout=min(2.0, timeout),
+                    interval=0.08,
+                    sleep_fn=sleep_fn,
+                )
+                enlarged_res = _switch_codex_pane_once(
+                    tmux,
+                    enlarged_pane,
+                    target_theme,
+                    available_themes=available_themes,
+                    palette_cache=palette_cache,
+                    timeout=timeout,
+                    step_delay=step_delay,
+                    self_pane_id=self_pane_id,
+                    include_self=include_self,
+                    sleep_fn=sleep_fn,
+                )
+                enlarged_res["size"] = f"{pane.width}x{pane.height}"
+                enlarged_res["temp_enlarged"] = strategy
+                return enlarged_res
+
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Multi-agent orchestration & CLI
 # ---------------------------------------------------------------------------
@@ -2251,6 +2811,10 @@ def _format_human(payload: dict[str, object]) -> str:
             bg = item.get("terminal_bg")
             if item.get("agent") == "codex" and bg == "unprobed":
                 note = f"{note}; bg=unprobed".lstrip("; ")
+            if item.get("retried"):
+                note = f"{note}; retried".lstrip("; ")
+            if item.get("temp_enlarged"):
+                note = f"{note}; enlarged={item['temp_enlarged']}".lstrip("; ")
             title = str(item.get("title") or "").replace("|", "\\|")
             note_clean = str(note).replace("|", "\\|")
             lines.append(
@@ -2349,6 +2913,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--allow-unlisted-codex-theme",
         action="store_true",
         help="Allow a Codex theme name not in the known built-in list or $CODEX_HOME/themes (validated live in /theme).",
+    )
+    parser.add_argument(
+        "--no-temp-resize",
+        action="store_true",
+        help="Disable automatic temporary pane/window enlargement fallback for clipped panes.",
     )
     parser.add_argument(
         "--agy-settings-path",
@@ -2496,6 +3065,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         step_delay=args.step_delay,
                         self_pane_id=self_pane_id,
                         include_self=args.include_self,
+                        allow_temp_resize=not args.no_temp_resize,
                     )
                 )
             else:
@@ -2510,6 +3080,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         step_delay=args.step_delay,
                         self_pane_id=self_pane_id,
                         include_self=args.include_self,
+                        allow_temp_resize=not args.no_temp_resize,
                     )
                 )
 

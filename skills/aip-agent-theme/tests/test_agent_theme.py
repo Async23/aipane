@@ -1657,6 +1657,507 @@ class LiveTmuxEndToEndTests(unittest.TestCase):
             finally:
                 subprocess.run(["tmux", "-L", sock, "kill-server"], stderr=subprocess.DEVNULL)
 
+    @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+    def test_live_tmux_clipped_panes_auto_enlarge_and_restore_layout(self) -> None:
+        """Verify clipped agy & codex panes auto-enlarge and restore exact tmux geometry."""
+        adaptive_agy_src = textwrap.dedent(
+            """\
+            #!/usr/bin/env python3
+            import os, select, shutil, signal, sys, termios, tty
+
+            SCHEMES = [
+                ("terminal", "90", "94"),
+                ("light", "38;5;253", "38;5;69"),
+                ("solarized light", "38;5;254", "38;5;32"),
+                ("colorblind-friendly light", "38;5;253", "38;5;69"),
+                ("dark", "38;5;238", "38;5;111"),
+                ("solarized dark", "38;5;23", "38;5;32"),
+                ("colorblind-friendly dark", "38;5;238", "38;5;111"),
+                ("tokyo night", "38;5;239", "38;5;111"),
+                ("adaptive", "90", "94"),
+            ]
+            idx = int(sys.argv[1]) if len(sys.argv) > 1 else 2
+            prompt_buf = ""
+            settings_open = False
+            search_buf = ""
+
+            def render(*_args):
+                cols, rows = shutil.get_terminal_size((80, 24))
+                name, div_c, p_c = SCHEMES[idx]
+                w = max(20, min(cols - 2, 76))
+                div = f"\\x1b[{div_c}m" + ("─" * w) + "\\x1b[39m"
+                p_line = f"\\x1b[{p_c}m>{(' ' + prompt_buf) if prompt_buf else ''}\\x1b[39m"
+                lines = ["  ready.", div, p_line, div]
+                if settings_open:
+                    if rows <= 10:
+                        lines.append("Settings")
+                    else:
+                        lines.append("Settings")
+                        lines.append("")
+                        lines.append(f"  Search: {search_buf}")
+                        lines.append("          ────────────────────")
+                        lines.append("")
+                        if "color".startswith(search_buf.lower()) and search_buf:
+                            lines.append(f"> Color Scheme {name}")
+                        else:
+                            lines.append("> Agent Mode                   auto")
+                else:
+                    lines.append("  ~  Neon xhigh")
+                sys.stdout.write("\\x1b[2J\\x1b[H" + "\\r\\n".join(lines))
+                sys.stdout.flush()
+
+            signal.signal(signal.SIGWINCH, render)
+            fd = sys.stdin.fileno()
+            old = termios.tcgetattr(fd)
+            try:
+                tty.setraw(fd)
+                render()
+                while True:
+                    try:
+                        r, _, _ = select.select([fd], [], [], 0.2)
+                    except InterruptedError:
+                        render()
+                        continue
+                    if not r:
+                        continue
+                    ch = os.read(fd, 16)
+                    if not ch or ch == b"\\x03":
+                        break
+                    i = 0
+                    while i < len(ch):
+                        if ch[i:i+3] == b"\\x1b[C":
+                            if settings_open and "color" in search_buf.lower():
+                                idx = (idx + 1) % len(SCHEMES)
+                            i += 3
+                        elif ch[i:i+1] == b"\\x1b":
+                            if settings_open:
+                                if search_buf:
+                                    search_buf = ""
+                                else:
+                                    settings_open = False
+                            i += 1
+                        elif ch[i:i+1] in (b"\\r", b"\\n"):
+                            if not settings_open and prompt_buf.strip() == "/config":
+                                prompt_buf = ""
+                                settings_open = True
+                                search_buf = ""
+                            i += 1
+                        else:
+                            c = ch[i:i+1].decode("utf-8", errors="ignore")
+                            if settings_open:
+                                search_buf += c
+                            else:
+                                prompt_buf += c
+                            i += 1
+                    render()
+            finally:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+            """
+        )
+
+        adaptive_codex_src = textwrap.dedent(
+            """\
+            #!/usr/bin/env python3
+            import os, select, shutil, signal, sys, termios, tty
+
+            THEMES = [
+                ("kanagawa", True, ("90;118;112", "99;119;75", "171;87;97", "113;112;105")),
+                ("rose-pine-dawn", True, ("76;119;128", "147;104;45", "47;102;125", "112;110;133")),
+            ]
+            cur_name = sys.argv[1] if len(sys.argv) > 1 else "kanagawa"
+            prompt_buf = ""
+            picker_open = False
+            query = ""
+            sel_idx = 0
+
+            def filtered():
+                q = query.lower()
+                return [t for t in THEMES if (not q or q in t[0].lower())]
+
+            def render(*_args):
+                _cols, rows = shutil.get_terminal_size((80, 24))
+                c1, c2, c3, c4 = next(t[2] for t in THEMES if t[0] == cur_name)
+                if picker_open:
+                    lines = ["  Select Syntax Theme", f"  {query or 'Type to filter themes...'}"]
+                    if rows > 10:
+                        items = filtered()
+                        if not items:
+                            lines.append("  no matches")
+                        else:
+                            idx = min(sel_idx, len(items) - 1)
+                            for i, (name, is_custom, _) in enumerate(items):
+                                pfx = "› " if i == idx else "  "
+                                lbl = name + (" (custom)" if is_custom else "") + (" (current)" if name == cur_name else "")
+                                lines.append(f"{pfx}{lbl}")
+                    lines.append("  enter select · esc back")
+                else:
+                    bg = "\\x1b[48;2;240;234;227m"
+                    p_txt = prompt_buf if prompt_buf else "\\x1b[2mAsk Codex to do anything\\x1b[0m"
+                    lines = [
+                        bg,
+                        f"\\x1b[1m\\x1b[38;2;163;95;16m›\\x1b[0m{bg} {p_txt}{bg}",
+                        "",
+                        f"\\x1b[49m  \\x1b[38;2;{c1}mGPT\\x1b[39m · \\x1b[38;2;{c2}m~\\x1b[39m · \\x1b[38;2;{c3}mReady\\x1b[39m · \\x1b[38;2;{c4}m0.180.0\\x1b[39m",
+                    ]
+                sys.stdout.write("\\x1b[2J\\x1b[H" + "\\r\\n".join(lines))
+                sys.stdout.flush()
+
+            signal.signal(signal.SIGWINCH, render)
+            fd = sys.stdin.fileno()
+            old = termios.tcgetattr(fd)
+            try:
+                tty.setraw(fd)
+                render()
+                while True:
+                    try:
+                        r, _, _ = select.select([fd], [], [], 0.2)
+                    except InterruptedError:
+                        render()
+                        continue
+                    if not r:
+                        continue
+                    ch = os.read(fd, 16)
+                    if not ch or ch == b"\\x03":
+                        break
+                    i = 0
+                    while i < len(ch):
+                        if ch[i:i+3] == b"\\x1b[B":
+                            if picker_open and filtered():
+                                sel_idx = (sel_idx + 1) % len(filtered())
+                            i += 3
+                        elif ch[i:i+1] == b"\\x1b":
+                            picker_open = False
+                            query = ""
+                            i += 1
+                        elif ch[i:i+1] in (b"\\r", b"\\n"):
+                            if not picker_open and prompt_buf.strip() == "/theme":
+                                prompt_buf = ""
+                                picker_open = True
+                                query = ""
+                                sel_idx = next((j for j, t in enumerate(THEMES) if t[0] == cur_name), 0)
+                            elif picker_open:
+                                items = filtered()
+                                if items:
+                                    cur_name = items[min(sel_idx, len(items) - 1)][0]
+                                picker_open = False
+                                query = ""
+                            i += 1
+                        else:
+                            c = ch[i:i+1].decode("utf-8", errors="ignore")
+                            if picker_open:
+                                query += c
+                                sel_idx = 0
+                            else:
+                                prompt_buf += c
+                            i += 1
+                    render()
+            finally:
+                termios.tcsetattr(fd, termios.TCSADRAIN, old)
+            """
+        )
+
+        sock = f"aipane-theme-enlarge-{os.getpid()}"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            fake_agy = tmp / "agy"
+            fake_agy.write_text(adaptive_agy_src, encoding="utf-8")
+            fake_agy.chmod(0o755)
+            fake_codex = tmp / "codex"
+            fake_codex.write_text(adaptive_codex_src, encoding="utf-8")
+            fake_codex.chmod(0o755)
+            fake_agy_settings = tmp / "settings.json"
+            fake_agy_settings.write_text('{"colorScheme": "solarized light"}\n', encoding="utf-8")
+            fake_codex_home = tmp / "codex_home"
+            (fake_codex_home / "themes").mkdir(parents=True)
+            (fake_codex_home / "themes" / "kanagawa.tmTheme").write_text("<plist/>", encoding="utf-8")
+            (fake_codex_home / "themes" / "rose-pine-dawn.tmTheme").write_text("<plist/>", encoding="utf-8")
+
+            tmux = mod.TmuxClient(socket_name=sock)
+            try:
+                tmux.run(["kill-server"], check=False)
+                # Window 0 (100x26, 3 panes): pane0 active, pane1 short (7 rows) agy, pane2 last
+                p0_id = tmux.run(
+                    ["-f", "/dev/null", "new-session", "-d", "-s", "demo", "-x", "100", "-y", "26", "-P", "-F", "#{pane_id}", "cat"]
+                ).stdout.strip()
+                agy_pid = tmux.run(
+                    ["split-window", "-t", "demo:0", "-v", "-l", "7", "-P", "-F", "#{pane_id}", str(fake_agy), "2"]
+                ).stdout.strip()
+                p2_id = tmux.run(
+                    ["split-window", "-t", p0_id, "-h", "-P", "-F", "#{pane_id}", "cat"]
+                ).stdout.strip()
+                # Set deterministic last/active on non-agy panes
+                tmux.run(["select-pane", "-t", p2_id])
+                tmux.run(["select-pane", "-t", p0_id])
+
+                # Window 1 (single-pane tiny background window 100x8): clipped codex
+                tmux.run(["new-window", "-t", "demo", str(fake_codex), "kanagawa"])
+                tmux.run(["resize-window", "-t", "demo:1", "-x", "100", "-y", "8"])
+                tmux.run(["set-window-option", "-t", "demo:1", "-u", "window-size"])
+                codex_pid = tmux.run(["display-message", "-p", "-t", "demo:1", "#{pane_id}"]).stdout.strip()
+
+                # Wait for TUIs to render initial prompts
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    c_a = tmux.capture_pane(agy_pid, ansi=False)
+                    c_c = tmux.capture_pane(codex_pid, ansi=False)
+                    if "──────────" in c_a and ">" in c_a and "Ask Codex to do anything" in c_c:
+                        break
+                    time.sleep(0.1)
+
+                w0_before = tmux.get_window_geometry(agy_pid)
+                w1_before = tmux.get_window_geometry(codex_pid)
+
+                # 1. With --no-temp-resize: both clipped panes skip cleanly without layout change
+                env = os.environ.copy()
+                env.pop("TMUX_PANE", None)
+                base_cmd = [
+                    sys.executable,
+                    str(SCRIPT_DIR / "agent_theme.py"),
+                    "--socket", sock,
+                    "--agy-settings-path", str(fake_agy_settings),
+                    "--codex-home", str(fake_codex_home),
+                    "--step-delay", "0.10",
+                    "--session", "demo",
+                    "--json",
+                ]
+                no_resize_agy = subprocess.run(
+                    [*base_cmd, "--agent", "agy", "--theme", "dark", "--no-temp-resize"],
+                    capture_output=True, text=True, env=env, check=True,
+                )
+                self.assertEqual(json.loads(no_resize_agy.stdout)["counts"]["skipped"], 1)
+
+                no_resize_codex = subprocess.run(
+                    [*base_cmd, "--agent", "codex", "--theme", "rose-pine-dawn", "--no-temp-resize"],
+                    capture_output=True, text=True, env=env, check=True,
+                )
+                self.assertEqual(json.loads(no_resize_codex.stdout)["counts"]["skipped"], 1)
+
+                # 2. Default auto-enlarge ON: background_zoom for agy 'dark' + background_window_resize for 100x8 codex
+                auto_agy = subprocess.run(
+                    [*base_cmd, "--agent", "agy", "--theme", "dark"],
+                    capture_output=True, text=True, env=env, check=True,
+                )
+                agy_payload = json.loads(auto_agy.stdout)
+                self.assertEqual(agy_payload["counts"]["switched"], 1, auto_agy.stdout)
+                self.assertEqual(agy_payload["panes"][0]["temp_enlarged"], "background_zoom")
+                w0_after = tmux.get_window_geometry(agy_pid)
+                self.assertEqual(w0_after, w0_before)
+
+                auto_codex = subprocess.run(
+                    [*base_cmd, "--agent", "codex", "--theme", "rose-pine-dawn"],
+                    capture_output=True, text=True, env=env, check=True,
+                )
+                codex_payload = json.loads(auto_codex.stdout)
+                self.assertEqual(codex_payload["counts"]["switched"], 1, auto_codex.stdout)
+                self.assertEqual(codex_payload["panes"][0]["temp_enlarged"], "background_window_resize")
+                w1_after = tmux.get_window_geometry(codex_pid)
+                self.assertEqual(w1_after.window_width, 100)
+                self.assertEqual(w1_after.window_height, 8)
+                self.assertEqual(w1_after.window_size_option, "")
+
+                # 3. Foreground window focus-safe resize: simulate window 0 viewed by an attached client
+                orig_list_viewed = tmux.list_viewed_window_ids
+                tmux.list_viewed_window_ids = lambda: {w0_before.window_id}  # type: ignore[method-assign]
+                try:
+                    _, discovered = mod.discover_agent_panes(tmux, agents=("agy",), pane_ids=(agy_pid,))
+                    fg_res = mod.switch_agy_pane(
+                        tmux,
+                        discovered[0],
+                        "colorblind-friendly dark",
+                        step_delay=0.10,
+                    )
+                finally:
+                    tmux.list_viewed_window_ids = orig_list_viewed  # type: ignore[method-assign]
+
+                self.assertEqual(fg_res["status"], "switched", fg_res)
+                self.assertEqual(fg_res["temp_enlarged"], "foreground_resize")
+                w0_fg_after = tmux.get_window_geometry(agy_pid)
+                self.assertEqual(w0_fg_after, w0_before)
+            finally:
+                tmux.run(["kill-server"], check=False)
+
+
+class TempEnlargeAndRetryTests(unittest.TestCase):
+    """Unit tests for transient retry and temporary enlarge strategy selection/restoration."""
+
+    def test_agy_transient_color_filter_drop_retries_once_without_resize(self) -> None:
+        p = _make_pane("%90", agent="agy", width=64, height=15)
+        tmux = FakeTmux({"%90": {"info": p, "scheme": "solarized light"}})
+        orig_send_literal = tmux.send_literal
+        dropped_once = {"done": False}
+
+        def flaky_send_literal(pane_id: str, text: str) -> None:
+            if text == "color" and not dropped_once["done"]:
+                dropped_once["done"] = True
+                return
+            orig_send_literal(pane_id, text)
+
+        tmux.send_literal = flaky_send_literal  # type: ignore[method-assign]
+        res = mod.switch_agy_pane(
+            tmux, p, "solarized dark", timeout=0.05, step_delay=0.01, sleep_fn=lambda _: None
+        )
+        self.assertEqual(res["status"], "switched")
+        self.assertTrue(res.get("retried"))
+        self.assertNotIn("temp_enlarged", res)
+        self.assertEqual(tmux.panes["%90"]["scheme"], "solarized dark")
+
+    def test_codex_transient_open_failure_retries_once_without_resize(self) -> None:
+        p = _make_pane("%91", agent="codex", width=100, height=24)
+        tmux = FakeTmux({"%91": {"info": p, "theme": "kanagawa", "block_theme": True}})
+        orig_send_key = tmux.send_key
+
+        def flaky_send_key(pane_id: str, key: str) -> None:
+            orig_send_key(pane_id, key)
+            if key == "Enter" and tmux.panes[pane_id].get("block_theme"):
+                tmux.panes[pane_id]["block_theme"] = False
+
+        tmux.send_key = flaky_send_key  # type: ignore[method-assign]
+        res = mod.switch_codex_pane(
+            tmux,
+            p,
+            "rose-pine-dawn",
+            available_themes=["kanagawa", "rose-pine-dawn"],
+            palette_cache={},
+            timeout=0.05,
+            step_delay=0.01,
+            sleep_fn=lambda _: None,
+        )
+        self.assertEqual(res["status"], "switched")
+        self.assertTrue(res.get("retried"))
+        self.assertNotIn("temp_enlarged", res)
+
+    def test_temporary_enlarge_restores_on_exception_and_never_touches_modal(self) -> None:
+        class SpyGeometryTmux:
+            def __init__(self, geom: mod.WindowGeometry, viewed: set[str]) -> None:
+                self.geom = geom
+                self.viewed = viewed
+                self.cur_w = geom.pane_width
+                self.cur_h = geom.pane_height
+                self.cur_zoomed = geom.window_zoomed
+                self.calls: list[tuple[object, ...]] = []
+
+            def list_viewed_window_ids(self) -> set[str]:
+                return set(self.viewed)
+
+            def get_window_geometry(self, pane_id: str) -> mod.WindowGeometry:
+                return mod.WindowGeometry(
+                    window_id=self.geom.window_id,
+                    window_width=self.geom.window_width,
+                    window_height=self.geom.window_height,
+                    window_panes=self.geom.window_panes,
+                    window_zoomed=self.cur_zoomed,
+                    window_layout=self.geom.window_layout,
+                    window_size_option=self.geom.window_size_option,
+                    active_pane_id=self.geom.active_pane_id,
+                    last_pane_id=self.geom.last_pane_id,
+                    pane_width=self.cur_w,
+                    pane_height=self.cur_h,
+                )
+
+            def get_pane_dimensions(self, pane_id: str) -> tuple[int, int]:
+                return self.cur_w, self.cur_h
+
+            def resize_pane_zoom(self, pane_id: str) -> None:
+                self.calls.append(("zoom", pane_id))
+                self.cur_zoomed = not self.cur_zoomed
+                if self.cur_zoomed and pane_id == "%2":
+                    self.cur_w, self.cur_h = self.geom.window_width, self.geom.window_height
+                elif not self.cur_zoomed:
+                    self.cur_w, self.cur_h = self.geom.pane_width, self.geom.pane_height
+
+            def resize_pane(self, pane_id: str, *, width: int | None = None, height: int | None = None) -> None:
+                self.calls.append(("resize_pane", pane_id, width, height))
+                if width:
+                    self.cur_w = width
+                if height:
+                    self.cur_h = height
+
+            def resize_window(self, window_id: str, *, width: int | None = None, height: int | None = None) -> None:
+                self.calls.append(("resize_window", window_id, width, height))
+                if width:
+                    self.cur_w = width
+                if height:
+                    self.cur_h = height
+
+            def set_window_size_option(self, window_id: str, value: str | None) -> None:
+                self.calls.append(("set_ws", window_id, value))
+
+            def select_layout(self, window_id: str, layout: str) -> None:
+                self.calls.append(("select_layout", window_id, layout))
+
+            def select_pane(self, pane_id: str) -> None:
+                self.calls.append(("select_pane", pane_id))
+
+        # Background window zoomed on %1: zooming %2 must restore %3 (last), %1 (active), and re-zoom %1 even on error.
+        bg_geom = mod.WindowGeometry(
+            window_id="@10",
+            window_width=150,
+            window_height=30,
+            window_panes=3,
+            window_zoomed=True,
+            window_layout="ORIG_LAYOUT",
+            window_size_option="",
+            active_pane_id="%1",
+            last_pane_id="%3",
+            pane_width=24,
+            pane_height=7,
+        )
+        spy_bg = SpyGeometryTmux(bg_geom, viewed={"@99"})
+        pane = _make_pane("%2", width=24, height=7)
+        with self.assertRaises(RuntimeError):
+            with mod._temporary_enlarge_pane(spy_bg, pane, sleep_fn=lambda _: None) as enlarged:  # type: ignore[arg-type]
+                self.assertIsNotNone(enlarged)
+                assert enlarged is not None
+                self.assertEqual(enlarged[1], "background_zoom")
+                raise RuntimeError("boom")
+        self.assertEqual(
+            spy_bg.calls,
+            [
+                ("zoom", "%1"),
+                ("zoom", "%2"),
+                ("zoom", "%2"),
+                ("select_pane", "%3"),
+                ("select_pane", "%1"),
+                ("zoom", "%1"),
+            ],
+        )
+
+        # Foreground window: uses focus-safe resize_pane (no zoom, no select_pane) + select_layout restore.
+        fg_geom = mod.WindowGeometry(
+            window_id="@10",
+            window_width=150,
+            window_height=30,
+            window_panes=3,
+            window_zoomed=False,
+            window_layout="ORIG_LAYOUT",
+            window_size_option="",
+            active_pane_id="%1",
+            last_pane_id="%3",
+            pane_width=24,
+            pane_height=7,
+        )
+        spy_fg = SpyGeometryTmux(fg_geom, viewed={"@10"})
+        with mod._temporary_enlarge_pane(spy_fg, pane, sleep_fn=lambda _: None) as enlarged_fg:  # type: ignore[arg-type]
+            self.assertIsNotNone(enlarged_fg)
+            assert enlarged_fg is not None
+            self.assertEqual(enlarged_fg[1], "foreground_resize")
+        self.assertEqual(
+            spy_fg.calls,
+            [
+                ("resize_pane", "%2", 64, 22),
+                ("select_layout", "@10", "ORIG_LAYOUT"),
+            ],
+        )
+
+        # Modal (no_prompt) pane must never trigger temporary enlarge.
+        modal_pane = _make_pane("%92", agent="agy", width=25, height=12)
+        modal_tmux = FakeTmux({"%92": {"info": modal_pane, "scheme": "solarized light"}})
+        modal_tmux.capture_pane = lambda pid, ansi=False: "Introducing Gemini Helium\nesc to dismiss\n> Auto mode"  # type: ignore[method-assign]
+        modal_res = mod.switch_agy_pane(modal_tmux, modal_pane, "dark", sleep_fn=lambda _: None)
+        self.assertEqual(modal_res["status"], "skipped")
+        self.assertEqual(modal_res["readiness"], "no_prompt")
+        self.assertNotIn("temp_enlarged", modal_res)
+
 
 if __name__ == "__main__":
     unittest.main()

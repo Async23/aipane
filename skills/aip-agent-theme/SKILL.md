@@ -2,7 +2,7 @@
 name: aip-agent-theme
 description: 在线切换或检查 tmux 中运行的 agy（Antigravity CLI）和 codex（OpenAI Codex CLI）主题。直接调用 /aip-agent-theme 时，按系统当前明暗同步全部会话，无需确认。可限定范围、指定主题或只读检查。
 user-invocable: true
-argument-hint: "默认同步全部会话并跟随系统 [--check] [--agent agy|codex|all] [--theme <主题名> | --appearance light|dark|auto] [--session <会话> | --window <窗口> | --pane <ID> | --all-sessions] [--preserve-settings]"
+argument-hint: "默认同步全部会话并跟随系统 [--check] [--agent agy|codex|all] [--theme <主题名> | --appearance light|dark|auto] [--session <会话> | --window <窗口> | --pane <ID> | --all-sessions] [--preserve-settings] [--no-temp-resize]"
 ---
 
 # 同步 tmux 中的 Agent 主题
@@ -48,10 +48,13 @@ python3 scripts/agent_theme.py --check --all-sessions --json
 
 ## 在线切换与核验
 
-只通过脚本驱动 `agy` 的 `/config` 和 `codex` 的 `/theme`。不重启进程，不缩放或改动 tmux 布局，保留脚本的安全检查。
+只通过脚本驱动 `agy` 的 `/config` 和 `codex` 的 `/theme`。不重启进程，默认不改动布局，保留脚本的安全检查。
 
-- 自身窗格、复制模式、运行中或等待操作、有未发送草稿、已打开面板或无法确认空闲的窗格不发键。已有实时证据证明主题匹配时记为 `already_target`，否则跳过。
-- 窄矮窗格中，`agy` 看不到主题名时只接受可唯一识别的 ANSI 配色。`codex` 必须确认选中项唯一匹配目标，避免子串误选。无法核实时取消面板，禁止盲按回车。
+- 自身窗格、复制模式、运行中或等待操作、有未发送草稿、已打开面板或无法确认空闲的窗格不发键（也不会临时放大）。已有实时证据证明主题匹配时记为 `already_target`，否则跳过。
+- 先按原尺寸原地切换：窄矮窗格中，`agy` 看不到主题名时先尝试唯一 ANSI 配色，`codex` 确认选中项唯一匹配目标，无法核实时取消面板、禁止盲按回车；遇偶发面板未打开或输入漏接时自动重试一次。
+- 仅在原地尝试仍因窗格尺寸裁切无法识别/核验时，脚本自动按最低打扰顺序临时放大并在 `finally` 中原样还原（传 `--no-temp-resize` 可关闭）：
+  - **后台窗口**（无任何 attached client 正在查看）：优先临时 `zoom`（零闪屏、零抢焦点、不给同窗兄弟窗格发 `SIGWINCH`）；若整个后台窗口本身过小则临时放大该窗口并还原 `window-size` 选项与布局。
+  - **当前可见窗口**：优先不抢焦点的 `resize-pane -x/-y` + `select-layout` 逐像素还原（键盘焦点始终留在用户当前窗格）；仅在被相邻分屏完全锁死无法扩大时才短暂 `zoom` 并还原原布局与缩放状态。
 - 只有目标主题通过核验、面板关闭、输入框恢复空闲且无残留命令时才记为 `switched`。只读检查中 `codex` 的 `unverified` 保持未核实，不能用全局配置推断运行态主题。
 
 ## 默认只报告摘要和异常
