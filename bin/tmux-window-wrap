@@ -82,7 +82,18 @@ MARKED_WAITING_PANE_FORMAT = (
     + PANE_WAITING_REFERENCE
     + ",#{pane_current_command}}}},0}"
 )
-WAITING_WINDOW_FORMAT = "#{m:*1*,#{P:" + MARKED_WAITING_PANE_FORMAT + "}}"
+WAITING_PANES_FORMAT = "#{P:" + MARKED_WAITING_PANE_FORMAT + "}"
+WAITING_PANES_TAGGED_FORMAT = "w" + WAITING_PANES_FORMAT
+# Legacy boolean window-waiting alias retained for external callers/tests.
+WAITING_WINDOW_FORMAT = "#{m:*1*," + WAITING_PANES_FORMAT + "}"
+VALID_BUSY_TONE_FLAG_CHARS = frozenset((*BRAND_TONE_CODES, NEUTRAL_TONE, "0"))
+_HEX_DIGITS = frozenset("0123456789ABCDEFabcdef")
+_RENDER_KEY_WINDOW_HEADER_RE = re.compile(rb"(@[0-9]+)_([0-9]+)_([0-9]+)_")
+_RENDER_KEY_WINDOW_TAIL_RE = re.compile(
+    rb"_([01])_(["
+    + "".join((*BRAND_TONE_CODES, NEUTRAL_TONE, "0")).encode("ascii")
+    + rb"]+)_([01]+)_(w[01]+|[01])__"
+)
 ACTIVITY_GLYPH = "▓"
 ACTIVITY_LEVEL_COUNT = 13
 ACTIVITY_LEVEL_SEQUENCE = (
@@ -261,70 +272,49 @@ DEFAULT_ACTIVITY_PALETTES = {
         ),
     },
 }
+# 17° OKLCH raised-floor waiting red ramps calibrated for the default statusline
+# background (#FAF4ED light / #1F1F28 dark): monotonic contrast & chroma toward
+# peak, CR >= 2.76 at trough (unfocused/paused legibility), >= 31° 13x13 hue
+# separation from Claude ('c') and MiniMax ('m'). Precomputed to keep mono and
+# all-waiting cold starts free of agent_tones imports.
+_WAITING_LIGHT_PALETTE = (
+    "E57079",
+    "E06A73",
+    "DB636D",
+    "D65C67",
+    "D15562",
+    "CC4F5C",
+    "C74856",
+    "C14050",
+    "BC394B",
+    "B73145",
+    "B22840",
+    "AD1F3A",
+    "A71335",
+)
+_WAITING_DARK_PALETTE = (
+    "A8424C",
+    "AF4651",
+    "B64B55",
+    "BD4F59",
+    "C3545E",
+    "CA5862",
+    "D15D67",
+    "D8616C",
+    "DF6670",
+    "E66B75",
+    "ED6F7A",
+    "F4747E",
+    "FC7983",
+)
 DEFAULT_WAITING_ACTIVITY_PALETTES = {
     "light": {
-        "inactive": (
-            "E6AEB4",
-            "DDA2A8",
-            "D4959D",
-            "CA8891",
-            "C17C85",
-            "B8707A",
-            "AF636E",
-            "A65662",
-            "9D4A57",
-            "943E4B",
-            "8A313F",
-            "812434",
-            "781828",
-        ),
-        "active": (
-            "944A5E",
-            "8C4659",
-            "844154",
-            "7C3C4E",
-            "753849",
-            "6D3444",
-            "652F3F",
-            "5D2A3A",
-            "552635",
-            "4E2230",
-            "461D2A",
-            "3E1825",
-            "361420",
-        ),
+        "inactive": _WAITING_LIGHT_PALETTE,
+        "active": _WAITING_LIGHT_PALETTE,
     },
     "dark": {
-        "inactive": (
-            "7D282C",
-            "873539",
-            "914246",
-            "9B5052",
-            "A55D5F",
-            "AF6A6C",
-            "B87779",
-            "C28486",
-            "CC9193",
-            "D69EA0",
-            "E0ACAC",
-            "EAB9B9",
-            "F4C6C6",
-        ),
-        "active": (
-            "9E2F34",
-            "952C31",
-            "8C2A2E",
-            "84272C",
-            "7B2429",
-            "722226",
-            "691F23",
-            "601C20",
-            "571A1D",
-            "4E171A",
-            "461418",
-            "3D1215",
-            "340F12",
-        ),
+        "inactive": _WAITING_DARK_PALETTE,
+        "active": _WAITING_DARK_PALETTE,
     },
 }
 WINDOW_SYNC_FORMAT = (
@@ -340,7 +330,7 @@ WINDOW_FORMAT = WINDOW_SEPARATOR.join(
         WINDOW_SYNC_FORMAT,
         BUSY_PANES_FORMAT,
         AGENT_PANES_FORMAT,
-        WAITING_WINDOW_FORMAT,
+        WAITING_PANES_TAGGED_FORMAT,
         "#{variation-selector-always-wide}",
         f"#{{w: #{{window_index}}:#{{window_name}}#{{?{WINDOW_SYNC_FORMAT}, ▶,}} }}",
         BUSY_PANE_TONES_FORMAT,
@@ -522,6 +512,66 @@ def _window_busy_tones(window, count):
     return (NEUTRAL_TONE,) * count
 
 
+def _window_waiting_state(window, count):
+    """Return `(effective_waiting, per_pane_busy_waiting)` for one window.
+
+    Precedence:
+    1. Explicit `waiting is False` clears both window and per-pane waiting
+       (preserves `{**win, "waiting": False}` overrides while ensuring empty or
+       malformed values like `""`/`[]` do not suppress valid `busy_waiting`).
+    2. Valid `busy_waiting` (`list`/`tuple` of bools or `"0"`/`"1"` string of
+       exact length `count > 0`) drives both per-pane flags and `any(parsed)`.
+    3. Otherwise (omitted/mismatched `busy_waiting` or `count == 0`), fall back
+       to window-level `bool(window.get("waiting"))` across all busy panes.
+    """
+    pane_count = max(0, int(count))
+    raw_waiting = window.get("waiting")
+    if raw_waiting is False:
+        return False, (False,) * pane_count
+    raw_busy_waiting = window.get("busy_waiting")
+    parsed = None
+    if pane_count > 0:
+        if (
+            isinstance(raw_busy_waiting, (list, tuple))
+            and len(raw_busy_waiting) == pane_count
+            and all(isinstance(flag, bool) for flag in raw_busy_waiting)
+        ):
+            parsed = tuple(raw_busy_waiting)
+        elif (
+            isinstance(raw_busy_waiting, str)
+            and len(raw_busy_waiting) == pane_count
+            and set(raw_busy_waiting) <= {"0", "1"}
+        ):
+            parsed = tuple(ch == "1" for ch in raw_busy_waiting)
+    if parsed is not None:
+        return any(parsed), parsed
+    window_waiting = bool(raw_waiting)
+    return window_waiting, (window_waiting,) * pane_count
+
+
+def _is_valid_palette_sequence(candidate):
+    return (
+        isinstance(candidate, (list, tuple))
+        and len(candidate) == ACTIVITY_LEVEL_COUNT
+        and all(
+            isinstance(colour, str)
+            and len(colour) == 6
+            and set(colour) <= _HEX_DIGITS
+            for colour in candidate
+        )
+    )
+
+
+def _neutral_inactive_palette(activity_palettes, scheme):
+    if isinstance(activity_palettes, dict):
+        scheme_palettes = activity_palettes.get(scheme)
+        if isinstance(scheme_palettes, dict):
+            candidate = scheme_palettes.get("inactive")
+            if _is_valid_palette_sequence(candidate):
+                return tuple(candidate)
+    return DEFAULT_ACTIVITY_PALETTES[scheme]["inactive"]
+
+
 def _brand_pane_palettes(
     window,
     count,
@@ -541,7 +591,58 @@ def _brand_pane_palettes(
             palettes.append(tones.derive_oklab_ramp(anchor, scheme))
         else:
             if neutral_palette is None:
-                neutral_palette = activity_palettes[scheme]["inactive"]
+                neutral_palette = _neutral_inactive_palette(
+                    activity_palettes, scheme,
+                )
+            palettes.append(neutral_palette)
+    return tuple(palettes)
+
+
+def _window_pane_palettes(
+    window,
+    count,
+    busy_waiting,
+    scheme,
+    active,
+    waiting,
+    activity_color_mode,
+    activity_palettes,
+    tone_anchors,
+):
+    if count <= 0:
+        return ()
+    if not waiting:
+        if activity_color_mode == "brand":
+            return _brand_pane_palettes(
+                window, count, scheme, activity_palettes, tone_anchors,
+            )
+        palette_role = "active" if active else "inactive"
+        return activity_palettes[scheme][palette_role]
+    waiting_palette = DEFAULT_WAITING_ACTIVITY_PALETTES[scheme]["inactive"]
+    if all(busy_waiting):
+        return waiting_palette
+    if activity_color_mode != "brand":
+        running_palette = _neutral_inactive_palette(activity_palettes, scheme)
+        return tuple(
+            waiting_palette if is_waiting else running_palette
+            for is_waiting in busy_waiting
+        )
+    tones = _agent_tones()
+    neutral_palette = None
+    resolved_anchors = _resolve_tone_anchors(tone_anchors)
+    palettes = []
+    for is_waiting, tone in zip(busy_waiting, _window_busy_tones(window, count)):
+        if is_waiting:
+            palettes.append(waiting_palette)
+            continue
+        anchor = tones.tone_anchor_for_scheme(tone, scheme, resolved_anchors)
+        if anchor:
+            palettes.append(tones.derive_oklab_ramp(anchor, scheme))
+        else:
+            if neutral_palette is None:
+                neutral_palette = _neutral_inactive_palette(
+                    activity_palettes, scheme,
+                )
             palettes.append(neutral_palette)
     return tuple(palettes)
 
@@ -829,17 +930,14 @@ def layout_depends_on_active(payload):
     return len(all_lines) > MAX_STATUS_LINES - 1
 
 
-def _waiting_inactive_tokens(color_scheme, color_scheme_option):
+def _waiting_inactive_style(color_scheme, color_scheme_option):
     if color_scheme_option:
         scheme_reference = color_scheme_reference(color_scheme_option)
         prefix = "#{?#{==:" + scheme_reference + ",dark},"
-        return (
-            prefix + "#[bg=colour52]#[fg=colour224],#[bg=colour224]#[fg=colour88]}",
-            prefix + "#[fg=colour224],#[fg=colour88]}",
-        )
+        return prefix + "#[bg=colour52]#[fg=colour224],#[bg=colour224]#[fg=colour88]}"
     if color_scheme == "dark":
-        return "#[bg=colour52]#[fg=colour224]", "#[fg=colour224]"
-    return "#[bg=colour224]#[fg=colour88]", "#[fg=colour88]"
+        return "#[bg=colour52]#[fg=colour224]"
+    return "#[bg=colour224]#[fg=colour88]"
 
 
 def render_window(
@@ -880,45 +978,51 @@ def render_window(
         )
     window_range = f"#[range=window|{window['index']}]"
     synchronized = window.get("synchronized", False)
-    waiting = bool(window.get("waiting", False))
+    pane_count = len(activity_phase_offsets)
+    waiting, busy_waiting = _window_waiting_state(window, pane_count)
     active = window["id"] == active_id
     use_brand_tones = not waiting and activity_color_mode == "brand"
     if not activity_phase_offsets:
         pane_activity = ""
     else:
-        if use_brand_tones:
-            pane_count = len(activity_phase_offsets)
-            if color_scheme_option:
-                light_palette = _brand_pane_palettes(
-                    window, pane_count, "light", activity_palettes, tone_anchors,
-                )
-                dark_palette = _brand_pane_palettes(
-                    window, pane_count, "dark", activity_palettes, tone_anchors,
-                )
-                scheme_palette = None
-            else:
-                light_palette = None
-                dark_palette = None
-                scheme_palette = _brand_pane_palettes(
-                    window,
-                    pane_count,
-                    color_scheme,
-                    activity_palettes,
-                    tone_anchors,
-                )
-        else:
-            palette_role = "active" if active else "inactive"
-            palettes = (
-                DEFAULT_WAITING_ACTIVITY_PALETTES if waiting else activity_palettes
+        if color_scheme_option:
+            light_palette = _window_pane_palettes(
+                window,
+                pane_count,
+                busy_waiting,
+                "light",
+                active,
+                waiting,
+                activity_color_mode,
+                activity_palettes,
+                tone_anchors,
             )
-            if color_scheme_option:
-                light_palette = palettes["light"][palette_role]
-                dark_palette = palettes["dark"][palette_role]
-                scheme_palette = None
-            else:
-                light_palette = None
-                dark_palette = None
-                scheme_palette = palettes[color_scheme][palette_role]
+            dark_palette = _window_pane_palettes(
+                window,
+                pane_count,
+                busy_waiting,
+                "dark",
+                active,
+                waiting,
+                activity_color_mode,
+                activity_palettes,
+                tone_anchors,
+            )
+            scheme_palette = None
+        else:
+            light_palette = None
+            dark_palette = None
+            scheme_palette = _window_pane_palettes(
+                window,
+                pane_count,
+                busy_waiting,
+                color_scheme,
+                active,
+                waiting,
+                activity_color_mode,
+                activity_palettes,
+                tone_anchors,
+            )
 
         if animation_variable and color_scheme_option:
             pane_activity = activity_indicator_format(
@@ -948,19 +1052,14 @@ def render_window(
                 animation_tick,
                 scheme_palette,
             )
-    waiting_inactive_style = ""
-    waiting_inactive_fg = ""
-    if waiting and not active:
-        waiting_inactive_style, waiting_inactive_fg = _waiting_inactive_tokens(
-            color_scheme,
-            color_scheme_option,
-        )
-    if pane_activity:
-        if waiting:
-            pane_activity += "#[fg=colour231]" if active else waiting_inactive_fg
-        elif not (use_brand_tones and active):
-            name_colour = "colour15" if active else "colour7"
-            pane_activity += f"#[fg={name_colour}]"
+    waiting_inactive_style = (
+        _waiting_inactive_style(color_scheme, color_scheme_option)
+        if waiting and not active
+        else ""
+    )
+    if pane_activity and not waiting and not (use_brand_tones and active):
+        name_colour = "colour15" if active else "colour7"
+        pane_activity += f"#[fg={name_colour}]"
     escaped_name = window["name"].replace("#", "##")
     count_label = agent_count_annotation(window, pane_count_style)
     if not waiting:
@@ -979,9 +1078,9 @@ def render_window(
         inner_padding = "" if pane_activity else " "
         if waiting:
             rendered = (
-                f"{window_range}#[bg=red]#[fg=colour231]#[bold]"
-                f"{inner_padding}{pane_activity}"
-                f"{index_label}:{escaped_name} "
+                f"{window_range}{pane_activity}"
+                f"#[bg=red]#[fg=colour231]#[bold]"
+                f"{inner_padding}{index_label}:{escaped_name} "
             )
             if synchronized:
                 rendered += "▶ "
@@ -1006,8 +1105,8 @@ def render_window(
     leading_padding = "" if pane_activity else " "
     if waiting:
         rendered = (
-            f"{window_range}{leading_padding}{waiting_inactive_style}"
-            f"{pane_activity}{index_label}:{escaped_name}"
+            f"{window_range}{leading_padding}{pane_activity}"
+            f"{waiting_inactive_style}{index_label}:{escaped_name}"
         )
         if synchronized:
             rendered += " ▶"
@@ -1095,8 +1194,13 @@ def render(payload, line):
         _resolve_tone_anchors(raw_tone_anchors)
         if activity_color_mode == "brand"
         and any(
-            not windows_by_id[window_id].get("waiting")
-            and activity_phases_by_window[window_id]
+            activity_phases_by_window[window_id]
+            and not all(
+                _window_waiting_state(
+                    windows_by_id[window_id],
+                    len(activity_phases_by_window[window_id]),
+                )[1]
+            )
             for window_id in layout["lines"][line]
         )
         else raw_tone_anchors
@@ -2870,6 +2974,59 @@ def read_hook_payload(input_stream):
     return payload if isinstance(payload, dict) else {}
 
 
+class SnapshotError(ValueError):
+    """Raised when a tmux window snapshot is truncated or malformed."""
+
+
+def _parse_render_key_waiting_vectors(render_key):
+    """Extract `{window_id: 'w[01]+'}` from a new-format `@tmux-window-wrap-layout-key`.
+
+    Uses `#{n:window_name}` UTF-8 byte lengths to skip `#{q:window_name}`
+    deterministically (even when names contain `|`, `__`, `\\`, quotes, or fake
+    record text). Returns `None` when `render_key` is absent, custom, or uses
+    the legacy bare `0`/`1` waiting flag so mixed old-conf/new-bin upgrades and
+    standalone callers continue without stalling.
+    """
+    if not isinstance(render_key, str) or not render_key:
+        return None
+    data = render_key.encode("utf-8", "surrogateescape")
+    pipe_pos = data.find(b"|")
+    if pipe_pos == -1:
+        return None
+    pos = pipe_pos + 1
+    if pos >= len(data) or data[pos : pos + 1] != b"@":
+        return None
+    vectors = {}
+    while pos < len(data) and data[pos : pos + 1] == b"@":
+        header = _RENDER_KEY_WINDOW_HEADER_RE.match(data, pos)
+        if header is None:
+            return None
+        window_id = header.group(1).decode("ascii")
+        name_byte_len = int(header.group(3))
+        pos = header.end()
+        consumed = 0
+        while consumed < name_byte_len:
+            if pos >= len(data):
+                return None
+            if data[pos] == 0x5C:
+                pos += 1
+                if pos >= len(data):
+                    return None
+            pos += 1
+            consumed += 1
+        tail = _RENDER_KEY_WINDOW_TAIL_RE.match(data, pos)
+        if tail is None:
+            return None
+        waiting_token = tail.group(4).decode("ascii")
+        if not waiting_token.startswith("w"):
+            return None
+        vectors[window_id] = waiting_token
+        pos = tail.end()
+    if pos >= len(data) or data[pos : pos + 1] != b"|":
+        return None
+    return vectors if vectors else None
+
+
 def reconcile_status_heights(socket_name):
     completed = run_tmux(
         socket_name,
@@ -2892,15 +3049,18 @@ def reconcile_status_heights(socket_name):
         left_width, right_width = (
             int(value) for value in widths.split(WINDOW_SEPARATOR)
         )
-        payload = load_tmux_payload(
-            argparse.Namespace(
-                session_id=session_id,
-                width=1,
-                left_width=left_width,
-                right_width=right_width,
-                socket_name=socket_name,
+        try:
+            payload = load_tmux_payload(
+                argparse.Namespace(
+                    session_id=session_id,
+                    width=1,
+                    left_width=left_width,
+                    right_width=right_width,
+                    socket_name=socket_name,
+                )
             )
-        )
+        except SnapshotError:
+            continue
         update_status_height(payload, session_id, socket_name)
 
 
@@ -2921,6 +3081,8 @@ def load_tmux_payload(arguments):
     windows = []
     client_widths = []
     active_id = None
+    waiting_vectors = {}
+    all_tagged_waiting = True
     for record in completed.stdout.removesuffix("\n").split("\n"):
         if record.startswith("client-width="):
             value = record.removeprefix("client-width=")
@@ -2942,7 +3104,7 @@ def load_tmux_payload(arguments):
                 label_width,
                 busy_tone_flags,
             ) = fields
-        else:
+        elif len(fields) == 10:
             (
                 window_id,
                 index,
@@ -2956,20 +3118,87 @@ def load_tmux_payload(arguments):
                 label_width,
             ) = fields
             busy_tone_flags = ""
+        else:
+            raise SnapshotError(
+                f"malformed window snapshot record: expected 10-11 fields, got {len(fields)}"
+            )
         is_synchronized = synchronized == "1"
         label = f" {index}:{name}"
         if is_synchronized:
             label += " ▶"
         label += " "
-        measured_width = int(label_width)
+        try:
+            measured_width = int(label_width)
+        except ValueError as error:
+            raise SnapshotError(
+                f"malformed window width for {window_id}: {label_width!r}"
+            ) from error
+        if measured_width < 0:
+            raise SnapshotError(
+                f"negative window width for {window_id}: {label_width!r}"
+            )
         if variation_selector_always_wide != "0":
             measured_width += vs16_width_adjustment(label)
         busy_activity_count = pane_activity_flags.count("1")
-        busy_tones = [
-            character for character in busy_tone_flags if character != "0"
-        ]
-        if len(busy_tones) != busy_activity_count:
-            busy_tones = [NEUTRAL_TONE] * busy_activity_count
+        if waiting_flag.startswith("w"):
+            waiting_pane_flags = waiting_flag[1:]
+            pane_len = len(pane_activity_flags)
+            if (
+                pane_len == 0
+                or len(waiting_pane_flags) != pane_len
+                or len(agent_flags) != pane_len
+                or not set(pane_activity_flags) <= {"0", "1"}
+                or not set(agent_flags) <= {"0", "1"}
+                or not set(waiting_pane_flags) <= {"0", "1"}
+                or any(
+                    w == "1" and b != "1"
+                    for b, w in zip(pane_activity_flags, waiting_pane_flags)
+                )
+            ):
+                raise SnapshotError(
+                    f"malformed per-pane snapshot vectors for {window_id}: "
+                    f"busy={pane_activity_flags!r} agent={agent_flags!r} "
+                    f"waiting={waiting_flag!r}"
+                )
+            if len(fields) == 11 and (
+                len(busy_tone_flags) != pane_len
+                or not set(busy_tone_flags) <= VALID_BUSY_TONE_FLAG_CHARS
+                or any(
+                    (b == "1") != (t != "0")
+                    for b, t in zip(pane_activity_flags, busy_tone_flags)
+                )
+            ):
+                raise SnapshotError(
+                    f"malformed per-pane tone vector for {window_id}: "
+                    f"busy={pane_activity_flags!r} tones={busy_tone_flags!r}"
+                )
+            busy_waiting = [
+                w == "1"
+                for b, w in zip(pane_activity_flags, waiting_pane_flags)
+                if b == "1"
+            ]
+            is_waiting = any(busy_waiting)
+            waiting_vectors[window_id] = waiting_flag
+        else:
+            if waiting_flag not in ("0", "1"):
+                raise SnapshotError(
+                    f"malformed waiting flag for {window_id}: {waiting_flag!r}"
+                )
+            is_waiting = waiting_flag == "1"
+            busy_waiting = [is_waiting] * busy_activity_count
+            all_tagged_waiting = False
+        if len(busy_tone_flags) == len(pane_activity_flags) and pane_activity_flags:
+            busy_tones = [
+                character if character != "0" else NEUTRAL_TONE
+                for busy_flag, character in zip(pane_activity_flags, busy_tone_flags)
+                if busy_flag == "1"
+            ]
+        else:
+            busy_tones = [
+                character for character in busy_tone_flags if character != "0"
+            ]
+            if len(busy_tones) != busy_activity_count:
+                busy_tones = [NEUTRAL_TONE] * busy_activity_count
         windows.append(
             {
                 "id": window_id,
@@ -2981,7 +3210,8 @@ def load_tmux_payload(arguments):
                 "agent_count": agent_flags.count("1"),
                 "busy_activity_count": busy_activity_count,
                 "busy_tones": busy_tones,
-                "waiting": waiting_flag == "1",
+                "busy_waiting": busy_waiting,
+                "waiting": is_waiting,
             }
         )
         if active == "1":
@@ -3067,6 +3297,7 @@ def load_tmux_payload(arguments):
         "tone_anchors": getattr(arguments, "tone_anchors", None),
         "active": active_id,
         "windows": windows,
+        "_waiting_vectors": waiting_vectors if (windows and all_tagged_waiting) else None,
     }
 
 
@@ -3339,7 +3570,14 @@ def main():
             parser.error(
                 "runtime render requires --width, --left-width and --right-width"
             )
-        payload = load_tmux_payload(arguments)
+        try:
+            payload = load_tmux_payload(arguments)
+        except SnapshotError as error:
+            if arguments.store_rows or arguments.store_option:
+                # Skip publishing a truncated/corrupted snapshot so cached rows
+                # remain visible and the uncommitted layout key retries.
+                return
+            parser.error(str(error))
         if arguments.line == 0 and not arguments.store_rows:
             update_status_height(
                 payload,
@@ -3361,6 +3599,18 @@ def main():
                 payload[key] = value
     if arguments.store_option or arguments.store_rows:
         payload["live_active"] = True
+    if arguments.store_rows and arguments.render_key is not None:
+        expected_waiting = _parse_render_key_waiting_vectors(arguments.render_key)
+        sampled_waiting = payload.get("_waiting_vectors")
+        if (
+            expected_waiting is not None
+            and sampled_waiting is not None
+            and sampled_waiting != expected_waiting
+        ):
+            # Captured layout-key waiting vectors disagree with the sampled
+            # snapshot (e.g. ABA flip w10 -> w01 -> w10). Skip committing so
+            # cached rows remain consistent and the next redraw retries.
+            return
     if arguments.store_rows:
         rows = [
             (f"@tmux-window-wrap-row-{line}", render(payload, line))

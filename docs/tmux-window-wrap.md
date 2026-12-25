@@ -140,20 +140,30 @@ sessions. Within each group it prefers the current window.
 
 In the status window list, any window containing at least one live (`!pane_dead`)
 pane whose `@tmux-window-wrap-activity` and `@tmux-window-wrap-waiting` both
-match `#{pane_current_command}` highlights its tab in red without changing
+match `#{pane_current_command}` highlights its tab pill in red without changing
 column width or wrapping. An active waiting window uses a solid red tab
-(`bg=red`, `fg=colour231`, bold) across its slot; an inactive waiting window
-uses a theme-aware soft red pill (`bg=colour52`/`fg=colour224` on dark themes,
-`bg=colour224`/`fg=colour88` on light themes, resolved per client when
-`--client-theme` is active) while keeping outer spacing outside the pill so
-adjacent waiting tabs stay visually separated. On waiting tabs, agent-count
-annotations and the sync indicator (`▶`) skip custom count styles and red-arrow
-overrides so they inherit the waiting foreground and weight. Waiting panes
-continue counting as busy (`▓`) with unchanged global phase distribution, and
-their breathing cells switch to built-in 13-level red palettes (no extra tmux
-options). Both `@tmux-window-wrap-layout-key` and `@tmux-window-wrap-render-job`
-include the per-window waiting flag, and attached-pane waiting transitions wake
-the status cache during activity reconciliation so tabs update immediately.
+(`bg=red`, `fg=colour231`, bold, keeping trailing padding inside the pill to
+match active blue tabs); an inactive waiting window uses a theme-aware soft red
+pill (`bg=colour52`/`fg=colour224` on dark themes, `bg=colour224`/`fg=colour88`
+on light themes, resolved per client when `--client-theme` is active) while
+keeping outer spacing outside the pill so adjacent waiting tabs stay visually
+separated. On waiting tabs, agent-count annotations and the sync indicator (`▶`)
+skip custom count styles and red-arrow overrides so they inherit the waiting
+foreground and weight. All `▓` cells on waiting tabs sit immediately after
+`#[range=window|idx]` and outside the red pill on the default statusline
+background (matching active blue brand tabs and preserving
+`@aipane-status-slot-fresh` click/drag hit targets) in native pane order with
+unchanged global phase distribution. Each pane's `▓` reflects its own state:
+waiting panes use built-in 13-level raised-floor 17° OKLCH red ramps (calibrated
+for `bg=default` themes `#FAF4ED` light / `#1F1F28` dark so trough and paused
+frames stay legible and cleanly separated from brand tones; no extra tmux
+options), while running sibling panes in the same window keep their per-brand
+OKLab ramps in `brand` mode (neutral `n` uses the inactive monochrome ramp) or
+`@tmux-window-wrap-activity-{light,dark}-inactive` in `mono` mode. Both
+`@tmux-window-wrap-layout-key` and `@tmux-window-wrap-render-job` include the
+per-pane waiting vector (`w#{P:...}`), and attached-pane waiting transitions
+wake the status cache during activity reconciliation so mixed-pane and
+multi-waiting changes update immediately.
 
 ## Pane identity indicators
 
@@ -593,21 +603,25 @@ set -g @tmux-window-wrap-activity-dark-inactive 'RRGGBB,...'
 set -g @tmux-window-wrap-activity-dark-active 'RRGGBB,...'
 ```
 
-In `brand` mode (the public default), each busy pane's `▓` cell uses a 13-step
-OKLab breathing ramp derived from its brand anchor toward the theme background
-(`#FAF4ED` light / `#1F1F28` dark), while neutral (`n`) or unconfirmed busy
-panes use `@tmux-window-wrap-activity-{light,dark}-inactive`. Global phase
-distribution across all busy panes stays unchanged so colour identifies the
-brand and phase separates individual panes without adding columns. On a selected
-non-waiting window with busy panes, `brand` mode places the `▓` cells right
-after `#[range=window|idx]` and before the `bg=blue` pill so they sit on the
-default statusline background with consistent hue (while remaining clickable and
-keeping `@aipane-status-slot-fresh` intact); selected windows with no busy panes
-keep their leading space inside the blue pill. Waiting windows keep strict red
-alert precedence (`bg=red` / soft red pill and built-in red breathing palettes)
-regardless of colour mode. Invalid hex overrides in `@aipane-tone-*` fall back
-safely to the built-in brand anchors. Idle panes emit `0` in the layout key, so
-model or tone changes on idle panes do not spawn statusline renders.
+In `brand` mode (the public default), each running busy pane's `▓` cell uses a
+13-step OKLab breathing ramp derived from its brand anchor toward the theme
+background (`#FAF4ED` light / `#1F1F28` dark, calibrated for `status-style`
+`bg=default`), while neutral (`n`) or unconfirmed busy panes use
+`@tmux-window-wrap-activity-{light,dark}-inactive`. Global phase distribution
+across all busy panes stays unchanged so colour identifies the brand or waiting
+state and phase separates individual panes without adding columns. On any
+selected non-waiting window with busy panes in `brand` mode, and on any waiting
+window (active or inactive, `brand` or `mono`) with busy panes, `▓` cells sit
+right after `#[range=window|idx]` and before the `bg=blue` / `bg=red` / soft-red
+pill on the default statusline background so hues stay uncontaminated (while
+remaining clickable and keeping `@aipane-status-slot-fresh` intact); selected
+windows with no busy panes keep their leading space inside the pill. Waiting
+windows keep window-level red tab alert precedence (`bg=red` / soft red pill),
+while each waiting pane's `▓` uses the built-in 17° OKLCH red ramp and running
+sibling panes in the same window keep their brand (or `mono` inactive) ramps.
+Invalid hex overrides in `@aipane-tone-*` fall back safely to the built-in brand
+anchors. Idle panes emit `0` in the layout key, so model or tone changes on idle
+panes do not spawn statusline renders.
 
 Set personal palettes or tone overrides before sourcing
 `conf/tmux-window-wrap.conf` (or update them at runtime). The public fragment
