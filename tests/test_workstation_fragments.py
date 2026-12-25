@@ -895,7 +895,12 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
         self.assertIn("display-menu", text)
         self.assertIn("-x C -y C", text)
         self.assertNotIn('confirm-before -p "Close last pane', text)
-        self.assertNotIn("#{session_id}", text)
+        # Shell-executed bindings must quote session IDs via #{q:session_id};
+        # only tmux's upstream run-shell -C session menu passes #{session_id}.
+        self.assertNotIn(
+            "#{session_id}",
+            text.replace("{switch-client -t=#{session_id}#}", ""),
+        )
         self.assertTrue(WINDOW_JUMP_BIN.is_file())
         self.assertTrue(os.access(WINDOW_JUMP_BIN, os.X_OK))
         self.assertTrue(PANE_SYNC_BIN.is_file())
@@ -4230,6 +4235,264 @@ class TmuxWorkstationFragmentTests(unittest.TestCase):
                         os.kill(child_pid, signal.SIGKILL)
                         os.waitpid(child_pid, 0)
                 tmux("kill-server", check=False)
+
+    def test_right_click_menu_bindings_scope_and_upstream_parity(self):
+        text = TMUX_WS.read_text(encoding="utf-8")
+        self.assertNotIn(
+            "delivers the release to a new menu even when both events arrive together",
+            text,
+        )
+        self.assertIn("bind -n MouseDown3StatusLeft {", text)
+        self.assertIn("bind -n M-MouseDown3StatusLeft {", text)
+        self.assertNotRegex(
+            text,
+            re.compile(r"^\s*bind(?:-key)?\b.*\b(?:M-)?MouseDown3(?:Pane|Empty)\b", re.MULTILINE),
+        )
+
+        socket = f"ws-menu-parity-{os.getpid()}-{id(self)}"
+        environment = os.environ.copy()
+        environment.pop("TMUX", None)
+        environment.pop("TMUX_PANE", None)
+
+        def tmux(*args: str, check: bool = True):
+            return subprocess.run(
+                ["tmux", "-L", socket, *args],
+                check=check,
+                capture_output=True,
+                text=True,
+                env=environment,
+            )
+
+        def root_binding(lines: list[str], key: str) -> str:
+            pattern = re.compile(rf"^bind-key\s+-T\s+root\s+{re.escape(key)}\s+(.*)$")
+            for line in lines:
+                match = pattern.match(line)
+                if match:
+                    return match.group(1)
+            self.fail(f"missing root binding for {key}")
+
+        try:
+            tmux("-f", "/dev/null", "new-session", "-d", "-s", "parity", "sleep 30")
+            native_lines = tmux("list-keys", "-T", "root").stdout.splitlines()
+            native_map = {
+                key: root_binding(native_lines, key)
+                for key in (
+                    "MouseDown3StatusLeft",
+                    "M-MouseDown3StatusLeft",
+                    "MouseDown3Pane",
+                    "M-MouseDown3Pane",
+                    "MouseDown3Empty",
+                    "M-MouseDown3Empty",
+                )
+            }
+
+            tmux("source-file", str(TMUX_WS))
+            loaded_lines = tmux("list-keys", "-T", "root").stdout.splitlines()
+
+            for key in ("MouseDown3StatusLeft", "M-MouseDown3StatusLeft"):
+                loaded = root_binding(loaded_lines, key)
+                self.assertIn("display-menu -O ", loaded)
+                self.assertNotIn("tmux-status-autohide", loaded)
+                self.assertEqual(
+                    loaded.replace("display-menu -O ", "display-menu ", 1),
+                    native_map[key],
+                    f"{key} drifted from tmux's native DEFAULT_SESSION_MENU binding",
+                )
+
+            for key in ("MouseDown3Status", "M-MouseDown3Status"):
+                loaded = root_binding(loaded_lines, key)
+                self.assertIn("display-menu -O ", loaded)
+                self.assertIn("run-shell -b -c /", loaded)
+
+            for key in ("MouseDown3Border", "M-MouseDown3Border"):
+                loaded = root_binding(loaded_lines, key)
+                self.assertIn("display-menu -O ", loaded)
+
+            for key in (
+                "MouseDown3Pane",
+                "M-MouseDown3Pane",
+                "MouseDown3Empty",
+                "M-MouseDown3Empty",
+            ):
+                self.assertEqual(
+                    root_binding(loaded_lines, key),
+                    native_map[key],
+                    f"{key} must remain on tmux's upstream default binding",
+                )
+        finally:
+            tmux("kill-server", check=False)
+
+    def test_right_click_menus_stay_open_after_separated_release(self):
+        socket = f"ws-menu-release-{os.getpid()}-{id(self)}"
+        environment = os.environ.copy()
+        environment.pop("TMUX", None)
+        environment.pop("TMUX_PANE", None)
+        environment["TERM"] = "xterm-256color"
+        master_fd = None
+        child_pid = None
+        terminal_output = bytearray()
+
+        def tmux(*args: str, check: bool = True):
+            return subprocess.run(
+                ["tmux", "-L", socket, *args],
+                check=check,
+                capture_output=True,
+                text=True,
+                env=environment,
+            )
+
+        def drain() -> None:
+            if master_fd is None:
+                return
+            while True:
+                try:
+                    chunk = os.read(master_fd, 65536)
+                    if not chunk:
+                        break
+                    terminal_output.extend(chunk)
+                except BlockingIOError:
+                    break
+
+        def wait_until(predicate, timeout: float = 3.0) -> bool:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                drain()
+                if predicate():
+                    return True
+                time.sleep(0.02)
+            return predicate()
+
+        def menu_count(client: str) -> int:
+            return sum(
+                ": display-menu" in line
+                for line in tmux("show-messages", "-t", client).stdout.splitlines()
+            )
+
+        def window_count() -> int:
+            return int(
+                tmux("display-message", "-p", "-t", "s0", "#{session_windows}").stdout.strip()
+            )
+
+        def pane_count() -> int:
+            return int(
+                tmux("display-message", "-p", "-t", "s0:1", "#{window_panes}").stdout.strip()
+            )
+
+        try:
+            tmux(
+                "-f", "/dev/null", "new-session", "-d", "-s", "s0",
+                "-x", "100", "-y", "30", "sleep 120",
+            )
+            tmux("new-session", "-d", "-s", "s1", "-x", "100", "-y", "30", "sleep 120")
+            tmux("source-file", str(TMUX_WS))
+            tmux("move-window", "-r", "-t", "s0")
+            tmux("set-option", "-g", "status", "on")
+            tmux("set-option", "-g", "status-position", "bottom")
+            tmux(
+                "set-option", "-g", "status-format[0]",
+                "#[range=left] #S #[norange] #[range=window|1]WIN1#[norange]",
+            )
+
+            child_pid, master_fd = pty.fork()
+            if child_pid == 0:
+                termios.tcsetwinsize(0, (30, 100))
+                os.execvpe(
+                    "tmux", ["tmux", "-L", socket, "attach-session", "-t", "s0"],
+                    environment,
+                )
+            os.set_blocking(master_fd, False)
+            client = ""
+            for _ in range(100):
+                client = tmux("list-clients", "-t", "s0", "-F", "#{client_name}").stdout.strip()
+                if client:
+                    break
+                time.sleep(0.02)
+            self.assertTrue(client, "tmux client did not attach")
+            self.assertTrue(
+                wait_until(lambda: b"WIN1" in terminal_output),
+                "initial statusline did not render",
+            )
+
+            def assert_stays_open_and_executes(
+                label: str,
+                button: int,
+                x: int,
+                y: int,
+                rendered_markers: tuple[bytes, ...],
+                shortcut: bytes,
+                counter,
+            ) -> None:
+                # Stay outside tmux's 300ms SecondClick3* detection window.
+                time.sleep(0.36)
+                drain()
+                terminal_output.clear()
+                before_menus = menu_count(client)
+                before_count = counter()
+
+                # Phase 1: send ONLY SGR button press, then poll until the menu
+                # actually renders on screen before releasing the button.
+                os.write(master_fd, f"\x1b[<{button};{x};{y}M".encode())
+                self.assertTrue(
+                    wait_until(
+                        lambda: menu_count(client) > before_menus
+                        and all(marker in terminal_output for marker in rendered_markers)
+                    ),
+                    f"{label}: menu did not render after press ({rendered_markers!r} missing)",
+                )
+
+                # Phase 2: send SGR button release while w->menu is live, let
+                # tmux process it, then verify the menu stayed open by invoking
+                # a shortcut that causes an observable server-side state change.
+                os.write(master_fd, f"\x1b[<{button};{x};{y}m".encode())
+                time.sleep(0.06)
+                drain()
+                os.write(master_fd, shortcut)
+                self.assertTrue(
+                    wait_until(lambda: counter() == before_count + 1),
+                    f"{label}: shortcut {shortcut!r} had no effect after separated release "
+                    f"(count stayed {counter()}, expected {before_count + 1})",
+                )
+
+            # StatusLeft (normal + Option) -> 'w' (New Window) increments session_windows.
+            assert_stays_open_and_executes(
+                "MouseDown3StatusLeft", 2, 2, 30, (b"Switch To", b"s1", b"New Window"), b"w", window_count,
+            )
+            assert_stays_open_and_executes(
+                "M-MouseDown3StatusLeft", 10, 2, 30, (b"Switch To", b"s1", b"New Window"), b"w", window_count,
+            )
+
+            # Status window tab (normal + Option) -> 'w' (New After) increments session_windows.
+            assert_stays_open_and_executes(
+                "MouseDown3Status", 2, 7, 30, (b"New After",), b"w", window_count,
+            )
+            assert_stays_open_and_executes(
+                "M-MouseDown3Status", 10, 7, 30, (b"New After",), b"w", window_count,
+            )
+
+            # Top pane border (normal + Option) -> 'h' (Split Right) increments window_panes.
+            tmux("select-window", "-t", "s0:1")
+            assert_stays_open_and_executes(
+                "MouseDown3Border", 2, 10, 1, (b"Split Right",), b"h", pane_count,
+            )
+            assert_stays_open_and_executes(
+                "M-MouseDown3Border", 10, 10, 1, (b"Split Right",), b"h", pane_count,
+            )
+        finally:
+            tmux("kill-server", check=False)
+            if master_fd is not None:
+                os.close(master_fd)
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGHUP)
+                except ProcessLookupError:
+                    pass
+                for _ in range(50):
+                    if os.waitpid(child_pid, os.WNOHANG)[0]:
+                        break
+                    time.sleep(0.02)
+                else:
+                    os.kill(child_pid, signal.SIGKILL)
+                    os.waitpid(child_pid, 0)
 
 
 class RenameWindowPopupTests(unittest.TestCase):

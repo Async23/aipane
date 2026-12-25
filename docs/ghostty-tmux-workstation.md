@@ -144,8 +144,27 @@ sourcing `tmux-workstation.conf` when needed:
 set -g @aipane-close-window-popup-command '/absolute/path/to/tmux-close-window-popup'
 ```
 
-To open a menu, right-click a window tab or a pane top bar and release the
-button. Click a menu item or press its displayed key to choose it.
+To open a stay-open (`-O`) menu, right-click (or Option/right-click) the
+status-left session label (`StatusLeft`), a window tab (`Status`), or a pane
+top bar (`Border`) and release the button. Move the pointer onto an item to
+highlight it before clicking, or press its displayed key to choose it (`Esc`
+or `q` closes the menu). Right-clicking inside a pane body (`Pane`) or empty
+window space (`Empty`) keeps tmux's upstream defaults.
+
+Known right-click menu boundaries:
+
+- On a lower vertical split, a pane top bar (`Border`) menu that clamps upward
+  against the bottom of the screen is affected by an upstream tmux `menu.c`
+  release/selection bug when `-O` is enabled (the release or a slight move
+  before release can dismiss or trigger the item under the pointer).
+- When `@aipane-status-auto-hide` is `on` and the global state is `hidden`,
+  opening the session menu (`StatusLeft`) during a temporary peek does not hold
+  the statusline open; press `Cmd+B` (`prefix T`) to pin the statusline if
+  needed.
+- Because upstream tmux's `-O` mouse handler selects the currently highlighted
+  choice rather than recomputing the row under the pointer before choosing,
+  move the pointer onto the desired item so it highlights before clicking, or
+  press the item's shortcut key directly.
 
 The window tab's right-click menu (including Option/right-click) uses the same
 check for **Kill**, and the pane top bar's right-click menu uses the same
