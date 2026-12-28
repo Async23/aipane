@@ -36,7 +36,7 @@ npx skills add Async23/aipane --skill aip-cold-critique
 
 #### 多渠道联网搜索
 
-[`aip-web-search`](skills/aip-web-search/SKILL.md) 可以用一家服务搜索，再用另一家读正文。在 Codex 中可以直接输入 `$aip-web-search 用 MiniMax 搜索 Python 官方教程，再用 Kimi 读取原文`。本机命令 `aip-web-search` 直接请求五家服务，Google 搜索由官方 Antigravity CLI 执行。金色虚线表示 Codex 和 Grok 按需刷新登录态。
+[`aip-web-search`](skills/aip-web-search/SKILL.md) 默认并行搜索已配置的渠道，各家可能分别计费。用 `--provider` 指定一家，或用 `aip-web-search stats` 查看本机累计调用统计。五家服务由本机直接请求，Google 搜索由官方 Antigravity CLI 执行。金色虚线表示 Codex 和 Grok 按需刷新登录态。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="skills/aip-web-search/assets/architecture-dark.png">

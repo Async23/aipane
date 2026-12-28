@@ -1,3 +1,4 @@
+import re
 import time
 import uuid
 
@@ -17,6 +18,15 @@ ENDPOINTS = {
     "grok": "https://api.x.ai/v1/responses",
     "minimax": "https://api.minimax.cn/v1/coding_plan/search",
 }
+
+# Some readers return a successful HTTP response containing only the interstitial.
+_BLOCK_PAGE = re.compile(
+    r"^(?:L0:\s*)?(?:[#*]+\s*|title:\s*|<title>\s*)?"
+    r"(?:40[13] (?:forbidden|unauthorized)|access denied|just a moment\.{3}|"
+    r"checking your browser|verify (?:that )?you are human|验证码|安全验证)"
+    r"(?:\s*$|\s*[-|*<])",
+    re.IGNORECASE,
+)
 
 
 class Providers:
@@ -118,6 +128,8 @@ class Providers:
             title, content_format = url, "markdown"
         if not isinstance(content, str) or not content.strip():
             raise SearchError("empty_content", f"{provider} 没有返回网页正文")
+        if _BLOCK_PAGE.match(content.lstrip().split("\n", 1)[0]):
+            raise SearchError("blocked_page", f"{provider} 返回了访问限制或验证页")
         return {
             "url": url,
             "title": title,

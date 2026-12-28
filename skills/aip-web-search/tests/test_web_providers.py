@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from aip_web_search.cli import main
-from aip_web_search.config import Config
+from aip_web_search.config import PROVIDERS, Config
 from aip_web_search.credentials import Credentials
 from aip_web_search.engine import SearchEngine
 from aip_web_search.errors import SearchError
@@ -34,7 +34,7 @@ class WebTests(unittest.TestCase):
         self.enterContext(patch("aip_web_search.antigravity.shutil.which", return_value=None))
 
     def test_default_and_explicit_capabilities(self):
-        self.assertEqual(self.config.fallback, ("kimi", "deepseek"))
+        self.assertEqual(self.config.providers, PROVIDERS)
         providers = self.engine.doctor()["providers"]
         self.assertEqual(len(providers), 6)
         for name in ("minimax", "google"):
@@ -50,7 +50,7 @@ class WebTests(unittest.TestCase):
         self.http.post.assert_not_called()
 
     def test_auto_fetch_skips_search_only_sources(self):
-        self.config.fallback = ("minimax", "google", "grok", "kimi")
+        self.config.providers = ("minimax", "google", "grok", "kimi")
         self.creds.set_key("kimi", "member-test")
         self.http.post.return_value = "test text"
         result = self.engine.fetch("https://example.org")
@@ -59,7 +59,12 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.http.post.call_count, 1)
 
     def test_no_google_over_shared_transport_or_implicit_fallback(self):
-        self.config.fallback = ("google", "minimax")
+        self.config.providers = ("google", "minimax")
+        self.creds.set_key("minimax", "member-test")
+        self.http.post.return_value = {
+            "base_resp": {"status_code": 0},
+            "organic": [{"link": "https://example.org"}],
+        }
         with patch("aip_web_search.providers.antigravity.web_search") as launch:
             result = self.engine.search("test", allow_google=False)
             self.assertEqual([a["provider"] for a in result["attempts"]], ["minimax"])

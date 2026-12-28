@@ -72,12 +72,25 @@ class RawTests(unittest.TestCase):
         self.assertNotIn("test-member-key", json.dumps(result))
         self.assertNotIn("private-cookie", json.dumps(result))
 
-    def test_raw_records_rejected_rows_before_auto_fallback(self):
+    def test_parallel_raw_keeps_rejected_rows_with_provider(self):
         bad = {"search_results": [{"url": "not a url", "text": "detail"}]}
         good = {"results": [{"url": "https://example.org", "text": "second"}]}
-        result = self.run_cli("search", "test", "--raw", responses=[response(bad), response(good)])
-        self.assertEqual([r["provider"] for r in result["raw"]], ["kimi", "deepseek"])
-        self.assertEqual([r["response"] for r in result["raw"]], [bad, good])
+        self.config.providers = ("kimi", "deepseek")
+
+        def respond(req, **kwargs):
+            return response(bad if req.host == "api.kimi.com" else good)
+
+        output = io.StringIO()
+        with (
+            patch("urllib.request.OpenerDirector.open", side_effect=respond) as opening,
+            redirect_stdout(output),
+        ):
+            self.assertEqual(main(["search", "test", "--raw"]), 0)
+        self.assertEqual(opening.call_count, 2)
+        result = json.loads(output.getvalue())
+        self.assertEqual(
+            {r["provider"]: r["response"] for r in result["raw"]}, {"kimi": bad, "deepseek": good}
+        )
 
     def test_raw_fetch_includes_unclipped_body(self):
         data = {"content": "a" * 500, "meta": {"date": "2025-01-01"}}
@@ -141,7 +154,9 @@ class RawTests(unittest.TestCase):
         self.run_cli(
             "search", "x" * 10001, "--provider", "deepseek", "--json", responses=[], code=2
         )
-        self.run_cli("search", "x", "--deepseek-content", responses=[], code=2)
+        self.run_cli(
+            "search", "x", "--provider", "kimi", "--deepseek-content", responses=[], code=2
+        )
         self.run_cli(
             "search", "x", "--provider", "kimi", "--codex-length", "long", responses=[], code=2
         )

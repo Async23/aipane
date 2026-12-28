@@ -14,7 +14,7 @@ PROVIDERS = (*FETCH_PROVIDERS, "grok", "minimax", "google")
 class Config:
     home: Path = field(default_factory=Path.home)
     directory: Path | None = None
-    fallback: tuple[str, ...] = ("kimi", "deepseek")
+    providers: tuple[str, ...] = PROVIDERS
     timeout: float = 40
     codex_model: str | None = None
     grok_model: str | None = None
@@ -69,11 +69,12 @@ def load_config(path: Path | None = None) -> Config:
     result = Config()
     path = path or result.directory / "config.toml"
     data = read_toml(path)
-    if "fallback" in data:
-        order = data["fallback"]
+    # Honor the existing list of accounts even when upgrading from serial search.
+    if "providers" in data or "fallback" in data:
+        order = data.get("providers", data.get("fallback"))
         if not isinstance(order, list) or not order or any(x not in PROVIDERS for x in order):
-            raise SearchError("invalid_config", "fallback 必须是非空的提供方名称数组")
-        result.fallback = tuple(dict.fromkeys(order))
+            raise SearchError("invalid_config", "providers 必须是非空的提供方名称数组")
+        result.providers = tuple(dict.fromkeys(order))
     if "timeout" in data:
         value = data["timeout"]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not 1 <= value <= 300:

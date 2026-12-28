@@ -36,7 +36,7 @@ npx skills add Async23/aipane --skill aip-cold-critique
 
 #### Web search across six providers
 
-[`aip-web-search`](skills/aip-web-search/SKILL.md) lets your agent search with one provider and read the page with another. In Codex, try `$aip-web-search Find the official Python tutorial with MiniMax and read it with Kimi`. The local `aip-web-search` command calls five services directly. Google runs through the official Antigravity CLI. The dashed lines show when Codex and Grok renew a login.
+[`aip-web-search`](skills/aip-web-search/SKILL.md) searches configured providers in parallel by default. Each provider may charge for the request. Use `--provider` to select one or `aip-web-search stats` to see local usage totals. The CLI calls five services directly and uses the official Antigravity CLI for Google. The dashed lines show when Codex and Grok renew a login.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="skills/aip-web-search/assets/architecture-dark.png">

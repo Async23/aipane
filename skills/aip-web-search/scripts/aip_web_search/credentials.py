@@ -208,3 +208,7 @@ class Credentials:
             return result
         except SearchError as error:
             return {**info, "state": "unavailable", "error": error.to_dict()}
+        except (AttributeError, TypeError, ValueError, OSError, OverflowError):
+            # A malformed native account must not prevent other accounts from running.
+            error = SearchError("invalid_credentials", f"无法读取 {provider} 的登录配置")
+            return {**info, "state": "unavailable", "error": error.to_dict()}

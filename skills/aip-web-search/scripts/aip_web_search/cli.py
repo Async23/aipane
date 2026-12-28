@@ -3,7 +3,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import __version__
+from . import __version__, stats
 from .config import KEY_PROVIDERS, PROVIDERS, load_config
 from .credentials import Credentials
 from .engine import SearchEngine
@@ -28,20 +28,27 @@ def parser():
         "--provider",
         choices=("auto", *PROVIDERS),
         default="auto",
-        help="minimax 使用 M Plan 订阅 Key，google 由本机 Antigravity CLI 执行",
+        help="默认并行搜索已配置的渠道，可能分别计费。指定一家可限定范围",
+    )
+    search.add_argument(
+        "--query-for",
+        nargs=2,
+        action="append",
+        metavar=("PROVIDER", "QUERY"),
+        help="给自动搜索中的某家指定不同检索词，可重复使用",
     )
     search.add_argument("--kind", choices=("web", "x"), default="web", help="X 搜索由 Grok 执行")
-    search.add_argument("--limit", type=int, default=5)
+    search.add_argument("--limit", type=int, default=5, help="每家返回的结果数上限")
     search.add_argument("--timeout", type=float, help="总请求预算，单位秒")
     search.add_argument(
         "--deepseek-content",
         action="store_true",
-        help="指定 deepseek 搜索时一并请求网页内容，输出 JSON",
+        help="让 DeepSeek 同时返回网页内容，输出 JSON",
     )
     search.add_argument(
         "--codex-length",
         choices=("short", "medium", "long"),
-        help="指定 codex 搜索时设置 response_length 并返回原文摘录，输出 JSON",
+        help="设置 Codex 摘录长度并返回原文摘录，输出 JSON",
     )
 
     fetch = commands.add_parser("fetch", help="提取公网网页正文")
@@ -64,6 +71,9 @@ def parser():
 
     doctor = commands.add_parser("doctor", help="离线检查凭证和官方刷新程序是否可用")
     common(doctor)
+    commands.add_parser("stats", help="查看本机各渠道的累计调用统计").add_argument(
+        "--json", action="store_true", help="输出结构化 JSON"
+    )
 
     mcp = commands.add_parser("mcp", help="提供共用搜索核心的 MCP 工具（需要 mcp extra）")
     mcp.add_argument("--config", type=Path, help="指定路由配置 TOML 文件")
@@ -96,14 +106,28 @@ def display(result, as_json):
             suffix = item.get("credential_source", item.get("error", {}).get("message", ""))
             print(f"{item['provider']}: {item['state']}  {suffix}")
         return
+    if result.get("operation") == "stats":
+        print("渠道  操作  成功/调用  成功率  平均耗时  展示/候选链接")
+        for row in result["totals"]:
+            print(
+                f"{row['provider']}  {row['operation']}  {row['successes']}/{row['calls']}  "
+                f"{row['success_pct']}%  {row['avg_ms']}ms  "
+                f"{row['returned']}/{row['available_results']}"
+            )
+        return
+    if result.get("stats_warning"):
+        print(result["stats_warning"], file=sys.stderr)
     if not result["ok"]:
         print(f"失败：{result['error']['message']}")
     elif result.get("operation") == "search":
-        print(f"来源：{result['provider']}")
+        print("来源：" + ", ".join(a["provider"] for a in result["attempts"] if a["ok"]))
+        for provider, detail in result.get("details", {}).items():
+            if detail.get("answer"):
+                print(f"[{provider}] {detail['answer']}")
         if result.get("answer"):
             print(result["answer"])
         for number, item in enumerate(result["results"], 1):
-            print(f"{number}. {item['title']}\n   {item['url']}")
+            print(f"{number}. [{item['provider']}] {item['title']}\n   {item['url']}")
             if item["snippet"]:
                 print(f"   {item['snippet'][:300]}")
         count = result.get("available_results", 0)
@@ -129,6 +153,9 @@ def main(argv=None):
     ):
         args.json = True
     try:
+        if args.command == "stats":
+            display(stats.summary(load_config()), args.json)
+            return 0
         config = load_config(args.config)
         engine = SearchEngine(config, raw=records)
         if args.command == "mcp":
@@ -147,6 +174,7 @@ def main(argv=None):
             result = engine.search(
                 args.query,
                 provider=args.provider,
+                query_for=args.query_for,
                 limit=args.limit,
                 kind=args.kind,
                 timeout=args.timeout,

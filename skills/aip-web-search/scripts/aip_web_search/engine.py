@@ -1,7 +1,9 @@
 import ipaddress
 import time
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
+from . import stats
 from .config import FETCH_PROVIDERS, PROVIDERS, Config
 from .credentials import Credentials
 from .errors import SearchError
@@ -15,13 +17,17 @@ class SearchEngine:
         self.providers = providers or Providers(self.config, self.credentials, raw=raw)
 
     def doctor(self):
+        info = [self.credentials.describe(name) for name in PROVIDERS]
+        ready = {p["provider"] for p in info if p["state"] != "unavailable"}
+        selected = [name for name in self.config.providers if name in ready]
         return {
             "schema_version": 1,
             "ok": True,
             "operation": "doctor",
             "network_checked": False,
-            "fallback": list(self.config.fallback),
-            "providers": [self.credentials.describe(name) for name in PROVIDERS],
+            "auto_search": selected,
+            "fallback": [name for name in selected if name in FETCH_PROVIDERS],
+            "providers": info,
         }
 
     def search(
@@ -35,6 +41,7 @@ class SearchEngine:
         allow_google=True,
         deepseek_content=False,
         codex_length=None,
+        query_for=None,
     ):
         query = query.strip()
         max_query, max_limit = (10000, 50) if provider == "deepseek" else (4000, 20)
@@ -42,35 +49,48 @@ class SearchEngine:
             raise SearchError("invalid_query", f"查询长度必须在 1 到 {max_query} 个字符之间")
         if not 1 <= limit <= max_limit:
             raise SearchError("invalid_limit", f"结果数量必须在 1 到 {max_limit} 之间")
-        if deepseek_content and provider != "deepseek":
-            raise SearchError("invalid_provider", "--deepseek-content 需指定 --provider deepseek")
+        if deepseek_content and (kind != "web" or provider not in ("auto", "deepseek")):
+            raise SearchError("invalid_provider", "--deepseek-content 仅用于 DeepSeek 网页搜索")
         if codex_length is not None and (
-            provider != "codex" or codex_length not in ("short", "medium", "long")
+            kind != "web"
+            or provider not in ("auto", "codex")
+            or codex_length not in ("short", "medium", "long")
         ):
-            raise SearchError(
-                "invalid_provider", "--codex-length 需指定 --provider codex 和有效长度"
-            )
+            raise SearchError("invalid_provider", "--codex-length 仅用于 Codex 网页搜索")
         if kind not in ("web", "x"):
             raise SearchError("invalid_kind", "搜索类型必须是 web 或 x")
-        candidates = ("grok",) if provider == "auto" and kind == "x" else self._candidates(provider)
+        auto = provider == "auto" and kind == "web"
+        if kind == "x" and provider == "auto":
+            provider = "grok"
+        names = self._candidates(provider)
         if not allow_google:
-            candidates = tuple(name for name in candidates if name != "google")
-            if not candidates:
+            names = tuple(n for n in names if n != "google")
+            if not names:
                 raise SearchError("unsupported_operation", "Google 仅限本机 CLI 和 stdio MCP")
+
+        queries = {}
+        for name, text in query_for or ():
+            if not auto or name not in names or name in queries:
+                raise SearchError("invalid_provider", "--query-for 仅用于自动网页搜索，每家一次")
+            text = text.strip()
+            if not text or len(text) > max_query or "\x00" in text:
+                raise SearchError("invalid_query", "请提供有效的分渠道查询词")
+            queries[name] = text
         return self._run(
             "search",
-            candidates,
+            names,
             timeout,
-            lambda name, remaining: self.providers.search(
+            auto,
+            lambda name, budget: self.providers.search(
                 name,
-                query,
+                queries.get(name, query),
                 limit=limit,
                 kind=kind,
-                timeout=remaining,
-                deepseek_content=deepseek_content,
-                codex_length=codex_length,
+                timeout=budget,
+                deepseek_content=deepseek_content and name == "deepseek",
+                codex_length=codex_length if name == "codex" else None,
             ),
-            {"query": query, "kind": kind},
+            {"query": query, "kind": kind, **({"query_for": queries} if queries else {})},
         )
 
     def fetch(self, url, *, provider="auto", max_chars=20000, timeout=None):
@@ -86,6 +106,7 @@ class SearchEngine:
             "fetch",
             candidates,
             timeout,
+            provider == "auto",
             lambda name, remaining: self.providers.fetch(
                 name, url, max_chars=max_chars, timeout=remaining
             ),
@@ -94,60 +115,102 @@ class SearchEngine:
 
     def _candidates(self, provider):
         if provider == "auto":
-            return self.config.fallback
+            return self.config.providers
         if provider not in PROVIDERS:
             raise SearchError("invalid_provider", f"未知提供方：{provider}")
         return (provider,)
 
-    def _run(self, operation, candidates, timeout, call, context):
+    def _run(self, operation, names, timeout, auto, call, context):
         timeout = self.config.timeout if timeout is None else timeout
         if not 1 <= timeout <= 300:
             raise SearchError("invalid_timeout", "超时必须在 1 到 300 秒之间")
         started = time.monotonic()
-        attempts = []
-        for name in candidates:
-            remaining = timeout - (time.monotonic() - started)
-            if remaining <= 0:
-                break
-            attempt_started = time.monotonic()
+        skipped = []
+        if auto:
+            skipped = [n for n in names if self.credentials.describe(n)["state"] == "unavailable"]
+            names = [n for n in names if n not in skipped]
+
+        def attempt(name, slots=1):
+            begin = time.monotonic()
+            budget = (timeout - (begin - started)) / slots
+            info = {"provider": name, "ok": False}
+            result = None
             try:
-                result = call(name, remaining)
+                if budget <= 0:
+                    raise SearchError("timeout", "已用完本次时间预算")
+                result = call(name, budget)
+                if operation == "search":
+                    info.update(
+                        returned=len(result["results"]),
+                        available_results=result["available_results"],
+                    )
+                info["ok"] = True
             except SearchError as error:
-                attempts.append(
-                    {
-                        "provider": name,
-                        "ok": False,
-                        "error": error.to_dict(),
-                        "elapsed_ms": round((time.monotonic() - attempt_started) * 1000),
-                    }
-                )
-                continue
-            attempts.append(
-                {
-                    "provider": name,
-                    "ok": True,
-                    "elapsed_ms": round((time.monotonic() - attempt_started) * 1000),
-                }
-            )
-            return {
-                "schema_version": 1,
-                "ok": True,
-                "operation": operation,
-                "provider": name,
-                **context,
-                **result,
-                "attempts": attempts,
-                "elapsed_ms": round((time.monotonic() - started) * 1000),
-            }
-        return {
+                info["error"] = error.to_dict()
+            except (OSError, ValueError, TypeError, AttributeError, KeyError):
+                info["error"] = {"code": "provider_error", "message": "客户端或上游数据异常"}
+            info["elapsed_ms"] = round((time.monotonic() - begin) * 1000)
+            return info, result if info["ok"] else None
+
+        if operation == "search" and len(names) > 1:
+            with ThreadPoolExecutor(max_workers=len(names)) as pool:
+                calls = list(pool.map(attempt, names))
+        else:
+            calls = []
+            for name in names:
+                calls.append(attempt(name, len(names) - len(calls)))
+                if calls[-1][0]["ok"]:
+                    break
+
+        attempts = [a for a, _ in calls]
+        hits = {a["provider"]: data for a, data in calls if data is not None}
+        output = {
             "schema_version": 1,
-            "ok": False,
             "operation": operation,
             **context,
-            "error": {"code": "all_providers_failed", "message": "所选来源均未返回可用结果"},
+            "ok": bool(hits),
             "attempts": attempts,
+            "skipped": skipped,
             "elapsed_ms": round((time.monotonic() - started) * 1000),
         }
+        action = "x_search" if context.get("kind") == "x" else operation
+        if attempts and not stats.record(self.config, action, attempts):
+            output["stats_warning"] = "本次统计写入失败"
+        if not names:
+            output["error"] = {
+                "code": "no_providers",
+                "message": "没有已配置的可用来源，请运行 doctor",
+            }
+        elif not hits:
+            output["error"] = {
+                "code": "all_providers_failed",
+                "message": "所选来源均未返回可用结果",
+            }
+        elif len(hits) == 1:
+            name, data = next(iter(hits.items()))
+            output.update(provider=name, **data)
+        else:
+            output.update(combine_results(hits))
+        return output
+
+
+def combine_results(hits):
+    """Keep each source's order and evidence. Count distinct links without re-ranking."""
+    rows, details = [], {}
+    available = 0
+    for name, data in hits.items():
+        rows.extend(data["results"])
+        available += data["available_results"]
+        extra = {k: v for k, v in data.items() if k not in ("results", "available_results")}
+        if extra:
+            details[name] = extra
+    return {
+        "provider": "multiple",
+        "results": rows,
+        "available_results": available,
+        "distinct_urls": len({row["url"].partition("#")[0] for row in rows}),
+        "details": details,
+    }
 
 
 def validate_url(url):

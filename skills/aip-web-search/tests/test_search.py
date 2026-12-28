@@ -56,21 +56,28 @@ class SearchTests(unittest.TestCase):
         folder.mkdir(parents=True, exist_ok=True)
         (folder / "auth.json").write_text(json.dumps(value))
 
-    def test_auto_fallback_preserves_failure_and_actual_source(self):
-        engine, http = self.engine(
-            [
-                SearchError("forbidden", "page blocked", status=403),
-                {
-                    "results": [
-                        {"title": "Python", "url": "https://python.org", "summary": "official"},
-                        {"title": "duplicate", "url": "https://python.org"},
-                    ]
-                },
-            ]
-        )
-        result = engine.search("Python", limit=3)
+    def test_parallel_search_preserves_failure_and_actual_source(self):
+        engine, http = self.engine([])
+        self.native("codex", {"tokens": ["malformed"]})
+
+        def by_url(url, payload, headers, timeout):
+            name = "kimi" if "api.kimi.com" in url else "deepseek"
+            self.assertEqual(headers["Authorization"], f"Bearer test-{name}-key")
+            if name == "kimi":
+                raise SearchError("forbidden", "page blocked", status=403)
+            return {
+                "results": [
+                    {"title": "Python", "url": "https://python.org", "summary": "official"},
+                    {"title": "duplicate", "url": "https://python.org"},
+                ]
+            }
+
+        http.post = by_url
+        with patch("aip_web_search.credentials.shutil.which", return_value=None):
+            result = engine.search("Python", limit=3)
         self.assertTrue(result["ok"])
         self.assertEqual(result["provider"], "deepseek")
+        self.assertEqual(result["skipped"], ["codex", "grok", "minimax", "google"])
         self.assertEqual([x["ok"] for x in result["attempts"]], [False, True])
         self.assertEqual(result["attempts"][0]["error"]["http_status"], 403)
         self.assertEqual(
@@ -84,8 +91,6 @@ class SearchTests(unittest.TestCase):
                 }
             ],
         )
-        self.assertEqual(http.calls[0][2]["Authorization"], "Bearer test-kimi-key")
-        self.assertEqual(http.calls[1][2]["Authorization"], "Bearer test-deepseek-key")
 
     def test_explicit_provider_does_not_switch_or_spend_other_credentials(self):
         engine, http = self.engine([SearchError("rate_limited", "quota", status=429)])
@@ -106,6 +111,25 @@ class SearchTests(unittest.TestCase):
         self.assertEqual(len(result["content"]), 100)
         self.assertTrue(result["truncated"])
         self.assertEqual(result["content_length"], 200)
+
+    def test_fetch_skips_verification_page_and_reserves_time_for_other_readers(self):
+        for page in ("# 403 Forbidden\nNo access", "安全验证\n请稍候", "Just a moment..."):
+            with self.subTest(page=page):
+                engine, http = self.engine([page, {"content": "real article"}])
+                result = engine.fetch("https://example.org", timeout=30)
+                self.assertEqual(result["attempts"][0]["error"]["code"], "blocked_page")
+                self.assertEqual(result["content"], "real article")
+                self.assertEqual(result["provider"], "deepseek")
+                self.assertEqual(len(http.calls), 2)
+                self.assertLessEqual(http.calls[0][3], 15)
+                self.assertGreater(http.calls[1][3], 15)
+
+    def test_fetch_stops_after_valid_article_about_403_errors(self):
+        article = "# How to fix 403 Forbidden\nAccess denied is a common error."
+        engine, http = self.engine([article])
+        result = engine.fetch("https://example.org")
+        self.assertEqual(result["content"], article)
+        self.assertEqual(len(http.calls), 1)
 
     def test_native_codex_search_and_open_have_no_generation_request(self):
         self.native(
