@@ -1,6 +1,6 @@
 # aipane Agent Skills
 
-`aipane` 提供 **20 个中文 Agent Skills**，其中 **5 个**配套终端工作台，**15 个**通用工作流技能可独立复用。
+`aipane` 提供 **21 个中文 Agent Skills**，其中 **5 个**配套终端工作台，**16 个**通用工作流技能可独立复用。
 
 ## 技能目录
 
@@ -28,6 +28,18 @@
 | 18 | 会话收尾 | `aip-bye` | 说“能关吗”即可核实退出会中断什么、还有什么没收尾，以及新会话能否接手 | 无（纯文档，可独立复用） | [SKILL.md](aip-bye/SKILL.md) |
 | 19 | 独立评审与思考 | `aip-anchor` | 从熟悉的例子理解新知识，辨别类比的边界，找到下次能用的判断线索 | 无（纯文档，可独立复用） | [SKILL.md](aip-anchor/SKILL.md) |
 | 20 | 独立评审与思考 | `aip-quiz` | 把用户当作已经学会的人，直接出题，按回答追问，只补没想通的地方 | 无（纯文档，可独立复用） | [SKILL.md](aip-quiz/SKILL.md) |
+| 21 | 搜索与核实 | `aip-agent-search` | 在六家服务中选择搜索来源，读取网页正文或检索 X，保留逐次尝试和引用 | Python 3.11+、PyYAML 6，按需配置对应 Key 或官方 CLI | [SKILL.md](aip-agent-search/SKILL.md) |
+
+### 用一家搜索，用另一家读正文
+
+[`aip-agent-search`](aip-agent-search/SKILL.md) 指导当前 Agent 调用本机的 `agent-search`。例如先让 MiniMax 搜网页，再把选中的链接交给 Kimi 读正文。图中每条实线表示一种可选调用。金色虚线只负责登录续期。
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="aip-agent-search/assets/architecture-dark.png">
+  <img src="aip-agent-search/assets/architecture-light.png" alt="本机 agent-search 的六家云端搜索路径和按需认证" width="100%">
+</picture>
+
+[安装与配置](aip-agent-search/references/usage.md) · [各家接口和权限](aip-agent-search/references/architecture.md)
 
 ### 就当我已经学会了，考考我
 
@@ -97,7 +109,7 @@ ln -sfn ~/.aipane/skills/aip-cold-critique ~/.agents/skills/aip-cold-critique
 
 ## 同步与更新工作台技能
 
-把两个技能装在同级目录。它们用 Python 3.11+ 的 `tomllib` 解析宿主 TOML 配置，用 PyYAML 6 的 `safe_load` 读取多行技能声明和 YAML 配置。该依赖只用于这组技能及其测试。以下命令均在仓库根目录运行。
+把两个技能装在同级目录。它们用 Python 3.11+ 的 `tomllib` 解析宿主 TOML 配置，用 PyYAML 6 的 `safe_load` 读取多行技能声明和 YAML 配置。搜索技能也使用 PyYAML 解析 dsh 配置。以下命令均在仓库根目录运行。
 
 ```bash
 python3 -B skills/aip-skill-sync/scripts/sync.py --check
@@ -109,8 +121,8 @@ python3 -B skills/aip-skill-update/scripts/update.py --check --only SKILL_NAME
 
 ## 边界说明
 
-- **运行时解耦**。工作台配套技能的依赖见上表。其余 15 个技能均可独立使用。
-- **命名空间**：本目录全部技能统一使用 `aip-*` 前缀，避免与宿主内置技能或社区同名技能冲突（命令行二进制仍保留 `aipane-*` 前缀，如 `aipane-sessions` CLI）。`v0.1.0` 曾以 `aipane-*` 前缀发布其中首批 8 个技能，现已统一迁移至 `aip-*`。
+- **运行时解耦**。工作台配套技能的依赖见上表。其余 16 个技能均可独立使用。
+- **命名空间**：本目录全部技能统一使用 `aip-*` 前缀，避免与宿主内置技能或社区同名技能冲突（工作台命令使用 `aipane-*` 前缀，搜索技能保留已有的 `agent-search` 命令）。`v0.1.0` 曾以 `aipane-*` 前缀发布其中首批 8 个技能，现已统一迁移至 `aip-*`。
 - **元数据入口**：本目录全部技能统一以各自 `SKILL.md` 为唯一元数据入口，不附带 `agents/openai.yaml` 等单宿主展示配置（由 `tests/test_skills_layout.py` 校验）。
 - **触发方式**。在支持 `disable-model-invocation` 的宿主中，`aip-cold-critique` 需点名调用。其余技能可按自然语言意图触发。
 - **按需配置**：`aip-obsidian-cli` 需要在个人 `AGENTS.md` 或调用指令中指定实际 Vault 名称；`aip-cold-critique` 至少需要配置一个可用后端（默认在执行前展示单轮确认菜单供选择数量/模型/effort，也支持通过 `COLD_CRITIQUE_CHANNELS` 设定预设默认通道）；`aip-postmortem` 可选通过 `AIPANE_POSTMORTEM_DIR` 与 `AIPANE_POSTMORTEM_REPORT_DIR` 自定义账本与报告镜像目录，详见各自 `SKILL.md`。
@@ -137,5 +149,6 @@ python3 tests/test_skills_image_annotate.py
 python3 tests/test_skills_excalidraw.py
 python3 tests/test_skills_postmortem.py
 python3 tests/test_skills_sync_update.py
+python3 tests/test_skills_agent_search.py
 python3 tests/test_skills_layout.py
 ```

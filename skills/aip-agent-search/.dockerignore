@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!pyproject.toml
+!uv.lock
+!scripts/
+!scripts/**
+**/__pycache__/
+**/*.pyc

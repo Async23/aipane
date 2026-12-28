@@ -1,0 +1,107 @@
+# 安装与使用
+
+需要 Python 3.11+ 和 uv。每家服务独立配置，选择你需要的来源即可。在 `skills/aip-agent-search` 目录运行以下命令。单独安装技能时进入包含本技能 `SKILL.md` 的目录。
+
+```bash
+uv run --locked agent-search doctor --json
+uv tool install --editable .
+```
+
+如果已安装旧版，使用 `uv tool install --force --editable '.[mcp]'` 把原命令切到本目录并保留 MCP 能力。原有的配置和凭证继续有效。直接使用 `uv run --locked agent-search` 也可以。命令参数以各子命令的 `--help` 为准。
+
+## 配置凭证
+
+Kimi 使用 Kimi Code 会员 Key。MiniMax 使用中国区 [M Plan 订阅 Key](https://platform.minimax.cn/docs/m-plan/quickstart)。从密码管理器通过标准输入传入即可，避免写入命令行历史。凭证文件为 `~/.config/agent-search/credentials.json`，权限为 `0600`。
+
+```bash
+your-secret-command | agent-search credentials set kimi --stdin
+your-plan-key-command | agent-search credentials set minimax --stdin
+```
+
+按下列优先级选择凭证。
+
+1. Kimi：`AGENT_SEARCH_KIMI_API_KEY`、`KIMI_CODE_API_KEY` → 本工具凭证文件 → Kimi Code 配置中的静态 Key。
+2. DeepSeek：`AGENT_SEARCH_DEEPSEEK_API_KEY`、`DEEPSEEK_API_KEY` → 本工具凭证文件 → dsh 的 `.credentials.yaml` → Kimi Code 中已有的 DeepSeek Key。
+3. Codex：`CODEX_HOME/auth.json`，默认 `~/.codex/auth.json` 的 ChatGPT 登录态。
+4. Grok：`GROK_HOME/auth.json`，默认 `~/.grok/auth.json` 的单一登录账号。
+5. MiniMax 依次读取 `AGENT_SEARCH_MINIMAX_API_KEY`、`MINIMAX_MPLAN_API_KEY` 和本工具保存的订阅 Key。只向 `api.minimax.cn` 请求，不读取通用 `MINIMAX_API_KEY`。订阅用完后可能继续消耗积分包，详见 [M Plan 用量说明](https://platform.minimax.cn/docs/m-plan/faq)。
+6. Google 使用 PATH 中已登录的原版 [Antigravity CLI](https://antigravity.google/docs/cli/headless/)，验证版本为 1.6.4。`doctor` 显示 `cli_found` 仅表示找到可执行文件。搜索消耗该账户的额度，程序不会读取或转发 Google OAuth 凭证，也不会切换到 Gemini API Key。
+
+`XDG_CONFIG_HOME` 改变本工具用户配置目录；`KIMI_CODE_HOME`、`DSH_HOME` 改变相应客户端目录。`doctor` 只检查本地配置，不发送网络请求，也不证明 Key 有效。
+
+## 搜索与抓取
+
+```bash
+agent-search search 'Python 文档 site:docs.python.org' --json
+agent-search search 'Python 教程' --provider minimax --limit 3 --json
+agent-search search 'Python 教程' --provider google --timeout 60 --json
+agent-search search 'Python release' --provider codex --limit 3 --json
+agent-search search 'from:ThePSF Python' --provider grok --kind x --json
+agent-search fetch 'https://www.python.org/' --provider deepseek --json
+```
+
+`auto` 按配置顺序尝试，首个成功结果即结束；失败记录保留在 `attempts` 中。显式指定提供方只请求这一家。`--kind x` 配合 `auto` 会直接使用 Grok。
+
+默认路由为 Kimi → DeepSeek。若要调整，在 `~/.config/agent-search/config.toml` 中配置，例如：
+
+```toml
+fallback = ["kimi", "deepseek"]
+timeout = 40
+# codex_model = "你已获授权的 Codex 模型"
+# grok_model = "你已获授权的 Grok 模型"
+# codex_effort = "xhigh"
+# grok_effort = "xhigh"
+```
+
+`codex_effort`、`grok_effort` 可选 `low`、`medium`、`high`、`xhigh`，配置后发送为
+`reasoning.effort`；未配置时不发送该参数。模型与强度须由对应接口及账号支持。
+运行中的 MCP 服务需要重启才能载入修改后的配置。
+
+路由到下一家可能消耗该提供方的订阅额度或 API 余额。默认只用 Kimi 和 DeepSeek。MiniMax、Google 和 Grok 只支持搜索。拿到 URL 后，可以另选 Kimi、DeepSeek 或 Codex 读取正文。显式要求不支持的操作会报告错误。
+
+## 输出与退出码
+
+JSON 输出带 `schema_version: 1`、`ok`、`operation`。搜索返回 `provider`、`query`、`results`、`attempts` 和耗时；每条结果保留标题、URL、摘要与提供方。Grok 和 Google 还返回生成的回答和提供方报告的 `usage`。抓取返回正文、格式、原始字符数和截断标记。
+
+`0` 表示成功；`1` 表示所选来源全部失败；`2` 表示参数、配置或本地执行错误；`130` 表示取消。网络和额度错误不应解释为“网上没有资料”，应查看 `attempts`。
+
+## MCP 接入其他 Agent
+
+安装可选依赖：
+
+```bash
+uv sync --extra mcp
+uv tool install --editable '.[mcp]'
+```
+
+同机个人使用可走 stdio，命令为 `agent-search`，参数为 `["mcp"]`。共享 HTTP 入口禁止调用本机 Google Agent，包括通过自定义回退间接调用。远程客户端使用 Streamable HTTP，并预先配置共享 Bearer 凭证；本项目不提供 OAuth 登录页面。
+
+HTTP 只需生成一次独立的共享凭证。
+
+```bash
+python3 - <<'PY'
+import os, secrets
+from pathlib import Path
+p = Path.home() / '.config/agent-search/mcp-token'
+p.parent.mkdir(parents=True, exist_ok=True)
+fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(fd, 'w') as f:
+    f.write(secrets.token_urlsafe(48) + '\n')
+PY
+agent-search mcp --transport streamable-http --host 127.0.0.1 --port 9019
+```
+
+远程接入时，把 `--host` 换成搜索端的实际 Tailscale IPv4。客户端连接 `http://<搜索端 Tailscale IP>:9019/mcp`，在 `Authorization: Bearer ...` 中使用共享凭证文件的内容；通过私有部署配置传递，不写入 Git。只需共享这一个凭证，各家的 Key 与登录文件留在搜索端。两端都要在线且能通过 Tailscale 互通。容器内可使用 `--host 0.0.0.0 --allowed-host 'search:*'`，仅连接私有 Docker 网络，不发布宿主端口。
+
+本技能目录中的 Dockerfile 包含搜索程序和固定版本的 Codex、Grok 客户端。用技能目录作为构建上下文，在部署机器上分别登录。共享凭证只用于本服务的鉴权。
+
+## 开发验证
+
+```bash
+uv run --locked --extra mcp python -m unittest discover -s tests -v
+uv run --locked ruff check .
+uv run --locked ruff format --check .
+uv build
+```
+
+测试使用临时凭证和模拟传输。实际联调按需执行上面的搜索和抓取命令。两者的调用路径见[架构图](architecture.md)。

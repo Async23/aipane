@@ -25,7 +25,7 @@ Pick only the layer you want—nothing touches your `~/.tmux.conf` or Ghostty co
 
 ### 1. Standalone Agent Skills (Any OS, zero shell/tmux setup)
 
-Install the 15 standalone Chinese workflow skills ([aip-quiz](skills/aip-quiz/SKILL.md), [aip-anchor](skills/aip-anchor/SKILL.md), [aip-bye](skills/aip-bye/SKILL.md), [xQc with QC](skills/aip-xqc-with-qc/SKILL.md), `aip-cold-critique`, `aip-postmortem`, `aip-semantic-residue-review`, `aip-first-principles`, `aip-readme-governance`, etc.) into Claude Code, Codex, Cursor, or Antigravity:
+Install the 16 standalone Chinese workflow skills ([aip-quiz](skills/aip-quiz/SKILL.md), [aip-anchor](skills/aip-anchor/SKILL.md), [aip-bye](skills/aip-bye/SKILL.md), [xQc with QC](skills/aip-xqc-with-qc/SKILL.md), `aip-cold-critique`, `aip-postmortem`, `aip-semantic-residue-review`, `aip-first-principles`, `aip-readme-governance`, etc.) into Claude Code, Codex, Cursor, or Antigravity:
 
 ```bash
 npx skills add Async23/aipane
@@ -33,6 +33,17 @@ npx skills add Async23/aipane
 # Or install a single skill on demand:
 npx skills add Async23/aipane --skill aip-cold-critique
 ```
+
+#### Web search across six providers
+
+[`aip-agent-search`](skills/aip-agent-search/SKILL.md) lets your agent search with one provider and read the page with another. For example, MiniMax can find an article and Kimi can fetch its text. The local `agent-search` command calls five services directly. Google runs through the official Antigravity CLI. The dashed lines show when Codex and Grok renew a login.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="skills/aip-agent-search/assets/architecture-dark.png">
+  <img src="skills/aip-agent-search/assets/architecture-light.png" alt="The skill guides the active agent to run agent-search. MiniMax, Kimi, DeepSeek, Codex and Grok receive direct requests. Google uses a local Antigravity agent." width="100%">
+</picture>
+
+[Setup and examples](skills/aip-agent-search/references/usage.md) · [Provider capabilities](skills/aip-agent-search/references/architecture.md)
 
 ### 2. CLI & zsh Toolkit (`ai`, `aipane-sessions`, `killmcp`, `killrod`)
 
@@ -73,7 +84,7 @@ Add `Cmd` key chords, per-pane input broadcast, multi-line wrapped window tabs w
 
 - **Evidence-backed activity state ([`lib/agent_activity.py`](lib/agent_activity.py), [`integrations/`](integrations/README.md))**: separates fast tmux UI markers from authoritative runtime evidence across 8 heterogeneous CLIs (`busy` / `idle` / `unknown`), updating projections only on explicit reconcile/repair paths.
 - **Crash-safe restart & single-writer guards ([`lib/recovery_plan.py`](lib/recovery_plan.py), [`docs/recovery-runtime.md`](docs/recovery-runtime.md))**: seals destructive pane restarts into versioned, digest-protected plans, persists recovery intent before pane replacement, enforces pane/socket guards and single-writer session uniqueness, and supports immutable runtime releases with atomic `current`/`previous` rollback (`bin/aipane-release`).
-- **Zero-index cross-agent session CLI & standalone Skills ([`bin/aipane-sessions`](bin/aipane-sessions), [`skills/`](skills/README.md))**: queries local transcripts across all 8 coding agents without a background indexer, paired with 15 standalone Chinese workflow skills installable via `npx skills add`.
+- **Zero-index cross-agent session CLI & standalone Skills ([`bin/aipane-sessions`](bin/aipane-sessions), [`skills/`](skills/README.md))**: queries local transcripts across all 8 coding agents without a background indexer, paired with 16 standalone Chinese workflow skills installable via `npx skills add`.
 - **Contract & live-tmux verification ([`tests/`](tests/))**: automated Python, shell, and Node test suites covering activity contracts, sealed recovery plans, retry/pending-intent state machines, release rollback, and live isolated tmux sessions.
 
 ## Features
@@ -87,7 +98,7 @@ Add `Cmd` key chords, per-pane input broadcast, multi-line wrapped window tabs w
 | `killmcp [options]` | Clean up stale detached/orphaned MCP helper processes |
 | `killrod [options]` | Force-clean matching Rod/Leakless browser processes and Playwright `chrome-headless-shell` processes |
 | Optional Ghostty + tmux workstation | Cmd↔tmux key bridge, per-pane broadcast, multi-line window list, `Cmd+Opt+P` session picker (not loaded by `init.zsh`) |
-| `skills/` (`aip-*`) | 20 Chinese Agent Skills, including 5 workstation companions for session search, CLI upgrades, themes, skill synchronization and skill updates, plus 15 standalone workflows. See the [skills index](skills/README.md). |
+| `skills/` (`aip-*`) | 21 Chinese Agent Skills, including 5 workstation companions for session search, CLI upgrades, themes, skill synchronization and skill updates, plus 16 standalone workflows. See the [skills index](skills/README.md). |
 
 > [!WARNING]
 > By default, several `ai` launchers (`c`, `x`, `g`, `k`) pass unattended flags (`--dangerously-skip-permissions`, `--yolo`, `--always-approve`, `--auto`), and `kill*` commands terminate matching processes. To keep standard interactive approval prompts enabled, add the safe-mode overrides under [Optional Configuration](#optional-configuration) before `source ~/.aipane/init.zsh`, and run `killmcp --dry-run` / `killrod --dry-run` first when in doubt.
@@ -316,7 +327,7 @@ Cleanup actions are logged to `~/logs/aipane-cleanup.log`. Age defaults can be o
 
 ## Agent Skills
 
-The [skills index](skills/README.md) lists 15 standalone workflows and 5 workstation companions. Use `aip-skill-sync` to compare agent visibility and link missing skills. Install `aip-skill-update` alongside it to check versions and update skills from their original sources.
+The [skills index](skills/README.md) lists 16 standalone workflows and 5 workstation companions. Use `aip-skill-sync` to compare agent visibility and link missing skills. Install `aip-skill-update` alongside it to check versions and update skills from their original sources.
 
 ```bash
 # Install all skills via the skills CLI
