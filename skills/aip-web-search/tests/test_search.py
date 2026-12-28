@@ -7,12 +7,12 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_search.cli import main
-from agent_search.config import Config, load_config
-from agent_search.credentials import Credentials
-from agent_search.engine import SearchEngine
-from agent_search.errors import SearchError
-from agent_search.providers import Providers
+from aip_web_search.cli import main
+from aip_web_search.config import Config, load_config
+from aip_web_search.credentials import Credentials
+from aip_web_search.engine import SearchEngine
+from aip_web_search.errors import SearchError
+from aip_web_search.providers import Providers
 
 
 class FixtureHttp:
@@ -325,7 +325,7 @@ class SearchTests(unittest.TestCase):
     def test_cli_json_failure_has_nonzero_exit_and_no_traceback(self):
         output = io.StringIO()
         with (
-            patch("agent_search.cli.load_config", return_value=self.config),
+            patch("aip_web_search.cli.load_config", return_value=self.config),
             redirect_stdout(output),
         ):
             status = main(["search", "", "--json"])

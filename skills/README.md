@@ -32,11 +32,11 @@
 
 ### 多渠道联网搜索
 
-[`aip-web-search`](aip-web-search/SKILL.md) 指导当前 Agent 调用本机的 `agent-search`。例如先让 MiniMax 搜网页，再把选中的链接交给 Kimi 读正文。图中每条实线表示一种可选调用。金色虚线只负责登录续期。
+[`aip-web-search`](aip-web-search/SKILL.md) 指导当前 Agent 调用本机的同名命令。例如先让 MiniMax 搜网页，再把选中的链接交给 Kimi 读正文。图中每条实线表示一种可选调用。金色虚线只负责登录续期。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="aip-web-search/assets/architecture-dark.png">
-  <img src="aip-web-search/assets/architecture-light.png" alt="本机 agent-search 的六家云端搜索路径和按需认证" width="100%">
+  <img src="aip-web-search/assets/architecture-light.png" alt="本机 aip-web-search 的六家云端搜索路径和按需认证" width="100%">
 </picture>
 
 [安装与配置](aip-web-search/references/usage.md) · [各家接口和权限](aip-web-search/references/architecture.md)
@@ -122,7 +122,7 @@ python3 -B skills/aip-skill-update/scripts/update.py --check --only SKILL_NAME
 ## 边界说明
 
 - **运行时解耦**。工作台配套技能的依赖见上表。其余 16 个技能均可独立使用。
-- **命名空间**：本目录全部技能统一使用 `aip-*` 前缀，避免与宿主内置技能或社区同名技能冲突（工作台命令使用 `aipane-*` 前缀，搜索技能保留已有的 `agent-search` 命令）。`v0.1.0` 曾以 `aipane-*` 前缀发布其中首批 8 个技能，现已统一迁移至 `aip-*`。
+- **命名空间**：本目录全部技能统一使用 `aip-*` 前缀，避免与宿主内置技能或社区同名技能冲突（工作台命令使用 `aipane-*` 前缀，搜索技能与本机命令同名，均为 `aip-web-search`）。`v0.1.0` 曾以 `aipane-*` 前缀发布其中首批 8 个技能，现已统一迁移至 `aip-*`。
 - **元数据入口**：本目录全部技能统一以各自 `SKILL.md` 为唯一元数据入口，不附带 `agents/openai.yaml` 等单宿主展示配置（由 `tests/test_skills_layout.py` 校验）。
 - **触发方式**。在支持 `disable-model-invocation` 的宿主中，`aip-cold-critique` 需点名调用。其余技能可按自然语言意图触发。
 - **按需配置**：`aip-obsidian-cli` 需要在个人 `AGENTS.md` 或调用指令中指定实际 Vault 名称；`aip-cold-critique` 至少需要配置一个可用后端（默认在执行前展示单轮确认菜单供选择数量/模型/effort，也支持通过 `COLD_CRITIQUE_CHANNELS` 设定预设默认通道）；`aip-postmortem` 可选通过 `AIPANE_POSTMORTEM_DIR` 与 `AIPANE_POSTMORTEM_REPORT_DIR` 自定义账本与报告镜像目录，详见各自 `SKILL.md`。

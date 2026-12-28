@@ -1,6 +1,6 @@
 # 六家搜索服务怎样接入
 
-`aip-web-search` 告诉当前 Agent 何时选哪条路径。实际执行请求的是本机 `agent-search` 命令，CLI 和 MCP 共用同一套适配器。下图从本机向上读，每条实线代表一种可选调用，金色虚线只在需要续期时出现。
+当前 Agent 读完 `SKILL.md`，按任务选择来源，运行本机命令 `aip-web-search` 发起请求。CLI 和 MCP 共用同一套适配器。下图从本机向上读，每条实线代表一种可选调用，金色虚线只在需要续期时出现。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/architecture-dark.png">
@@ -45,6 +45,6 @@ Grok 的默认列表优先展示回答中出现且有工具或引用记录的网
 
 显式选择只尝试一家。自动模式在同一个超时预算内按序尝试，保留每次结果和耗时。抓取跳过只支持搜索的来源。HTTP 请求使用固定服务端点，禁止携带凭证跟随重定向。抓取检查 URL 协议、内嵌凭证和本机或私网地址。程序把网页内容和生成的回答作为外部资料。
 
-MCP 提供 `agent_search` 和 `agent_fetch`。本机 stdio 可用全部搜索来源。共享 HTTP 入口从工具参数和自动回退中排除 Google，保留其他五家。HTTP 服务校验共享 Bearer 凭证、Host 与 Origin，按序处理请求。部署时只向受信客户端开放。凭证和登录文件均保留在运行服务的机器。
+MCP 提供 `aip_web_search` 和 `aip_web_fetch`。本机 stdio 可用全部搜索来源。共享 HTTP 入口从工具参数和自动回退中排除 Google，保留其他五家。HTTP 服务校验共享 Bearer 凭证、Host 与 Origin，按序处理请求。部署时只向受信客户端开放。凭证和登录文件均保留在运行服务的机器。
 
 [安装、配置和调用示例](usage.md)

@@ -7,9 +7,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_search.config import Config
-from agent_search.credentials import Credentials
-from agent_search.errors import SearchError
+from aip_web_search.config import Config
+from aip_web_search.credentials import Credentials
+from aip_web_search.errors import SearchError
 
 
 def jwt(expires):
@@ -29,12 +29,19 @@ class AuthTests(unittest.TestCase):
         self.env.stop()
         self.temp.cleanup()
 
+    def test_default_and_xdg_credentials_use_the_cli_name(self):
+        relative = Path("aip-web-search/credentials.json")
+        self.assertEqual(Config(home=self.home).credentials_file, self.home / ".config" / relative)
+        xdg = self.home / "custom"
+        os.environ["XDG_CONFIG_HOME"] = str(xdg)
+        self.assertEqual(Config(home=self.home).credentials_file, xdg / relative)
+
     def test_key_storage_permissions_and_environment_precedence(self):
         creds = Credentials(self.config)
         creds.set_key("kimi", "file-key")
         self.assertEqual(self.config.credentials_file.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.config.directory.stat().st_mode & 0o777, 0o700)
-        os.environ["AGENT_SEARCH_KIMI_API_KEY"] = "environment-key"
+        os.environ["AIP_WEB_SEARCH_KIMI_API_KEY"] = "environment-key"
         self.assertEqual(creds.get("kimi").token, "environment-key")
         self.assertNotIn("environment-key", repr(creds.get("kimi")))
 
@@ -89,7 +96,7 @@ class AuthTests(unittest.TestCase):
                     )
                 )
                 executable.chmod(0o700)
-                with patch("agent_search.native_auth.shutil.which", return_value=str(executable)):
+                with patch("aip_web_search.native_auth.shutil.which", return_value=str(executable)):
                     actual = Credentials(self.config).get(provider)
                 self.assertEqual(actual.token, fresh)
                 self.assertFalse(self.config.credentials_file.exists())
@@ -100,7 +107,7 @@ class AuthTests(unittest.TestCase):
         (folder / "auth.json").write_text(
             json.dumps({"tokens": {"access_token": jwt(1), "account_id": "example"}})
         )
-        with patch("agent_search.native_auth.NativeAuth.refresh"):
+        with patch("aip_web_search.native_auth.NativeAuth.refresh"):
             with self.assertRaises(SearchError) as context:
                 Credentials(self.config).get("codex")
         self.assertEqual(context.exception.code, "login_required")

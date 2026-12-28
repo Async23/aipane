@@ -175,7 +175,7 @@ def web_search(query, limit, timeout, *, raw=None):
         raw.append(exchange)
     try:
         with (
-            tempfile.TemporaryDirectory(prefix="agent-search-") as cwd,
+            tempfile.TemporaryDirectory(prefix="aip-web-search-") as cwd,
             tempfile.TemporaryFile() as out,
             tempfile.TemporaryFile() as err,
         ):

@@ -1,6 +1,7 @@
 """Run the search skill's isolated tests without requiring a global CLI installation."""
 
 import os
+import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -19,7 +20,12 @@ class WebSearchTests(unittest.TestCase):
         header = (SKILL / "SKILL.md").read_text(encoding="utf-8").split("\n---", 1)[0]
         self.assertIn(f"\nname: {SKILL.name}\n", header)
         self.assertIn("\ndescription: ", header)
-        self.assertTrue((SKILL / "scripts" / "agent_search" / "__main__.py").is_file())
+        module = SKILL.name.replace("-", "_")
+        project = tomllib.loads((SKILL / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        self.assertEqual(project["name"], SKILL.name)
+        self.assertEqual(project["scripts"], {SKILL.name: f"{module}.cli:main"})
+        self.assertTrue((SKILL / "scripts" / module / "__main__.py").is_file())
+        self.assertIn(f'ENTRYPOINT ["{SKILL.name}"]', (SKILL / "Dockerfile").read_text())
         for index in ("README.md", "README_CN.md", "skills/README.md"):
             content = (ROOT / index).read_text(encoding="utf-8")
             self.assertIn(f"{SKILL.name}/SKILL.md", content)

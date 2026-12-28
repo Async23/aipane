@@ -38,7 +38,7 @@ class Providers:
             headers = {"Authorization": f"Bearer {credential.token}"}
             if provider == "codex":
                 headers["ChatGPT-Account-Id"] = credential.account_id
-                headers["originator"] = "agent_search"
+                headers["originator"] = "aip_web_search"
             if markdown:
                 headers["Accept"] = "text/markdown"
             remaining = deadline - time.monotonic()

@@ -74,7 +74,7 @@ class NativeAuth:
                 {
                     "id": 1,
                     "method": "initialize",
-                    "params": {"clientInfo": {"name": "agent_search", "version": __version__}},
+                    "params": {"clientInfo": {"name": "aip_web_search", "version": __version__}},
                 }
             )
             buffer = b""

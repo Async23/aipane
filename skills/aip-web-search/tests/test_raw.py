@@ -9,13 +9,13 @@ from email.message import Message
 from pathlib import Path
 from unittest.mock import patch
 
-from agent_search.antigravity import _parse
-from agent_search.cli import main
-from agent_search.config import Config
-from agent_search.credentials import Credential
-from agent_search.errors import SearchError
-from agent_search.http import Http
-from agent_search.results import grok_results
+from aip_web_search.antigravity import _parse
+from aip_web_search.cli import main
+from aip_web_search.config import Config
+from aip_web_search.credentials import Credential
+from aip_web_search.errors import SearchError
+from aip_web_search.http import Http
+from aip_web_search.results import grok_results
 
 
 def response(data):
@@ -31,13 +31,13 @@ class RawTests(unittest.TestCase):
     def setUp(self):
         home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.config = Config(home=home, directory=home / "config")
-        self.enterContext(patch("agent_search.cli.load_config", return_value=self.config))
+        self.enterContext(patch("aip_web_search.cli.load_config", return_value=self.config))
         self.enterContext(
             patch.dict(
                 os.environ,
                 {
-                    "AGENT_SEARCH_KIMI_API_KEY": "test-member-key",
-                    "AGENT_SEARCH_DEEPSEEK_API_KEY": "test-metered-key",
+                    "AIP_WEB_SEARCH_KIMI_API_KEY": "test-member-key",
+                    "AIP_WEB_SEARCH_DEEPSEEK_API_KEY": "test-metered-key",
                 },
                 clear=True,
             )
@@ -153,7 +153,7 @@ class RawTests(unittest.TestCase):
             "results": [{"url": "https://example.org", "domain": "example.org", "ref_id": "ref-A"}],
         }
         with patch(
-            "agent_search.credentials.Credentials.get",
+            "aip_web_search.credentials.Credentials.get",
             return_value=Credential("test-credential", "fixture", "acct"),
         ):
             result = self.run_cli(

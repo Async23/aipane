@@ -115,9 +115,9 @@ class Credentials:
 
     def _key(self, provider: str) -> Credential:
         envs = {
-            "kimi": ("AGENT_SEARCH_KIMI_API_KEY", "KIMI_CODE_API_KEY"),
-            "deepseek": ("AGENT_SEARCH_DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY"),
-            "minimax": ("AGENT_SEARCH_MINIMAX_API_KEY", "MINIMAX_MPLAN_API_KEY"),
+            "kimi": ("AIP_WEB_SEARCH_KIMI_API_KEY", "KIMI_CODE_API_KEY"),
+            "deepseek": ("AIP_WEB_SEARCH_DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY"),
+            "minimax": ("AIP_WEB_SEARCH_MINIMAX_API_KEY", "MINIMAX_MPLAN_API_KEY"),
         }[provider]
         for name in envs:
             value = os.environ.get(name, "").strip()
@@ -129,7 +129,7 @@ class Credentials:
         if provider == "minimax":
             raise SearchError(
                 "missing_credentials",
-                "请用 agent-search credentials set minimax --stdin 配置 M Plan 订阅 Key",
+                "请用 aip-web-search credentials set minimax --stdin 配置 M Plan 订阅 Key",
             )
         if provider == "deepseek":
             path = self.config.native_home("deepseek") / ".credentials.yaml"

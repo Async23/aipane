@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from agent_search.errors import SearchError
+from aip_web_search.errors import SearchError
 
 HAS_MCP = importlib.util.find_spec("mcp") is not None
 
@@ -14,7 +14,7 @@ class McpTests(unittest.TestCase):
     def setUp(self):
         from starlette.testclient import TestClient
 
-        from agent_search.mcp_server import BearerGuard, create_server
+        from aip_web_search.mcp_server import BearerGuard, create_server
 
         self.calls = []
         owner = self
@@ -61,14 +61,14 @@ class McpTests(unittest.TestCase):
                 "clientInfo": {"name": "test", "version": "1"},
             },
         )
-        self.assertEqual(response.json()["result"]["serverInfo"]["name"], "agent-search")
+        self.assertEqual(response.json()["result"]["serverInfo"]["name"], "aip-web-search")
         tools = self.rpc("tools/list").json()["result"]["tools"]
-        self.assertEqual({tool["name"] for tool in tools}, {"agent_search", "agent_fetch"})
+        self.assertEqual({tool["name"] for tool in tools}, {"aip_web_search", "aip_web_fetch"})
 
     def test_provider_schemas_separate_local_agent_and_fetch(self):
         import asyncio
 
-        from agent_search.mcp_server import create_server
+        from aip_web_search.mcp_server import create_server
 
         remote = self.rpc("tools/list").json()["result"]["tools"]
         local = asyncio.run(create_server(object(), local_stdio=True).list_tools())
@@ -77,18 +77,18 @@ class McpTests(unittest.TestCase):
         for tool in local:
             self.assertNotIn("raw", tool.inputSchema["properties"])
         schemas = {t["name"]: t["inputSchema"]["properties"]["provider"]["enum"] for t in remote}
-        self.assertIn("minimax", schemas["agent_search"])
-        self.assertNotIn("google", schemas["agent_search"])
-        self.assertEqual(schemas["agent_fetch"], ["auto", "kimi", "deepseek", "codex"])
+        self.assertIn("minimax", schemas["aip_web_search"])
+        self.assertNotIn("google", schemas["aip_web_search"])
+        self.assertEqual(schemas["aip_web_fetch"], ["auto", "kimi", "deepseek", "codex"])
         self.assertIn(
             "google",
-            next(t for t in local if t.name == "agent_search").inputSchema["properties"][
+            next(t for t in local if t.name == "aip_web_search").inputSchema["properties"][
                 "provider"
             ]["enum"],
         )
         result = self.rpc(
             "tools/call",
-            {"name": "agent_search", "arguments": {"query": "q", "provider": "google"}},
+            {"name": "aip_web_search", "arguments": {"query": "q", "provider": "google"}},
         )
         self.assertTrue(result.json()["result"]["isError"])
         self.assertEqual(self.calls, [])
@@ -96,7 +96,7 @@ class McpTests(unittest.TestCase):
     def test_call_preserves_provider_and_structured_result(self):
         result = self.rpc(
             "tools/call",
-            {"name": "agent_search", "arguments": {"query": "Python", "provider": "codex"}},
+            {"name": "aip_web_search", "arguments": {"query": "Python", "provider": "codex"}},
         ).json()["result"]
         self.assertFalse(result["isError"])
         self.assertEqual(result["structuredContent"]["provider"], "codex")
@@ -114,7 +114,7 @@ class McpTests(unittest.TestCase):
 
     def test_invalid_provider_limit_and_unknown_tool_never_reach_engine(self):
         for arguments in ({"query": "x", "provider": "other"}, {"query": "x", "limit": 100}):
-            result = self.rpc("tools/call", {"name": "agent_search", "arguments": arguments})
+            result = self.rpc("tools/call", {"name": "aip_web_search", "arguments": arguments})
             self.assertTrue(result.json()["result"]["isError"])
         result = self.rpc("tools/call", {"name": "credentials", "arguments": {}})
         self.assertTrue(result.json()["result"]["isError"])
@@ -122,7 +122,7 @@ class McpTests(unittest.TestCase):
 
     def test_engine_failures_are_mcp_errors_with_original_code(self):
         result = self.rpc(
-            "tools/call", {"name": "agent_fetch", "arguments": {"url": "http://localhost"}}
+            "tools/call", {"name": "aip_web_fetch", "arguments": {"url": "http://localhost"}}
         ).json()["result"]
         self.assertTrue(result["isError"])
         self.assertEqual(result["structuredContent"]["error"]["code"], "invalid_url")
@@ -134,7 +134,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual(self.rpc("tools/list", headers=headers).status_code, 403)
 
     def test_token_requires_private_file_permissions(self):
-        from agent_search.mcp_server import read_token
+        from aip_web_search.mcp_server import read_token
 
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "token"

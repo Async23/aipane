@@ -12,7 +12,7 @@ from .errors import SearchError, redact
 
 def parser():
     root = argparse.ArgumentParser(
-        prog="agent-search", description="统一使用本机 Agent 凭证进行网页搜索与抓取"
+        prog="aip-web-search", description="统一使用本机 Agent 凭证进行网页搜索与抓取"
     )
     root.add_argument("--version", action="version", version=__version__)
     commands = root.add_subparsers(dest="command", required=True)

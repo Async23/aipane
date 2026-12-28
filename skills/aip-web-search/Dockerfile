@@ -21,5 +21,5 @@ ENV PATH=/app/.venv/bin:/usr/local/bin:/usr/bin:/bin \
     HOME=/state/home TZ=Asia/Shanghai \
     CODEX_HOME=/state/home/.codex GROK_HOME=/state/home/.grok
 USER node
-ENTRYPOINT ["agent-search"]
+ENTRYPOINT ["aip-web-search"]
 CMD ["mcp", "--transport", "streamable-http", "--host", "0.0.0.0", "--allowed-host", "search:*", "--token-file", "/run/search-token"]

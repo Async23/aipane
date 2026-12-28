@@ -23,7 +23,7 @@ class Http:
             data=json.dumps(payload).encode(),
             headers={
                 "Content-Type": "application/json",
-                "User-Agent": f"agent-search/{__version__}",
+                "User-Agent": f"aip-web-search/{__version__}",
                 **headers,
             },
             method="POST",

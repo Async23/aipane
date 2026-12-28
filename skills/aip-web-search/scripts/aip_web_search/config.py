@@ -24,7 +24,7 @@ class Config:
     def __post_init__(self):
         if self.directory is None:
             root = Path(os.environ.get("XDG_CONFIG_HOME", str(self.home / ".config")))
-            self.directory = root / "agent-search"
+            self.directory = root / "aip-web-search"
 
     @property
     def credentials_file(self) -> Path:

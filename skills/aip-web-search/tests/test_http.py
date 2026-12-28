@@ -5,8 +5,8 @@ import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
-from agent_search.errors import SearchError
-from agent_search.http import Http
+from aip_web_search.errors import SearchError
+from aip_web_search.http import Http
 
 
 class HttpTests(unittest.TestCase):

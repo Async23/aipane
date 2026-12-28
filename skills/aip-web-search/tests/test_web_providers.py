@@ -9,12 +9,12 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from agent_search.cli import main
-from agent_search.config import Config
-from agent_search.credentials import Credentials
-from agent_search.engine import SearchEngine
-from agent_search.errors import SearchError
-from agent_search.providers import Providers
+from aip_web_search.cli import main
+from aip_web_search.config import Config
+from aip_web_search.credentials import Credentials
+from aip_web_search.engine import SearchEngine
+from aip_web_search.errors import SearchError
+from aip_web_search.providers import Providers
 
 
 class WebTests(unittest.TestCase):
@@ -31,7 +31,7 @@ class WebTests(unittest.TestCase):
             credentials=self.creds,
             providers=Providers(self.config, self.creds, self.http),
         )
-        self.enterContext(patch("agent_search.antigravity.shutil.which", return_value=None))
+        self.enterContext(patch("aip_web_search.antigravity.shutil.which", return_value=None))
 
     def test_default_and_explicit_capabilities(self):
         self.assertEqual(self.config.fallback, ("kimi", "deepseek"))
@@ -60,7 +60,7 @@ class WebTests(unittest.TestCase):
 
     def test_no_google_over_shared_transport_or_implicit_fallback(self):
         self.config.fallback = ("google", "minimax")
-        with patch("agent_search.providers.antigravity.web_search") as launch:
+        with patch("aip_web_search.providers.antigravity.web_search") as launch:
             result = self.engine.search("test", allow_google=False)
             self.assertEqual([a["provider"] for a in result["attempts"]], ["minimax"])
             with self.assertRaises(SearchError):
@@ -76,7 +76,7 @@ class WebTests(unittest.TestCase):
         self.creds.set_key("minimax", "member-test")
         self.assertEqual(self.creds.get("minimax").token, "member-test")
         self.assertEqual(self.creds.get("kimi").token, "kimi-only")
-        os.environ["AGENT_SEARCH_MINIMAX_API_KEY"] = "different-member"
+        os.environ["AIP_WEB_SEARCH_MINIMAX_API_KEY"] = "different-member"
         self.assertEqual(self.creds.get("minimax").token, "different-member")
         self.assertNotIn("different-member", json.dumps(self.engine.doctor()))
 
@@ -146,7 +146,7 @@ class WebTests(unittest.TestCase):
     def test_cli_configure_minimax_from_stdin(self):
         out = io.StringIO()
         with (
-            patch("agent_search.cli.load_config", return_value=self.config),
+            patch("aip_web_search.cli.load_config", return_value=self.config),
             redirect_stdout(out),
             patch("sys.stdin", io.StringIO("member-test\n")),
         ):
@@ -163,7 +163,9 @@ class WebTests(unittest.TestCase):
             + f"print({events!r})\nsys.exit({exitcode})\n"
         )
         binary.chmod(0o700)
-        self.enterContext(patch("agent_search.antigravity.shutil.which", return_value=str(binary)))
+        self.enterContext(
+            patch("aip_web_search.antigravity.shutil.which", return_value=str(binary))
+        )
 
     @staticmethod
     def _events(text, *, tool="search_web", state="DONE", status="SUCCESS"):
@@ -186,7 +188,7 @@ class WebTests(unittest.TestCase):
         url = "https://vertexaisearch.cloud.google.com/grounding-api-redirect/abc_123="
         text = f"Search [Site]({url}), {url}。\n[Other](https://example.org/page_(one))"
         os.environ["GEMINI_API_KEY"] = "unrelated"
-        os.environ["AGENT_SEARCH_MINIMAX_API_KEY"] = "another-key"
+        os.environ["AIP_WEB_SEARCH_MINIMAX_API_KEY"] = "another-key"
         self._agy(
             self._events(text),
             preamble="""

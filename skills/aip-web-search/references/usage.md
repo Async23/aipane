@@ -2,31 +2,37 @@
 
 单独安装「多渠道联网搜索」技能可运行 `npx skills add Async23/aipane --skill aip-web-search`。在 Codex 中用 `$aip-web-search` 点名，例如 `$aip-web-search 用 MiniMax 搜索 Python 官方教程，再用 Kimi 读取原文`。
 
-本机命令仍为 `agent-search`，需要 Python 3.11+ 和 uv。每家服务独立配置，选择你需要的来源即可。在仓库的 `skills/aip-web-search` 目录或单独安装后的技能目录中运行以下命令。
+终端命令与技能同名，运行需要 Python 3.11+ 和 uv。进入仓库的 `skills/aip-web-search` 目录或单独安装后的技能目录，安装命令并离线检查配置。各家服务独立配置，选择你需要的来源即可。
 
 ```bash
-uv run --locked agent-search doctor --json
 uv tool install --editable .
+aip-web-search doctor --json
 ```
 
-如果原来用 `--editable` 安装过，目录改名后需在新目录运行 `uv tool install --force --editable .`。需要保留 MCP 支持时，改用 `uv tool install --force --editable '.[mcp]'`。原有的配置和凭证继续有效。直接使用 `uv run --locked agent-search` 也可以。命令参数以各子命令的 `--help` 为准。
+需要 MCP 时，安装命令改用 `uv tool install --editable '.[mcp]'`。临时使用可跳过安装，在技能目录执行 `uv run --locked aip-web-search` 并加上相同参数。各子命令支持的选项见 `--help`。
+
+### 从 0.4 及更早版本升级
+
+1. 在 `~/.config` 下将原搜索工具的配置目录整体改名为 `aip-web-search`，保留文件权限。设置过 `XDG_CONFIG_HOME` 时，在该目录下操作。目标已存在时先核对两份配置，避免覆盖凭证。
+2. 将脚本和 MCP 客户端的启动命令更新为 `aip-web-search`。MCP 工具名为 `aip_web_search` 和 `aip_web_fetch`。本工具专用的环境变量改用 `AIP_WEB_SEARCH_` 前缀，各家官方变量名照旧。
+3. 运行 `aip-web-search doctor --json` 确认来源状态。若旧版由 uv 安装，用 `uv tool list` 确认旧包名，再用 `uv tool uninstall <旧包名>` 卸载。
 
 ## 配置凭证
 
-Kimi 使用 Kimi Code 会员 Key。MiniMax 使用中国区 [M Plan 订阅 Key](https://platform.minimax.cn/docs/m-plan/quickstart)。从密码管理器通过标准输入传入即可，避免写入命令行历史。凭证文件为 `~/.config/agent-search/credentials.json`，权限为 `0600`。
+Kimi 使用 Kimi Code 会员 Key。MiniMax 使用中国区 [M Plan 订阅 Key](https://platform.minimax.cn/docs/m-plan/quickstart)。从密码管理器通过标准输入传入即可，避免写入命令行历史。凭证文件为 `~/.config/aip-web-search/credentials.json`，权限为 `0600`。
 
 ```bash
-your-secret-command | agent-search credentials set kimi --stdin
-your-plan-key-command | agent-search credentials set minimax --stdin
+your-secret-command | aip-web-search credentials set kimi --stdin
+your-plan-key-command | aip-web-search credentials set minimax --stdin
 ```
 
 按下列优先级选择凭证。
 
-1. Kimi：`AGENT_SEARCH_KIMI_API_KEY`、`KIMI_CODE_API_KEY` → 本工具凭证文件 → Kimi Code 配置中的静态 Key。
-2. DeepSeek：`AGENT_SEARCH_DEEPSEEK_API_KEY`、`DEEPSEEK_API_KEY` → 本工具凭证文件 → dsh 的 `.credentials.yaml` → Kimi Code 中已有的 DeepSeek Key。
+1. Kimi：`AIP_WEB_SEARCH_KIMI_API_KEY`、`KIMI_CODE_API_KEY` → 本工具凭证文件 → Kimi Code 配置中的静态 Key。
+2. DeepSeek：`AIP_WEB_SEARCH_DEEPSEEK_API_KEY`、`DEEPSEEK_API_KEY` → 本工具凭证文件 → dsh 的 `.credentials.yaml` → Kimi Code 中已有的 DeepSeek Key。
 3. Codex：`CODEX_HOME/auth.json`，默认 `~/.codex/auth.json` 的 ChatGPT 登录态。
 4. Grok：`GROK_HOME/auth.json`，默认 `~/.grok/auth.json` 的单一登录账号。
-5. MiniMax 依次读取 `AGENT_SEARCH_MINIMAX_API_KEY`、`MINIMAX_MPLAN_API_KEY` 和本工具保存的订阅 Key。只向 `api.minimax.cn` 请求，不读取通用 `MINIMAX_API_KEY`。订阅用完后可能继续消耗积分包，详见 [M Plan 用量说明](https://platform.minimax.cn/docs/m-plan/faq)。
+5. MiniMax 依次读取 `AIP_WEB_SEARCH_MINIMAX_API_KEY`、`MINIMAX_MPLAN_API_KEY` 和本工具保存的订阅 Key。只向 `api.minimax.cn` 请求，不读取通用 `MINIMAX_API_KEY`。订阅用完后可能继续消耗积分包，详见 [M Plan 用量说明](https://platform.minimax.cn/docs/m-plan/faq)。
 6. Google 使用 PATH 中已登录的原版 [Antigravity CLI](https://antigravity.google/docs/cli/headless/)，验证版本为 1.6.4。`doctor` 显示 `cli_found` 仅表示找到可执行文件。搜索消耗该账户的额度，程序不会读取或转发 Google OAuth 凭证，也不会切换到 Gemini API Key。
 
 `XDG_CONFIG_HOME` 改变本工具用户配置目录；`KIMI_CODE_HOME`、`DSH_HOME` 改变相应客户端目录。`doctor` 只检查本地配置，不发送网络请求，也不证明 Key 有效。
@@ -34,17 +40,17 @@ your-plan-key-command | agent-search credentials set minimax --stdin
 ## 搜索与抓取
 
 ```bash
-agent-search search 'Python 文档 site:docs.python.org' --json
-agent-search search 'Python 教程' --provider minimax --limit 3 --json
-agent-search search 'Python 教程' --provider google --timeout 60 --json
-agent-search search 'Python release' --provider codex --limit 3 --json
-agent-search search 'from:ThePSF Python' --provider grok --kind x --json
-agent-search fetch 'https://www.python.org/' --provider deepseek --json
+aip-web-search search 'Python 文档 site:docs.python.org' --json
+aip-web-search search 'Python 教程' --provider minimax --limit 3 --json
+aip-web-search search 'Python 教程' --provider google --timeout 60 --json
+aip-web-search search 'Python release' --provider codex --limit 3 --json
+aip-web-search search 'from:ThePSF Python' --provider grok --kind x --json
+aip-web-search fetch 'https://www.python.org/' --provider deepseek --json
 ```
 
 `auto` 按配置顺序尝试，首个成功结果即结束；失败记录保留在 `attempts` 中。显式指定提供方只请求这一家。`--kind x` 配合 `auto` 会直接使用 Grok。
 
-默认路由为 Kimi → DeepSeek。若要调整，在 `~/.config/agent-search/config.toml` 中配置，例如：
+默认路由为 Kimi → DeepSeek。若要调整，在 `~/.config/aip-web-search/config.toml` 中配置，例如：
 
 ```toml
 fallback = ["kimi", "deepseek"]
@@ -66,17 +72,17 @@ timeout = 40
 本机 CLI 的 `--raw` 自动输出 JSON，保留正常结果，并按实际调用顺序附加 `raw[]`。它复用这次请求。自动回退或认证重试可能产生多条记录。需要留存时，用私有文件保存，避免在聊天中粘贴整份数据。
 
 ```bash
-agent-search search 'Python 语言参考' --provider kimi --limit 5 --raw
-agent-search search 'Python 语言参考' --provider deepseek --deepseek-content --limit 3 --raw
-agent-search search 'Python 语言参考' --provider codex --codex-length long --raw
-agent-search fetch 'https://www.python.org/' --provider kimi --max-chars 1000 --raw
+aip-web-search search 'Python 语言参考' --provider kimi --limit 5 --raw
+aip-web-search search 'Python 语言参考' --provider deepseek --deepseek-content --limit 3 --raw
+aip-web-search search 'Python 语言参考' --provider codex --codex-length long --raw
+aip-web-search fetch 'https://www.python.org/' --provider kimi --max-chars 1000 --raw
 ```
 
 每个命令独立执行。要从同一份结果反复筛选，可运行以下示例。第一行限制新建文件只有本人可读写。
 
 ```bash
 umask 077
-agent-search search 'Python 语言参考' --provider kimi --raw > search.json
+aip-web-search search 'Python 语言参考' --provider kimi --raw > search.json
 jq '.available_results, (.results | length)' search.json
 jq '.raw[-1].response.search_results[] | {title, url, site_name, content}' search.json
 ```
@@ -103,7 +109,7 @@ uv sync --extra mcp
 uv tool install --editable '.[mcp]'
 ```
 
-同机个人使用可走 stdio，命令为 `agent-search`，参数为 `["mcp"]`。共享 HTTP 入口禁止调用本机 Google Agent，包括通过自定义回退间接调用。远程客户端使用 Streamable HTTP，并预先配置共享 Bearer 凭证；本项目不提供 OAuth 登录页面。
+同机个人使用可走 stdio，命令为 `aip-web-search`，参数为 `["mcp"]`。共享 HTTP 入口禁止调用本机 Google Agent，包括通过自定义回退间接调用。远程客户端使用 Streamable HTTP，并预先配置共享 Bearer 凭证；本项目不提供 OAuth 登录页面。
 
 HTTP 只需生成一次独立的共享凭证。
 
@@ -111,13 +117,14 @@ HTTP 只需生成一次独立的共享凭证。
 python3 - <<'PY'
 import os, secrets
 from pathlib import Path
-p = Path.home() / '.config/agent-search/mcp-token'
-p.parent.mkdir(parents=True, exist_ok=True)
+root = Path(os.environ.get('XDG_CONFIG_HOME', Path.home() / '.config'))
+p = root / 'aip-web-search/mcp-token'
+p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
 fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
 with os.fdopen(fd, 'w') as f:
     f.write(secrets.token_urlsafe(48) + '\n')
 PY
-agent-search mcp --transport streamable-http --host 127.0.0.1 --port 9019
+aip-web-search mcp --transport streamable-http --host 127.0.0.1 --port 9019
 ```
 
 远程接入时，把 `--host` 换成搜索端的实际 Tailscale IPv4。客户端连接 `http://<搜索端 Tailscale IP>:9019/mcp`，在 `Authorization: Bearer ...` 中使用共享凭证文件的内容；通过私有部署配置传递，不写入 Git。只需共享这一个凭证，各家的 Key 与登录文件留在搜索端。两端都要在线且能通过 Tailscale 互通。容器内可使用 `--host 0.0.0.0 --allowed-host 'search:*'`，仅连接私有 Docker 网络，不发布宿主端口。
