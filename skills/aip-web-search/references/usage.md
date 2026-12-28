@@ -1,13 +1,15 @@
 # 安装与使用
 
-需要 Python 3.11+ 和 uv。每家服务独立配置，选择你需要的来源即可。在 `skills/aip-agent-search` 目录运行以下命令。单独安装技能时进入包含本技能 `SKILL.md` 的目录。
+单独安装「多渠道联网搜索」技能可运行 `npx skills add Async23/aipane --skill aip-web-search`。在 Codex 中用 `$aip-web-search` 点名，例如 `$aip-web-search 用 MiniMax 搜索 Python 官方教程，再用 Kimi 读取原文`。
+
+本机命令仍为 `agent-search`，需要 Python 3.11+ 和 uv。每家服务独立配置，选择你需要的来源即可。在仓库的 `skills/aip-web-search` 目录或单独安装后的技能目录中运行以下命令。
 
 ```bash
 uv run --locked agent-search doctor --json
 uv tool install --editable .
 ```
 
-如果已安装旧版，使用 `uv tool install --force --editable '.[mcp]'` 把原命令切到本目录并保留 MCP 能力。原有的配置和凭证继续有效。直接使用 `uv run --locked agent-search` 也可以。命令参数以各子命令的 `--help` 为准。
+如果原来用 `--editable` 安装过，目录改名后需在新目录运行 `uv tool install --force --editable .`。需要保留 MCP 支持时，改用 `uv tool install --force --editable '.[mcp]'`。原有的配置和凭证继续有效。直接使用 `uv run --locked agent-search` 也可以。命令参数以各子命令的 `--help` 为准。
 
 ## 配置凭证
 

@@ -1,6 +1,6 @@
 # 六家搜索服务怎样接入
 
-`aip-agent-search` 告诉当前 Agent 何时选哪条路径。实际执行请求的是本机 `agent-search` 命令，CLI 和 MCP 共用同一套适配器。下图从本机向上读，每条实线代表一种可选调用，金色虚线只在需要续期时出现。
+`aip-web-search` 告诉当前 Agent 何时选哪条路径。实际执行请求的是本机 `agent-search` 命令，CLI 和 MCP 共用同一套适配器。下图从本机向上读，每条实线代表一种可选调用，金色虚线只在需要续期时出现。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/architecture-dark.png">

@@ -1,11 +1,11 @@
 ---
-name: aip-agent-search
-description: 用户点名 agent-search、要求搜索 X/Twitter、指定 Kimi Code、DeepSeek、Codex、Grok、MiniMax 或 Google Antigravity 搜网页，或要求复用本机账号、跨来源核实和读取网页正文时使用。
+name: aip-web-search
+description: 多渠道联网搜索。用户点名 agent-search、要求复用本机账号搜网页、搜索 X/Twitter、跨来源核实、读取网页正文，或指定 MiniMax、Kimi Code、DeepSeek、Codex、Grok、Google Antigravity 检索时使用。
 ---
 
-# aip-agent-search
+# 多渠道联网搜索
 
-技能名是 `aip-agent-search`，命令是 `agent-search`。使用 `--json`，参数以子命令的 `--help` 为准。如果 PATH 中没有对应版本，在本技能目录执行 `uv run --locked agent-search` 加相同参数。首次配置见[安装与使用](references/usage.md)。
+本技能调用本机命令 `agent-search`。使用 `--json`，参数以子命令的 `--help` 为准。如果 PATH 中没有对应版本，在本技能目录执行 `uv run --locked agent-search` 加相同参数。首次配置见[安装与使用](references/usage.md)。
 
 ## 选择来源
 

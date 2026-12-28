@@ -36,16 +36,16 @@ npx skills add Async23/aipane --skill aip-cold-critique
 
 #### Web search across six providers
 
-[`aip-agent-search`](skills/aip-agent-search/SKILL.md) lets your agent search with one provider and read the page with another. For example, MiniMax can find an article and Kimi can fetch its text. The local `agent-search` command calls five services directly. Google runs through the official Antigravity CLI. The dashed lines show when Codex and Grok renew a login.
+[`aip-web-search`](skills/aip-web-search/SKILL.md) lets your agent search with one provider and read the page with another. In Codex, try `$aip-web-search Find the official Python tutorial with MiniMax and read it with Kimi`. The local `agent-search` command calls five services directly. Google runs through the official Antigravity CLI. The dashed lines show when Codex and Grok renew a login.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="skills/aip-agent-search/assets/architecture-dark.png">
-  <img src="skills/aip-agent-search/assets/architecture-light.png" alt="The skill guides the active agent to run agent-search. MiniMax, Kimi, DeepSeek, Codex and Grok receive direct requests. Google uses a local Antigravity agent." width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="skills/aip-web-search/assets/architecture-dark.png">
+  <img src="skills/aip-web-search/assets/architecture-light.png" alt="The skill guides the active agent to run agent-search. MiniMax, Kimi, DeepSeek, Codex and Grok receive direct requests. Google uses a local Antigravity agent." width="100%">
 </picture>
 
 Add `--raw` to a local search or fetch to inspect the redacted provider response alongside the usual results. This lets you check links beyond the display limit without repeating a search.
 
-[Setup and examples](skills/aip-agent-search/references/usage.md) · [Provider capabilities](skills/aip-agent-search/references/architecture.md)
+[Setup and examples](skills/aip-web-search/references/usage.md) · [Provider capabilities](skills/aip-web-search/references/architecture.md)
 
 ### 2. CLI & zsh Toolkit (`ai`, `aipane-sessions`, `killmcp`, `killrod`)
 

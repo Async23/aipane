@@ -28,18 +28,18 @@
 | 18 | 会话收尾 | `aip-bye` | 说“能关吗”即可核实退出会中断什么、还有什么没收尾，以及新会话能否接手 | 无（纯文档，可独立复用） | [SKILL.md](aip-bye/SKILL.md) |
 | 19 | 独立评审与思考 | `aip-anchor` | 从熟悉的例子理解新知识，辨别类比的边界，找到下次能用的判断线索 | 无（纯文档，可独立复用） | [SKILL.md](aip-anchor/SKILL.md) |
 | 20 | 独立评审与思考 | `aip-quiz` | 把用户当作已经学会的人，直接出题，按回答追问，只补没想通的地方 | 无（纯文档，可独立复用） | [SKILL.md](aip-quiz/SKILL.md) |
-| 21 | 搜索与核实 | `aip-agent-search` | 在六家服务中选择搜索来源，读取网页正文或检索 X，保留逐次尝试和引用 | Python 3.11+、PyYAML 6，按需配置对应 Key 或官方 CLI | [SKILL.md](aip-agent-search/SKILL.md) |
+| 21 | 搜索与核实 | `aip-web-search` | 在六家服务中选择搜索来源，读取网页正文或检索 X，保留逐次尝试和引用 | Python 3.11+、PyYAML 6，按需配置对应 Key 或官方 CLI | [SKILL.md](aip-web-search/SKILL.md) |
 
-### 用一家搜索，用另一家读正文
+### 多渠道联网搜索
 
-[`aip-agent-search`](aip-agent-search/SKILL.md) 指导当前 Agent 调用本机的 `agent-search`。例如先让 MiniMax 搜网页，再把选中的链接交给 Kimi 读正文。图中每条实线表示一种可选调用。金色虚线只负责登录续期。
+[`aip-web-search`](aip-web-search/SKILL.md) 指导当前 Agent 调用本机的 `agent-search`。例如先让 MiniMax 搜网页，再把选中的链接交给 Kimi 读正文。图中每条实线表示一种可选调用。金色虚线只负责登录续期。
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="aip-agent-search/assets/architecture-dark.png">
-  <img src="aip-agent-search/assets/architecture-light.png" alt="本机 agent-search 的六家云端搜索路径和按需认证" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="aip-web-search/assets/architecture-dark.png">
+  <img src="aip-web-search/assets/architecture-light.png" alt="本机 agent-search 的六家云端搜索路径和按需认证" width="100%">
 </picture>
 
-[安装与配置](aip-agent-search/references/usage.md) · [各家接口和权限](aip-agent-search/references/architecture.md)
+[安装与配置](aip-web-search/references/usage.md) · [各家接口和权限](aip-web-search/references/architecture.md)
 
 ### 就当我已经学会了，考考我
 
@@ -149,6 +149,6 @@ python3 tests/test_skills_image_annotate.py
 python3 tests/test_skills_excalidraw.py
 python3 tests/test_skills_postmortem.py
 python3 tests/test_skills_sync_update.py
-python3 tests/test_skills_agent_search.py
+python3 tests/test_skills_web_search.py
 python3 tests/test_skills_layout.py
 ```

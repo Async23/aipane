@@ -11,21 +11,22 @@ except ImportError:
     from tests.skill_test_bridge import run_skill_unittest_suite
 
 ROOT = Path(__file__).resolve().parents[1]
-SKILL = ROOT / "skills" / "aip-agent-search"
+SKILL = ROOT / "skills" / "aip-web-search"
 
 
-class AgentSearchTests(unittest.TestCase):
+class WebSearchTests(unittest.TestCase):
     def test_skill_entrypoints(self):
         header = (SKILL / "SKILL.md").read_text(encoding="utf-8").split("\n---", 1)[0]
-        self.assertIn("\nname: aip-agent-search\n", header)
+        self.assertIn(f"\nname: {SKILL.name}\n", header)
         self.assertIn("\ndescription: ", header)
         self.assertTrue((SKILL / "scripts" / "agent_search" / "__main__.py").is_file())
         for index in ("README.md", "README_CN.md", "skills/README.md"):
             content = (ROOT / index).read_text(encoding="utf-8")
+            self.assertIn(f"{SKILL.name}/SKILL.md", content)
             for theme in ("dark", "light"):
                 image = f"assets/architecture-{theme}.png"
                 self.assertTrue((SKILL / image).is_file())
-                self.assertIn(f"aip-agent-search/{image}", content)
+                self.assertIn(f"{SKILL.name}/{image}", content)
 
     def test_search_suite(self):
         with patch.dict(os.environ, {"PYTHONPATH": str(SKILL / "scripts")}):
