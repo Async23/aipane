@@ -1,12 +1,12 @@
 import time
 import uuid
-from urllib.parse import urlsplit
 
 from . import antigravity
 from .config import FETCH_PROVIDERS, Config
 from .credentials import Credentials
 from .errors import SearchError
 from .http import Http
+from .results import grok_results, page, sources
 
 ENDPOINTS = {
     "kimi_search": "https://api.kimi.com/coding/v1/search",
@@ -19,44 +19,14 @@ ENDPOINTS = {
 }
 
 
-def sources(rows, provider, limit):
-    output, seen = [], set()
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        url = row.get("url", "")
-        if not isinstance(url, str) or url in seen:
-            continue
-        try:
-            parts = urlsplit(url)
-            if (
-                parts.scheme not in ("http", "https")
-                or not parts.hostname
-                or parts.username is not None
-            ):
-                continue
-        except ValueError:
-            continue
-        seen.add(url)
-        output.append(
-            {
-                "title": str(row.get("title") or url),
-                "url": url,
-                "snippet": str(row.get("snippet") or row.get("summary") or "")[:2000],
-                "provider": provider,
-                **({"date": row["date"]} if row.get("date") else {}),
-            }
-        )
-        if len(output) >= limit:
-            break
-    return output
-
-
 class Providers:
-    def __init__(self, config: Config, credentials: Credentials, http: Http | None = None):
+    def __init__(
+        self, config: Config, credentials: Credentials, http: Http | None = None, *, raw=None
+    ):
         self.config = config
         self.credentials = credentials
         self.http = http or Http()
+        self.raw = raw
 
     def _post(self, provider: str, endpoint: str, payload: dict, timeout: float, *, markdown=False):
         deadline = time.monotonic() + timeout
@@ -75,29 +45,32 @@ class Providers:
             if remaining <= 0:
                 raise SearchError("timeout", "认证已用完本次时间预算")
             try:
-                return self.http.post(endpoint, payload, headers, remaining)
+                if self.raw is None:
+                    return self.http.post(endpoint, payload, headers, remaining)
+                exchange = {"provider": provider, "transport": "http"}
+                self.raw.append(exchange)
+                return self.http.post(endpoint, payload, headers, remaining, exchange=exchange)
             except SearchError as error:
                 if error.status == 401 and provider in ("codex", "grok") and attempt == 0:
                     continue
                 raise
 
-    def search(self, provider, query, *, limit, kind, timeout):
+    def search(
+        self, provider, query, *, limit, kind, timeout, deepseek_content=False, codex_length=None
+    ):
         if kind == "x" and provider != "grok":
             raise SearchError("unsupported_operation", "X 搜索仅由 Grok 提供")
         if provider == "grok":
             return self._grok_search(query, limit, kind, timeout)
         if provider == "google":
-            rows, answer, usage = antigravity.web_search(query, limit, timeout)
-            results = sources(rows, provider, limit)
-            if not results:
-                raise SearchError("no_results", "Antigravity 搜索未提供可用的引用链接")
-            return {"results": results, "answer": answer, "usage": usage}
+            rows, answer, usage = antigravity.web_search(query, limit, timeout, raw=self.raw)
+            return page(sources(rows, provider), limit, answer=answer, usage=usage)
         if provider == "minimax":
             data = self._post(provider, ENDPOINTS[provider], {"q": query}, timeout)
             rows = self._minimax_rows(self._object(data))
         elif provider == "codex":
             payload = self._codex_payload(
-                {"search_query": [{"q": query}], "response_length": "short"}
+                {"search_query": [{"q": query}], "response_length": codex_length or "short"}
             )
             data = self._post(provider, ENDPOINTS[provider], payload, timeout)
             rows = self._object(data).get("results")
@@ -105,12 +78,10 @@ class Providers:
             data = self._post(provider, ENDPOINTS["kimi_search"], {"text_query": query}, timeout)
             rows = self._object(data).get("search_results")
         elif provider == "deepseek":
-            if len(query) > 128:
-                raise SearchError("invalid_query", "DeepSeek 查询不能超过 128 个字符")
             data = self._post(
                 provider,
                 ENDPOINTS["deepseek_search"],
-                {"query": query, "count": limit, "need_content": False},
+                {"query": query, "count": limit, "need_content": deepseek_content},
                 timeout,
             )
             rows = self._object(data).get("results")
@@ -118,10 +89,10 @@ class Providers:
             raise SearchError("invalid_provider", f"未知提供方：{provider}")
         if not isinstance(rows, list):
             raise SearchError("invalid_response", f"{provider} 没有返回搜索结果数组")
-        results = sources(rows, provider, limit)
-        if not results:
-            raise SearchError("no_results", f"{provider} 没有返回可用链接")
-        return {"results": results}
+        result = page(sources(rows, provider, include_content=deepseek_content), limit)
+        if codex_length:
+            result["output"] = data.get("output", "")
+        return result
 
     def fetch(self, provider, url, *, max_chars, timeout):
         if provider not in FETCH_PROVIDERS:
@@ -204,28 +175,7 @@ class Providers:
         if self.config.grok_effort:
             payload["reasoning"] = {"effort": self.config.grok_effort}
         data = self._object(self._post("grok", ENDPOINTS["grok"], payload, timeout))
-        rows, text = [], []
-        usage = data.get("usage", {})
-        performed = usage.get("server_side_tool_usage_details", {}).get(f"{tool}_calls", 0)
-        for item in data.get("output", []):
-            if item.get("type") == "web_search_call":
-                performed += 1
-                rows.extend(item.get("action", {}).get("sources", []))
-            if item.get("type") != "message":
-                continue
-            for block in item.get("content", []):
-                if block.get("type") != "output_text":
-                    continue
-                text.append(block.get("text", ""))
-                for citation in block.get("annotations", []):
-                    if citation.get("type") == "url_citation":
-                        rows.append(citation.get("url_citation", citation))
-        if not performed:
-            raise SearchError("search_not_performed", "Grok 未报告实际调用搜索工具")
-        results = sources(rows, "grok", limit)
-        if not results:
-            raise SearchError("no_results", "Grok 完成了请求，但没有返回带引用的搜索结果")
-        return {"results": results, "answer": "\n".join(text)[:12000], "usage": usage}
+        return grok_results(data, limit, tool)
 
     @staticmethod
     def _object(data):

@@ -9,10 +9,10 @@ from .providers import Providers
 
 
 class SearchEngine:
-    def __init__(self, config=None, *, credentials=None, providers=None):
+    def __init__(self, config=None, *, credentials=None, providers=None, raw=None):
         self.config = config or Config()
         self.credentials = credentials or Credentials(self.config)
-        self.providers = providers or Providers(self.config, self.credentials)
+        self.providers = providers or Providers(self.config, self.credentials, raw=raw)
 
     def doctor(self):
         return {
@@ -25,13 +25,31 @@ class SearchEngine:
         }
 
     def search(
-        self, query, *, provider="auto", limit=5, kind="web", timeout=None, allow_google=True
+        self,
+        query,
+        *,
+        provider="auto",
+        limit=5,
+        kind="web",
+        timeout=None,
+        allow_google=True,
+        deepseek_content=False,
+        codex_length=None,
     ):
         query = query.strip()
-        if not query or len(query) > 4000 or "\x00" in query:
-            raise SearchError("invalid_query", "查询长度必须在 1 到 4000 个字符之间")
-        if not 1 <= limit <= 20:
-            raise SearchError("invalid_limit", "结果数量必须在 1 到 20 之间")
+        max_query, max_limit = (10000, 50) if provider == "deepseek" else (4000, 20)
+        if not query or len(query) > max_query or "\x00" in query:
+            raise SearchError("invalid_query", f"查询长度必须在 1 到 {max_query} 个字符之间")
+        if not 1 <= limit <= max_limit:
+            raise SearchError("invalid_limit", f"结果数量必须在 1 到 {max_limit} 之间")
+        if deepseek_content and provider != "deepseek":
+            raise SearchError("invalid_provider", "--deepseek-content 需指定 --provider deepseek")
+        if codex_length is not None and (
+            provider != "codex" or codex_length not in ("short", "medium", "long")
+        ):
+            raise SearchError(
+                "invalid_provider", "--codex-length 需指定 --provider codex 和有效长度"
+            )
         if kind not in ("web", "x"):
             raise SearchError("invalid_kind", "搜索类型必须是 web 或 x")
         candidates = ("grok",) if provider == "auto" and kind == "x" else self._candidates(provider)
@@ -44,7 +62,13 @@ class SearchEngine:
             candidates,
             timeout,
             lambda name, remaining: self.providers.search(
-                name, query, limit=limit, kind=kind, timeout=remaining
+                name,
+                query,
+                limit=limit,
+                kind=kind,
+                timeout=remaining,
+                deepseek_content=deepseek_content,
+                codex_length=codex_length,
             ),
             {"query": query, "kind": kind},
         )

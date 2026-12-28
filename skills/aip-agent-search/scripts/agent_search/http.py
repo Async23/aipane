@@ -3,7 +3,7 @@ import urllib.error
 import urllib.request
 
 from . import __version__
-from .errors import SearchError, redact
+from .errors import SearchError, redact, sanitized
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -15,7 +15,9 @@ class Http:
     def __init__(self):
         self.opener = urllib.request.build_opener(NoRedirect)
 
-    def post(self, url: str, payload: dict, headers: dict, timeout: float) -> dict | str:
+    def post(
+        self, url: str, payload: dict, headers: dict, timeout: float, *, exchange=None
+    ) -> dict | str:
         request = urllib.request.Request(
             url,
             data=json.dumps(payload).encode(),
@@ -26,20 +28,41 @@ class Http:
             },
             method="POST",
         )
-        secrets = tuple(str(x).removeprefix("Bearer ") for x in headers.values())
+        secrets = tuple(
+            str(v).removeprefix("Bearer ")
+            for k, v in headers.items()
+            if k.lower() in ("authorization", "chatgpt-account-id")
+        )
+        if exchange is not None:
+            exchange["request"] = {
+                "method": "POST",
+                "url": url,
+                "body": sanitized(payload, secrets),
+            }
         try:
             with self.opener.open(request, timeout=timeout) as response:
+                if exchange is not None:
+                    exchange["status"] = response.status
+                    exchange["content_type"] = response.headers.get_content_type()
                 raw = response.read(8 * 1024 * 1024 + 1)
                 if len(raw) > 8 * 1024 * 1024:
                     raise SearchError("response_too_large", "提供方返回内容超过 8 MiB")
-                text = raw.decode("utf-8", errors="replace")
-                if "json" in response.headers.get("Content-Type", ""):
+                data = raw.decode("utf-8", errors="replace")
+                if "json" in response.headers.get("Content-Type", "").lower():
                     try:
-                        return json.loads(text)
-                    except ValueError:
+                        data = json.loads(data)
+                    except (ValueError, RecursionError):
                         raise SearchError("invalid_response", "提供方没有返回有效 JSON") from None
-                return text
+                if exchange is not None:
+                    try:
+                        data = sanitized(data, secrets)
+                    except RecursionError:
+                        raise SearchError("invalid_response", "上游 JSON 嵌套过深") from None
+                    exchange["response"] = data
+                return data
         except urllib.error.HTTPError as error:
+            if exchange is not None:
+                exchange["status"] = error.code
             try:
                 raw = error.read(4096).decode("utf-8", errors="replace")
             except OSError:
@@ -51,9 +74,9 @@ class Http:
                 403: "forbidden",
                 429: "rate_limited",
             }.get(error.code, "upstream_error")
-            raise SearchError(
-                code, redact(raw, secrets)[:1000] or f"HTTP {error.code}", status=error.code
-            ) from None
+            # An error page may reflect arbitrary auth or proxy diagnostics.
+            message = redact(raw, secrets)[:1000] if exchange is None else ""
+            raise SearchError(code, message or f"HTTP {error.code}", status=error.code) from None
         except TimeoutError:
             raise SearchError("timeout", "提供方请求超时") from None
         except (urllib.error.URLError, OSError) as error:

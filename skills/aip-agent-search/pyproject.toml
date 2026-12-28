@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "local-agent-search"
-version = "0.3.0"
+version = "0.4.0"
 description = "复用本机 Agent 凭证的统一网页搜索与抓取工具"
 requires-python = ">=3.11"
 dependencies = ["PyYAML>=6,<7"]

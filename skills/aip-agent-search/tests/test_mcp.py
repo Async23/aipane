@@ -72,6 +72,10 @@ class McpTests(unittest.TestCase):
 
         remote = self.rpc("tools/list").json()["result"]["tools"]
         local = asyncio.run(create_server(object(), local_stdio=True).list_tools())
+        for tool in remote:
+            self.assertNotIn("raw", tool["inputSchema"]["properties"])
+        for tool in local:
+            self.assertNotIn("raw", tool.inputSchema["properties"])
         schemas = {t["name"]: t["inputSchema"]["properties"]["provider"]["enum"] for t in remote}
         self.assertIn("minimax", schemas["agent_search"])
         self.assertNotIn("google", schemas["agent_search"])

@@ -30,6 +30,19 @@ Google 搜索只供本人使用，凭证始终由官方客户端管理。每次�
 
 ## 路由与远程调用
 
+本机 [`--raw` 记录](usage.md#保留上游信息)与日常结果来自同一次调用。保留服务商字段可以核对排序依据、检索过程和展示上限以外的候选。
+
+| 序号 | 提供方 | 上游记录中的信息 |
+|---|---|---|
+| 1 | MiniMax | `response.organic[]` 中的原始顺序、`link` 和完整摘要 |
+| 2 | Kimi | `response.search_results[]` 中的 `content`、站点名、日期 |
+| 3 | DeepSeek | `response.results[]` 中相互独立的 `snippet`、`summary`、`content`、`authority` 和 `rerank_score` |
+| 4 | Codex | `response.results[]` 中的域名、引用 ID 和 `response.output` 中的原文摘录 |
+| 5 | Grok | `response.output[]` 中每次工具搜索、打开的网页、消息和引用标注，以及 `response.usage` |
+| 6 | Google | `search_web[]` 中的工具状态、`response.response` 中的回答和 `response.usage` |
+
+Grok 的默认列表优先展示回答中出现且有工具或引用记录的网址，再展示已打开页面和其他候选。只在模型文字中出现的链接单列在 `answer_links`，不会独自构成一次搜索成功。
+
 显式选择只尝试一家。自动模式在同一个超时预算内按序尝试，保留每次结果和耗时。抓取跳过只支持搜索的来源。HTTP 请求使用固定服务端点，禁止携带凭证跟随重定向。抓取检查 URL 协议、内嵌凭证和本机或私网地址。程序把网页内容和生成的回答作为外部资料。
 
 MCP 提供 `agent_search` 和 `agent_fetch`。本机 stdio 可用全部搜索来源。共享 HTTP 入口从工具参数和自动回退中排除 Google，保留其他五家。HTTP 服务校验共享 Bearer 凭证、Host 与 Origin，按序处理请求。部署时只向受信客户端开放。凭证和登录文件均保留在运行服务的机器。

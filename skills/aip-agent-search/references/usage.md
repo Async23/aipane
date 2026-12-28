@@ -59,6 +59,33 @@ timeout = 40
 
 路由到下一家可能消耗该提供方的订阅额度或 API 余额。默认只用 Kimi 和 DeepSeek。MiniMax、Google 和 Grok 只支持搜索。拿到 URL 后，可以另选 Kimi、DeepSeek 或 Codex 读取正文。显式要求不支持的操作会报告错误。
 
+## 保留上游信息
+
+本机 CLI 的 `--raw` 自动输出 JSON，保留正常结果，并按实际调用顺序附加 `raw[]`。它复用这次请求。自动回退或认证重试可能产生多条记录。需要留存时，用私有文件保存，避免在聊天中粘贴整份数据。
+
+```bash
+agent-search search 'Python 语言参考' --provider kimi --limit 5 --raw
+agent-search search 'Python 语言参考' --provider deepseek --deepseek-content --limit 3 --raw
+agent-search search 'Python 语言参考' --provider codex --codex-length long --raw
+agent-search fetch 'https://www.python.org/' --provider kimi --max-chars 1000 --raw
+```
+
+每个命令独立执行。要从同一份结果反复筛选，可运行以下示例。第一行限制新建文件只有本人可读写。
+
+```bash
+umask 077
+agent-search search 'Python 语言参考' --provider kimi --raw > search.json
+jq '.available_results, (.results | length)' search.json
+jq '.raw[-1].response.search_results[] | {title, url, site_name, content}' search.json
+```
+
+- `available_results` 是本次响应中可用的不同网址数。`--limit` 限制展示的条数，部分服务也会用它控制检索量。普通结果的摘要上限为 2,000 字符，回答上限为 12,000 字符；超出时标记 `snippet_truncated` 或 `answer_truncated`。不同来源的排序分数仅在各自服务内有意义。
+- 指定 DeepSeek 时可加 `--deepseek-content`，向上游请求并在 `results[].content` 返回可用的页面内容。字段可能为空或不完整。按[接口说明](https://api-docs.deepseek.com/api/search/)，指定 DeepSeek 的 CLI 搜索允许最长 10,000 字符、最多 50 条。自动模式和 MCP 仍限制为 4,000 字符、20 条。
+- 指定 Codex 时可加 `--codex-length short|medium|long`，设置其 `response_length`，并通过 `output` 返回带引用的摘录。长度和条数由上游决定。这两个专用参数都会启用 JSON，独立于 `--raw`，可能增加响应体积和用量。
+- Grok 的 `answer_links` 提取回答中的网址。`evidence` 按完整网址匹配搜索工具返回的候选（`search`）、打开页面记录（`open_page`）及引用标注（`url_citation`）。空数组表示没有匹配记录。网页支持哪些论断需要另行核实。
+
+HTTP 记录包含应用层请求体、可用的状态码和响应类型，以及脱敏的 JSON 或文本响应。保留单次 8 MiB 的传输上限，成功响应在本地去重、截取条数和裁剪文字之前记录。认证头、Cookie、加密字段及 HTTP 错误页不导出。Google 记录本机 `agy` 参数、`search_web` 工具事件和最终回答、用量等字段，排除初始化信息、其他内部事件和标准错误。无法看到 Google 内部的 HTTP 报文。脱敏后仍可能包含搜索词、网页正文和带私有参数的链接。MCP 不提供原始记录。
+
 ## 输出与退出码
 
 JSON 输出带 `schema_version: 1`、`ok`、`operation`。搜索返回 `provider`、`query`、`results`、`attempts` 和耗时；每条结果保留标题、URL、摘要与提供方。Grok 和 Google 还返回生成的回答和提供方报告的 `usage`。抓取返回正文、格式、原始字符数和截断标记。

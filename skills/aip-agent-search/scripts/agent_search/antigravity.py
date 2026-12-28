@@ -2,14 +2,14 @@
 
 import json
 import os
-import re
 import shutil
 import subprocess
 import tempfile
 import time
 
-from .errors import SearchError, redact
+from .errors import SearchError, redact, sanitized
 from .native_auth import stop_client
+from .results import links
 
 _DENY = [
     "read_file(*)",
@@ -45,16 +45,6 @@ _ENV = {
     "http_proxy",
     "no_proxy",
 }
-_CITATION = re.compile(r"(?:\[([^\]\n]{1,250})\]\()?(https?://[^\s<>\"'\x60\[\]，。；！？、（）]+)")
-
-
-def _links(text):
-    for match in _CITATION.finditer(text):
-        title, url = match.groups()
-        url = url.rstrip(".,;:!?*_")
-        while url.endswith(")") and url.count(")") > url.count("("):
-            url = url[:-1]
-        yield {"title": title, "url": url}
 
 
 def _failure(message):
@@ -71,7 +61,7 @@ def _failure(message):
     return SearchError("cli_error", "Antigravity 搜索失败，请检查官方 agy 版本、登录态和网络")
 
 
-def _parse(stdout, stderr, code):
+def _parse(stdout, stderr, code, exchange=None):
     searched = False
     result = None
     for line in stdout.splitlines():
@@ -91,6 +81,31 @@ def _parse(stdout, stderr, code):
                 continue
             if step.get("tool_name") != "search_web":
                 raise SearchError("unexpected_tool", "Antigravity 尝试了网页搜索以外的工具")
+            if exchange is not None:
+                # Keep web tool evidence only. The stream may also contain local context.
+                fields = (
+                    "step_type",
+                    "tool_name",
+                    "state",
+                    "args",
+                    "arguments",
+                    "input",
+                    "output",
+                    "tool_input",
+                    "tool_output",
+                    "tool_call",
+                    "tool_args",
+                    "tool_arguments",
+                    "tool_response",
+                    "tool_result",
+                    "result",
+                    "content",
+                    "sources",
+                    "citations",
+                    "query",
+                    "queries",
+                )
+                exchange["search_web"].append(sanitized({k: step[k] for k in fields if k in step}))
             if step.get("state") == "DONE" and not step.get("error"):
                 searched = True
         elif event.get("event") == "result":
@@ -103,15 +118,27 @@ def _parse(stdout, stderr, code):
         raise SearchError("invalid_response", "agy 没有返回最终事件")
     if not searched:
         raise SearchError("search_not_performed", "Antigravity 未报告 search_web 执行完成")
+    if exchange is not None:
+        fields = (
+            "status",
+            "response",
+            "usage",
+            "model",
+            "sources",
+            "citations",
+            "grounding_metadata",
+        )
+        result = sanitized({k: result[k] for k in fields if k in result})
+        exchange["response"] = result
     text = result.get("response")
     if not isinstance(text, str) or not text.strip():
         raise SearchError("no_results", "Antigravity 没有返回回答")
-    answer = redact(text.strip())[:12000]
+    answer = redact(text.strip())
     usage = result.get("usage")
-    return list(_links(answer)), answer, usage if isinstance(usage, dict) else {}
+    return list(links(answer)), answer, usage if isinstance(usage, dict) else {}
 
 
-def web_search(query, limit, timeout):
+def web_search(query, limit, timeout, *, raw=None):
     deadline = time.monotonic() + timeout
     binary = shutil.which("agy")
     if not binary:
@@ -137,6 +164,15 @@ def web_search(query, limit, timeout):
         "-p",
         prompt,
     ]
+    exchange = None
+    if raw is not None:
+        exchange = {
+            "provider": "google",
+            "transport": "agy",
+            "search_web": [],
+            "request": {"argv": sanitized(["agy", *argv[1:]])},
+        }
+        raw.append(exchange)
     try:
         with (
             tempfile.TemporaryDirectory(prefix="agent-search-") as cwd,
@@ -156,6 +192,8 @@ def web_search(query, limit, timeout):
                 code = process.wait(timeout=max(0, deadline - time.monotonic()))
             finally:
                 stop_client(process)
+            if exchange is not None:
+                exchange["exit_code"] = code
             if out.tell() > 8 * 1024 * 1024:
                 raise SearchError("response_too_large", "agy 返回内容超过 8 MiB")
             out.seek(0)
@@ -164,6 +202,7 @@ def web_search(query, limit, timeout):
                 out.read().decode("utf-8", "replace"),
                 err.read(4096).decode("utf-8", "replace"),
                 code,
+                exchange,
             )
     except subprocess.TimeoutExpired:
         raise SearchError("timeout", "Antigravity 搜索超时") from None

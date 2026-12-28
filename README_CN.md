@@ -43,6 +43,8 @@ npx skills add Async23/aipane --skill aip-cold-critique
   <img src="skills/aip-agent-search/assets/architecture-light.png" alt="搜索技能指导当前 Agent 启动 agent-search。五家服务直连，Google 通过本机 Antigravity 搜索。" width="100%">
 </picture>
 
+本机搜索或抓取时加上 `--raw`，就能同时查看脱敏后的上游记录。例如只展示了前 5 条时，可以直接检查同一次请求拿到的其余链接。
+
 [安装与示例](skills/aip-agent-search/references/usage.md) · [接口和权限说明](skills/aip-agent-search/references/architecture.md)
 
 ### 2. CLI 与 zsh 工具集（`ai`、`aipane-sessions`、`killmcp`、`killrod`）

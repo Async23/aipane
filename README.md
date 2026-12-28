@@ -43,6 +43,8 @@ npx skills add Async23/aipane --skill aip-cold-critique
   <img src="skills/aip-agent-search/assets/architecture-light.png" alt="The skill guides the active agent to run agent-search. MiniMax, Kimi, DeepSeek, Codex and Grok receive direct requests. Google uses a local Antigravity agent." width="100%">
 </picture>
 
+Add `--raw` to a local search or fetch to inspect the redacted provider response alongside the usual results. This lets you check links beyond the display limit without repeating a search.
+
 [Setup and examples](skills/aip-agent-search/references/usage.md) · [Provider capabilities](skills/aip-agent-search/references/architecture.md)
 
 ### 2. CLI & zsh Toolkit (`ai`, `aipane-sessions`, `killmcp`, `killrod`)

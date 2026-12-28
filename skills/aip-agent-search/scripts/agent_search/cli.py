@@ -33,6 +33,16 @@ def parser():
     search.add_argument("--kind", choices=("web", "x"), default="web", help="X 搜索由 Grok 执行")
     search.add_argument("--limit", type=int, default=5)
     search.add_argument("--timeout", type=float, help="总请求预算，单位秒")
+    search.add_argument(
+        "--deepseek-content",
+        action="store_true",
+        help="指定 deepseek 搜索时一并请求网页内容，输出 JSON",
+    )
+    search.add_argument(
+        "--codex-length",
+        choices=("short", "medium", "long"),
+        help="指定 codex 搜索时设置 response_length 并返回原文摘录，输出 JSON",
+    )
 
     fetch = commands.add_parser("fetch", help="提取公网网页正文")
     common(fetch)
@@ -44,6 +54,12 @@ def parser():
         help="支持读正文的来源为 kimi、deepseek、codex",
     )
     fetch.add_argument("--max-chars", type=int, default=20000)
+    for operation in (search, fetch):
+        operation.add_argument(
+            "--raw",
+            action="store_true",
+            help="以 JSON 附带脱敏后的上游请求和响应，仅限本机。可能包含完整网页和查询内容",
+        )
     fetch.add_argument("--timeout", type=float)
 
     doctor = commands.add_parser("doctor", help="离线检查凭证和官方刷新程序是否可用")
@@ -90,6 +106,9 @@ def display(result, as_json):
             print(f"{number}. {item['title']}\n   {item['url']}")
             if item["snippet"]:
                 print(f"   {item['snippet'][:300]}")
+        count = result.get("available_results", 0)
+        if count > len(result["results"]):
+            print(f"本次有 {count} 条可用链接，显示 {len(result['results'])} 条。")
     elif result.get("operation") == "fetch":
         print(f"来源：{result['provider']}  {result['url']}")
         print(result["content"])
@@ -104,9 +123,14 @@ def display(result, as_json):
 
 def main(argv=None):
     args = parser().parse_args(argv)
+    records = [] if getattr(args, "raw", False) else None
+    if records is not None or (
+        args.command == "search" and (args.deepseek_content or args.codex_length)
+    ):
+        args.json = True
     try:
         config = load_config(args.config)
-        engine = SearchEngine(config)
+        engine = SearchEngine(config, raw=records)
         if args.command == "mcp":
             try:
                 from .mcp_server import serve
@@ -126,6 +150,8 @@ def main(argv=None):
                 limit=args.limit,
                 kind=args.kind,
                 timeout=args.timeout,
+                deepseek_content=args.deepseek_content,
+                codex_length=args.codex_length,
             )
         elif args.command == "fetch":
             result = engine.fetch(
@@ -141,6 +167,8 @@ def main(argv=None):
                 "path": str(config.credentials_file),
                 "message": "API Key 已保存到用户目录。",
             }
+        if records is not None:
+            result["raw"] = records
         display(result, args.json)
         return 0 if result["ok"] else 1
     except SearchError as error:
