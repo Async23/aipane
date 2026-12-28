@@ -15,7 +15,7 @@
 | 5 | 代码与文档治理 | `aip-readme-governance` | 约束 README 只承载稳定入口与权威文档索引，避免多处重复维护 | 无（纯文档，可独立复用） | [SKILL.md](aip-readme-governance/SKILL.md) |
 | 6 | 独立评审与思考 | `aip-cold-critique` | 切断长上下文，按体裁用零前情、隔离配置的多通道异构模型做对抗挑刺（可选开放问题先行异构只读探路 `--mode scout`），支持 Codex `fast` 档、逐路落盘续跑并直接交付精简校准结论 | Python 3.9+；本地 CLI（与 `aipane` 对齐的 8 个 Agent：`claude`/`codex`/`dsh`/`grok`/`pi`/`kimi`/`agy`/`mcode`）或 OpenAI 兼容 API（可独立复用） | [SKILL.md](aip-cold-critique/SKILL.md) |
 | 7 | 独立评审与思考 | `aip-first-principles` | 从底层约束、边界前提与可核验证据分析架构缺陷与方案取舍 | 无（纯文档，可独立复用） | [SKILL.md](aip-first-principles/SKILL.md) |
-| 8 | 写作与知识库 | `aip-article-polish` | 将素材、初稿或内部复盘做“领域移植”深度脱敏，改写为公开独立长文 | 无（纯文档，可独立复用） | [SKILL.md](aip-article-polish/SKILL.md) |
+| 8 | 写作与知识库 | `aip-article-polish` | 将素材、初稿或内部复盘去过程残留、按需做“领域移植”深度脱敏，改写为视角统一的公开独立长文 | 无（纯文档，可独立复用） | [SKILL.md](aip-article-polish/SKILL.md) |
 | 9 | 写作与知识库 | `aip-obsidian-cli` | 查搜管理走官方 Obsidian CLI（不占 MCP 上下文），写正文走 Agent 原生文件编辑并回读校验 | 官方 `obsidian` CLI（可独立复用） | [SKILL.md](aip-obsidian-cli/SKILL.md) |
 | 10 | Skill 编写规范 | `aip-skill-craft` | 编写、精简与重构 `SKILL.md` 和 `AGENTS.md` 的内容分层与删减测试 | 无（纯文档，可独立复用） | [SKILL.md](aip-skill-craft/SKILL.md) |
 | 11 | 图表与可视化 | `aip-er-diagram` | 按真实代码/表结构画精简 ER 图：只画实体与基数、省略字段，手写 SVG 布局渲染 PNG 并读回自检，附基数速查表与 Mermaid 文本版 | 无（纯文档）；渲染需 `rsvg-convert` 或等效 SVG→PNG 渲染器 | [SKILL.md](aip-er-diagram/SKILL.md) |
