@@ -1947,6 +1947,12 @@ def _find_codex_composer_line_index(plain_lines: Sequence[str]) -> int | None:
     return None
 
 
+def _codex_theme_command_echoed(plain_text: str) -> bool:
+    lines = plain_text.splitlines()
+    idx = _find_codex_composer_line_index(lines)
+    return idx is not None and lines[idx].lstrip()[1:].strip() == "/theme"
+
+
 def _has_codex_normal_footer(plain_lines: Sequence[str]) -> bool:
     non_empty = [line.strip().lower() for line in plain_lines if line.strip()]
     tail = "\n".join(non_empty[-3:])
@@ -1961,7 +1967,7 @@ def _has_codex_normal_footer(plain_lines: Sequence[str]) -> bool:
 def _is_codex_picker_open(plain_text: str) -> bool:
     raw_lines = plain_text.splitlines()
     lines = [line.strip() for line in raw_lines if line.strip()]
-    if not lines:
+    if not lines or _has_codex_normal_footer(lines[-1:]):
         return False
     bottom_tail = "\n".join(lines[-4:]).lower()
     if (
@@ -1986,6 +1992,8 @@ def _is_codex_picker_open(plain_text: str) -> bool:
 
 def _is_codex_other_overlay_open(plain_text: str) -> bool:
     non_empty = [line.strip().lower() for line in plain_text.splitlines() if line.strip()]
+    if _has_codex_normal_footer(non_empty[-1:]):
+        return False
     bottom_tail = "\n".join(non_empty[-4:])
     return any(marker in bottom_tail for marker in CODEX_OVERLAY_FOOTER_MARKERS)
 
@@ -2185,41 +2193,43 @@ def classify_codex_readiness(
     return Readiness("idle", "")
 
 
-def parse_codex_picker_selected(plain_text: str) -> tuple[str | None, bool, bool]:
-    """Parse the highlighted `› ...` entry in Codex's `/theme` picker.
+def _codex_picker_lines(plain_text: str) -> list[str]:
+    """Scope both selection and search results to the latest theme panel.
 
-    Returns `(theme_name, is_current, is_truncated)`.
-    Handles wide side-by-side layout where code preview sits on the right half
-    of the same line separated by 2+ spaces.
+    Codex leaves conversation text above the panel. User messages use the
+    same cursor as selected rows, and the panel shrinks after filtering.
     """
-    lines = [line for line in plain_text.splitlines() if line.strip()]
-    # Ignore trailing blank terminal rows; inspect bottom 18 non-empty lines.
-    region = lines[-18:]
-    for line in region:
-        stripped = line.lstrip()
-        if not stripped.startswith("›"):
-            continue
-        after_cursor = stripped[1:].strip()
-        if not after_cursor:
-            continue
-        # Strip side-by-side preview column separated by 2+ spaces.
-        left_col = re.split(r"\s{2,}", after_cursor, maxsplit=1)[0].strip()
-        if not left_col:
-            continue
-        # Guard against matching composer placeholder or slash-command hint.
-        if left_col.startswith("/theme") or left_col.lower().startswith("ask codex"):
-            continue
-        is_current = "(current)" in left_col
-        truncated = left_col.endswith("…") or left_col.endswith("...")
-        cleaned = re.sub(r"\s*\((?:custom|current)\)", "", left_col)
-        if truncated:
-            # Handle narrow-pane truncation mid-tag such as "rose-pine-dawn (c…" or "kanagawa (cur…".
-            cleaned = re.sub(r"\s*\([a-zA-Z]*(?:\.{1,3}|…)?\s*$", "", cleaned)
-        cleaned = cleaned.rstrip(".…").strip()
-        if not cleaned:
-            continue
-        return cleaned, is_current, truncated
-    return None, False, False
+    if not _is_codex_picker_open(plain_text):
+        return []
+    lines = [line.strip() for line in plain_text.splitlines() if line.strip()]
+    for idx in range(len(lines) - 1, -1, -1):
+        if lines[idx].startswith(("Select Syntax Theme", "Type to filter themes")):
+            return lines[idx:]
+        if lines[idx].startswith("Select ") or (
+            idx < len(lines) - 1 and "enter select" in lines[idx].lower()
+        ):
+            # Never cross another menu or a previous popup's footer.
+            break
+    return []
+
+
+def parse_codex_picker_selected(plain_text: str) -> tuple[str | None, bool, bool]:
+    """Return (theme_name, is_current, is_truncated) for one unambiguous row."""
+    selected = [line[1:].strip() for line in _codex_picker_lines(plain_text) if line.startswith("›")]
+    if len(selected) != 1:
+        return None, False, False
+    # Separate the right-hand code preview in wide panes.
+    left_col = re.split(r"\s{2,}", selected[0], maxsplit=1)[0]
+    if not left_col or left_col.startswith("/theme") or left_col.lower().startswith("ask codex"):
+        return None, False, False
+    is_current = "(current)" in left_col
+    truncated = left_col.endswith(("…", "..."))
+    cleaned = re.sub(r"\s*\((?:custom|current)\)", "", left_col)
+    if truncated:
+        # A narrow pane can truncate the tag itself, e.g. "kanagawa (cur…".
+        cleaned = re.sub(r"\s*\([a-zA-Z]*(?:\.{1,3}|…)?\s*$", "", cleaned)
+    cleaned = cleaned.rstrip(".…").strip()
+    return (cleaned, is_current, truncated) if cleaned else (None, False, False)
 
 
 def codex_picker_row_matches(
@@ -2323,6 +2333,7 @@ def _should_retry_codex_transient(result: dict[str, object]) -> bool:
     return (
         "composer did not echo /theme" in reason
         or "Codex /theme picker did not open" in reason
+        or "Codex /theme filter did not echo" in reason
     )
 
 
@@ -2338,6 +2349,7 @@ def _should_temp_enlarge_codex(pane: PaneInfo, result: dict[str, object]) -> boo
             return False
         return (
             "Codex /theme picker did not open" in reason
+            or "Codex /theme filter did not echo" in reason
             or "not selectable in filtered picker" in reason
         )
     return False
@@ -2402,16 +2414,13 @@ def _switch_codex_pane_once(
 
     # 1. Open /theme picker
     tmux.send_literal(pane.pane_id, "/theme")
-    echoed, echo_plain = _wait_until(
+    echoed, _ = _wait_until(
         lambda: tmux.capture_pane(pane.pane_id, ansi=False),
-        lambda s: "/theme" in s,
+        _codex_theme_command_echoed,
         timeout=min(2.0, timeout),
         sleep_fn=sleep_fn,
     )
     if not echoed:
-        tmux.send_key(pane.pane_id, "Escape")
-        sleep_fn(0.1)
-        tmux.send_key(pane.pane_id, "C-u")
         result["status"] = "failed"
         result["reason"] = "composer did not echo /theme"
         return result
@@ -2426,12 +2435,18 @@ def _switch_codex_pane_once(
         sleep_fn=sleep_fn,
     )
     if not opened:
-        if "/theme" in open_plain or "/theme" in echo_plain:
+        if _codex_theme_command_echoed(open_plain):
             tmux.send_key(pane.pane_id, "Escape")
             sleep_fn(0.1)
             tmux.send_key(pane.pane_id, "C-u")
         result["status"] = "failed"
         result["reason"] = "Codex /theme picker did not open"
+        return result
+
+    if not _codex_picker_lines(open_plain):
+        _close_codex_picker(tmux, pane.pane_id, timeout=timeout, sleep_fn=sleep_fn)
+        result["status"] = "failed"
+        result["reason"] = "Codex /theme picker did not open with a recognizable title or filter"
         return result
 
     # 2. Read authoritative current in-memory theme from preselected `(current)` row.
@@ -2465,12 +2480,29 @@ def _switch_codex_pane_once(
     # 3. Filter picker by exact target_theme name.
     tmux.send_literal(pane.pane_id, target_theme)
     filter_probe = target_theme.lower()[: max(4, min(len(target_theme), pane.width - 6))]
-    _wait_until(
+
+    def filter_visible(plain_text: str) -> bool:
+        lines = _codex_picker_lines(plain_text)
+        # A theme name in the unfiltered list is not evidence that typing worked.
+        if not lines or lines[0].startswith("Type to filter themes"):
+            return False
+        return any(
+            line.lower().startswith((filter_probe, "no matches"))
+            for line in lines
+        )
+
+    filtered, filter_plain = _wait_until(
         lambda: tmux.capture_pane(pane.pane_id, ansi=False),
-        lambda s: (filter_probe in s.lower()) or ("no matches" in s.lower()),
+        filter_visible,
         timeout=timeout,
         sleep_fn=sleep_fn,
     )
+    if not filtered:
+        if _is_codex_picker_open(filter_plain):
+            _close_codex_picker(tmux, pane.pane_id, timeout=timeout, sleep_fn=sleep_fn)
+        result["status"] = "failed"
+        result["reason"] = "Codex /theme filter did not echo the target"
+        return result
     sleep_fn(0.12)
 
     # 4. Verify selected entry matches target_theme (stepping Down for substring collisions
@@ -2479,17 +2511,23 @@ def _switch_codex_pane_once(
     seen_rows: list[str] = []
     saw_no_matches = False
     saw_clipped_empty = False
-    last_row: str | None = None
 
     for step in range(CODEX_MAX_FILTER_STEPS + 1):
         cur_plain = tmux.capture_pane(pane.pane_id, ansi=False)
-        if "no matches" in cur_plain.lower():
+        rows = _codex_picker_lines(cur_plain)
+        if not rows:
+            result["status"] = "failed"
+            result["reason"] = "Codex /theme picker disappeared before confirmation"
+            return result
+        if any(
+            re.match(r"^no matches(?:\s{2,}|$)", line, re.I)
+            for line in rows
+        ):
             saw_no_matches = True
             break
         sel_name, _, sel_trunc = parse_codex_picker_selected(cur_plain)
-        last_row = sel_name
         if sel_name is None:
-            saw_clipped_empty = True
+            saw_clipped_empty = not any(line.startswith("›") for line in rows)
             break
         if codex_picker_row_matches(
             sel_name,
@@ -2521,9 +2559,7 @@ def _switch_codex_pane_once(
             )
         else:
             result["status"] = "failed"
-            result["reason"] = (
-                f"target {target_theme!r} not selectable in filtered picker (last_row={last_row!r})"
-            )
+            result["reason"] = f"target {target_theme!r} not selectable in filtered picker"
         return result
 
     # 5. Confirm selection with Enter and run 3-point post-verification.

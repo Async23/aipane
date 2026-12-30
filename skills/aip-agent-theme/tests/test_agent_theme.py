@@ -1114,6 +1114,93 @@ class CodexTests(unittest.TestCase):
             )
         )
 
+    def test_codex_switch_ignores_messages_above_the_current_picker(self) -> None:
+        histories = [
+            ["› Can you check the output?", "  Done."],
+            ["› rose-pine-dawn (current)"],
+            ["  Select Syntax Theme", "› rose-pine-dawn (current)", "  enter select · esc back"],
+            ["› Why does /theme say no matches?", "  no matches"],
+        ]
+        for history in histories:
+            with self.subTest(history=history):
+                pane = _make_pane("%55", agent="codex", width=150, height=29)
+                state = {"info": pane, "theme": "kanagawa", "above": history}
+                tmux = FakeTmux({"%55": state})
+                result = mod.switch_codex_pane(
+                    tmux, pane, "rose-pine-dawn", available_themes=["kanagawa", "rose-pine-dawn"],
+                    palette_cache={}, sleep_fn=lambda _: None,
+                )
+                self.assertEqual(result["status"], "switched", result)
+                self.assertEqual(result["before_theme"], "kanagawa")
+                self.assertEqual(state["theme"], "rose-pine-dawn")
+                self.assertFalse(state["picker_open"])
+                self.assertEqual(tmux.sent_events.count(("%55", "literal", "/theme")), 1)
+
+    def test_codex_picker_needs_one_visible_selection_inside_the_panel(self) -> None:
+        history = "› rose-pine-dawn (current)\n"
+        footer = "\n  enter select · esc back"
+        for body in (
+            "  Select Syntax Theme\n  rose-pine-dawn",
+            "  Select Syntax Theme\n› github\n› rose-pine-dawn",
+            "  Select Model\n› github",
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(
+                    mod.parse_codex_picker_selected(history + body + footer),
+                    (None, False, False),
+                )
+        # The selection can be above the last 18 visible lines on tall terminals.
+        tall = "  Select Syntax Theme\n  Type to filter themes...\n› github (current)\n"
+        tall += "  other\n" * 24
+        self.assertEqual(mod.parse_codex_picker_selected(tall + footer), ("github", True, False))
+
+    def test_codex_clipped_list_does_not_confirm_a_message_matching_the_target(self) -> None:
+        pane = _make_pane("%56", agent="codex", height=8)
+        state = {
+            "info": pane, "theme": "kanagawa",
+            "above": ["› rose-pine-dawn"], "clip_picker_rows": True,
+        }
+        tmux = FakeTmux({"%56": state})
+        result = mod.switch_codex_pane(
+            tmux, pane, "rose-pine-dawn", available_themes=["kanagawa", "rose-pine-dawn"],
+            palette_cache={}, allow_temp_resize=False, sleep_fn=lambda _: None,
+        )
+        self.assertEqual(result["status"], "skipped")
+        self.assertEqual(state["theme"], "kanagawa")
+        self.assertFalse(state["picker_open"])
+        self.assertEqual(tmux.sent_events.count(("%56", "key", "Enter")), 1)
+
+    def test_codex_dropped_command_cannot_be_echoed_by_history(self) -> None:
+        pane = _make_pane("%57", agent="codex", width=100)
+        state = {"info": pane, "theme": "kanagawa", "above": ["› /theme"]}
+        tmux = FakeTmux({"%57": state})
+        tmux.send_literal = lambda *_: None
+        result = mod.switch_codex_pane(
+            tmux, pane, "github", available_themes=["kanagawa", "github"],
+            palette_cache={}, timeout=0.01, sleep_fn=lambda _: None,
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertNotIn(("%57", "key", "Enter"), tmux.sent_events)
+
+    def test_codex_does_not_send_keys_if_the_picker_disappears_after_filtering(self) -> None:
+        pane = _make_pane("%58", agent="codex", width=120)
+        state = {"info": pane, "theme": "kanagawa", "above": ["› github"]}
+        tmux = FakeTmux({"%58": state})
+
+        def close_after_filter(_delay: float) -> None:
+            if state.get("picker_query") == "github":
+                state["picker_open"] = False
+                state["prompt_text"] = "new draft"
+
+        result = mod.switch_codex_pane(
+            tmux, pane, "github", available_themes=["kanagawa", "github"],
+            palette_cache={}, sleep_fn=close_after_filter,
+        )
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(tmux.sent_events[-1], ("%58", "literal", "github"))
+        self.assertEqual(state["prompt_text"], "new draft")
+        self.assertEqual(state["theme"], "kanagawa")
+
     def test_codex_switch_substring_collision_and_palette_cache(self) -> None:
         avail = [
             "base16",
@@ -1421,6 +1508,7 @@ class LiveTmuxEndToEndTests(unittest.TestCase):
                 if picker_open:
                     items = filtered()
                     lines = [
+                        "› An earlier message containing no matches",
                         "  Select Syntax Theme",
                         "  Custom .tmTheme files can be added to the ~/.codex/themes directory.",
                         "",
@@ -2025,6 +2113,31 @@ class TempEnlargeAndRetryTests(unittest.TestCase):
         self.assertEqual(res["status"], "switched")
         self.assertTrue(res.get("retried"))
         self.assertNotIn("temp_enlarged", res)
+
+    def test_codex_retries_a_dropped_filter_without_stepping_through_the_full_list(self) -> None:
+        pane = _make_pane("%92", agent="codex", width=120)
+        state = {"info": pane, "theme": "kanagawa", "above": ["› github"]}
+        tmux = FakeTmux({"%92": state})
+        send = tmux.send_literal
+        dropped = False
+
+        def drop_first_filter(pane_id: str, text: str) -> None:
+            nonlocal dropped
+            if text == "github" and not dropped:
+                dropped = True
+                return
+            send(pane_id, text)
+
+        tmux.send_literal = drop_first_filter
+        result = mod.switch_codex_pane(
+            tmux, pane, "github", available_themes=["kanagawa", "github"],
+            palette_cache={}, timeout=0.01, sleep_fn=lambda _: None,
+        )
+        self.assertNotIn(("%92", "key", "Down"), tmux.sent_events)
+        self.assertTrue(result.get("retried"))
+        self.assertEqual(result["status"], "switched")
+        self.assertEqual(state["theme"], "github")
+        self.assertFalse(state["picker_open"])
 
     def test_temporary_enlarge_restores_on_exception_and_never_touches_modal(self) -> None:
         class SpyGeometryTmux:
