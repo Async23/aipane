@@ -1,23 +1,13 @@
 import re
 import time
-import uuid
 
 from . import antigravity
 from .config import FETCH_PROVIDERS, Config
 from .credentials import Credentials
 from .errors import SearchError
 from .http import Http
+from .operations import OPERATIONS, build_request
 from .results import grok_results, page, sources
-
-ENDPOINTS = {
-    "kimi_search": "https://api.kimi.com/coding/v1/search",
-    "kimi_fetch": "https://api.kimi.com/coding/v1/fetch",
-    "deepseek_search": "https://api.deepseek.com/v1/tools/search",
-    "deepseek_fetch": "https://api.deepseek.com/v1/tools/fetch",
-    "codex": "https://chatgpt.com/backend-api/codex/alpha/search",
-    "grok": "https://api.x.ai/v1/responses",
-    "minimax": "https://api.minimax.cn/v1/coding_plan/search",
-}
 
 # Some readers return a successful HTTP response containing only the interstitial.
 _BLOCK_PAGE = re.compile(
@@ -65,38 +55,47 @@ class Providers:
                     continue
                 raise
 
+    def send(self, provider, operation, payload, timeout):
+        """Send one prepared request. Only the compatibility interface projects results."""
+        spec = OPERATIONS[provider][operation]
+        if provider == "agy":
+            return antigravity.run(payload["argv"], timeout, raw=self.raw)
+        return self._post(provider, spec.endpoint, payload, timeout, markdown=spec.markdown)
+
+    def _request(self, provider, operation, value, timeout, **options):
+        payload = build_request(self.config, provider, operation, value, timeout=timeout, **options)
+        return self.send(provider, operation, payload, timeout)
+
     def search(
         self, provider, query, *, limit, kind, timeout, deepseek_content=False, codex_length=None
     ):
         if kind == "x" and provider != "grok":
             raise SearchError("unsupported_operation", "X 搜索仅由 Grok 提供")
         if provider == "grok":
-            return self._grok_search(query, limit, kind, timeout)
+            tool = "x_search" if kind == "x" else "web_search"
+            prompt = (
+                f"Search for: {query}\nReturn up to {limit} relevant source URLs with citations."
+            )
+            data = self._request(provider, tool, prompt, timeout, max_output_tokens=1200)
+            return grok_results(self._object(data), limit, tool)
         if provider == "google":
             rows, answer, usage = antigravity.web_search(query, limit, timeout, raw=self.raw)
             return page(sources(rows, provider), limit, answer=answer, usage=usage)
-        if provider == "minimax":
-            data = self._post(provider, ENDPOINTS[provider], {"q": query}, timeout)
-            rows = self._minimax_rows(self._object(data))
-        elif provider == "codex":
-            payload = self._codex_payload(
-                {"search_query": [{"q": query}], "response_length": codex_length or "short"}
-            )
-            data = self._post(provider, ENDPOINTS[provider], payload, timeout)
-            rows = self._object(data).get("results")
-        elif provider == "kimi":
-            data = self._post(provider, ENDPOINTS["kimi_search"], {"text_query": query}, timeout)
-            rows = self._object(data).get("search_results")
-        elif provider == "deepseek":
-            data = self._post(
-                provider,
-                ENDPOINTS["deepseek_search"],
-                {"query": query, "count": limit, "need_content": deepseek_content},
-                timeout,
-            )
-            rows = self._object(data).get("results")
-        else:
+        if provider not in OPERATIONS:
             raise SearchError("invalid_provider", f"未知提供方：{provider}")
+        operation, options = "search", {}
+        if provider == "codex":
+            operation, options = "search_query", {"response_length": codex_length or "short"}
+        elif provider == "deepseek":
+            options = {"count": limit, "need_content": deepseek_content}
+        data = self._object(self._request(provider, operation, query, timeout, **options))
+        if provider == "minimax":
+            self.check_minimax(data)
+            rows = data.get("organic")
+            if isinstance(rows, list):
+                rows = [{**row, "url": row.get("link")} for row in rows if isinstance(row, dict)]
+        else:
+            rows = data.get("search_results" if provider == "kimi" else "results")
         if not isinstance(rows, list):
             raise SearchError("invalid_response", f"{provider} 没有返回搜索结果数组")
         result = page(sources(rows, provider, include_content=deepseek_content), limit)
@@ -110,21 +109,18 @@ class Providers:
                 "unsupported_operation", f"{provider} 不支持 fetch，请选 kimi、deepseek 或 codex"
             )
         if provider == "codex":
-            payload = self._codex_payload({"open": [{"ref_id": url}], "response_length": "long"})
-            data = self._object(self._post(provider, ENDPOINTS[provider], payload, timeout))
+            data = self._object(
+                self._request(provider, "open", url, timeout, response_length="long")
+            )
             content = data.get("output")
             title = url
             content_format = "codex_page"
         elif provider == "deepseek":
-            data = self._object(
-                self._post(provider, ENDPOINTS["deepseek_fetch"], {"url": url}, timeout)
-            )
+            data = self._object(self._request(provider, "fetch", url, timeout))
             content, title = data.get("content"), data.get("title", url)
             content_format = "markdown"
         else:
-            content = self._post(
-                provider, ENDPOINTS["kimi_fetch"], {"url": url}, timeout, markdown=True
-            )
+            content = self._request(provider, "fetch", url, timeout)
             title, content_format = url, "markdown"
         if not isinstance(content, str) or not content.strip():
             raise SearchError("empty_content", f"{provider} 没有返回网页正文")
@@ -140,8 +136,8 @@ class Providers:
         }
 
     @staticmethod
-    def _minimax_rows(data):
-        # M Plan can return a business error with HTTP 200. Never echo status_msg or the Key.
+    def check_minimax(data):
+        # M Plan can return a business error with HTTP 200. Keep diagnostics code-only.
         base = data.get("base_resp")
         if not isinstance(base, dict) or type(base.get("status_code")) is not int:
             raise SearchError("invalid_response", "MiniMax 缺少有效状态码")
@@ -157,37 +153,6 @@ class Providers:
                 2049: "unauthorized",
             }.get(status, "upstream_error")
             raise SearchError(code, f"MiniMax M Plan 搜索失败（服务码 {status}）")
-        rows = data.get("organic")
-        if not isinstance(rows, list):
-            raise SearchError("invalid_response", "MiniMax 缺少 organic 搜索结果")
-        return [{**row, "url": row.get("link")} for row in rows if isinstance(row, dict)]
-
-    def _codex_payload(self, commands):
-        payload = {
-            "id": str(uuid.uuid4()),
-            "model": self.config.model("codex"),
-            "commands": commands,
-        }
-        if self.config.codex_effort:
-            payload["reasoning"] = {"effort": self.config.codex_effort}
-        return payload
-
-    def _grok_search(self, query, limit, kind, timeout):
-        tool = "x_search" if kind == "x" else "web_search"
-        payload = {
-            "model": self.config.model("grok"),
-            "input": (
-                f"Search for: {query}\nReturn up to {limit} relevant source URLs with citations."
-            ),
-            "tools": [{"type": tool}],
-            "tool_choice": "required",
-            "max_output_tokens": 1200,
-            "store": False,
-        }
-        if self.config.grok_effort:
-            payload["reasoning"] = {"effort": self.config.grok_effort}
-        data = self._object(self._post("grok", ENDPOINTS["grok"], payload, timeout))
-        return grok_results(data, limit, tool)
 
     @staticmethod
     def _object(data):

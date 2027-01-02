@@ -3,16 +3,18 @@ import json
 import sys
 from pathlib import Path
 
-from . import __version__, stats
+from . import __version__, direct, stats
 from .config import KEY_PROVIDERS, PROVIDERS, load_config
 from .credentials import Credentials
 from .engine import SearchEngine
 from .errors import SearchError, redact
+from .operations import OPERATIONS
 
 
 def parser():
     root = argparse.ArgumentParser(
-        prog="aip-web-search", description="统一使用本机 Agent 凭证进行网页搜索与抓取"
+        prog="aip-web-search",
+        description="运行 aip-web-search 查看本机目录。按渠道调用，输出脱敏后的上游 JSON 或文本。",
     )
     root.add_argument("--version", action="version", version=__version__)
     commands = root.add_subparsers(dest="command", required=True)
@@ -21,7 +23,9 @@ def parser():
         command.add_argument("--json", action="store_true", help="输出结构化 JSON")
         command.add_argument("--config", type=Path, help="指定路由配置 TOML 文件")
 
-    search = commands.add_parser("search", help="搜索网页或 X 内容")
+    common(commands.add_parser("catalog", help="离线列出已接入的操作、示例和配置状态"))
+    direct.register(commands)
+    search = commands.add_parser("search", help="旧版兼容，默认并行搜索并整理结果")
     common(search)
     search.add_argument("query", help="搜索内容，可包含提供方支持的 site: 等语法")
     search.add_argument(
@@ -51,7 +55,7 @@ def parser():
         help="设置 Codex 摘录长度并返回原文摘录，输出 JSON",
     )
 
-    fetch = commands.add_parser("fetch", help="提取公网网页正文")
+    fetch = commands.add_parser("fetch", help="旧版兼容，默认换源并裁剪正文")
     common(fetch)
     fetch.add_argument("url")
     fetch.add_argument(
@@ -109,10 +113,12 @@ def display(result, as_json):
     if result.get("operation") == "stats":
         print("渠道  操作  成功/调用  成功率  平均耗时  展示/候选链接")
         for row in result["totals"]:
+            counts = f"{row['returned']}/{row['available_results']}"
+            if row["operation"].startswith("direct."):
+                counts = "—"
             print(
                 f"{row['provider']}  {row['operation']}  {row['successes']}/{row['calls']}  "
-                f"{row['success_pct']}%  {row['avg_ms']}ms  "
-                f"{row['returned']}/{row['available_results']}"
+                f"{row['success_pct']}%  {row['avg_ms']}ms  {counts}"
             )
         return
     if result.get("stats_warning"):
@@ -146,7 +152,18 @@ def display(result, as_json):
 
 
 def main(argv=None):
-    args = parser().parse_args(argv)
+    argv = sys.argv[1:] if argv is None else argv
+    root = parser()
+    args, extra = root.parse_known_args(argv or ["catalog"])
+    if extra:
+        if args.command in OPERATIONS:
+            name = f"{args.command} {args.operation}"
+            flag = next((x.split("=")[0] for x in extra if x.startswith("--")), "")
+            reason = f"未接入参数 {flag}" if flag else "位置参数多余"
+            root.error(f"{name} {reason}。请查看 aip-web-search {name} --help")
+        root.error("unrecognized arguments: " + " ".join(extra))
+    if args.command in OPERATIONS:
+        args.json = True
     records = [] if getattr(args, "raw", False) else None
     if records is not None or (
         args.command == "search" and (args.deepseek_content or args.codex_length)
@@ -157,6 +174,17 @@ def main(argv=None):
             display(stats.summary(load_config()), args.json)
             return 0
         config = load_config(args.config)
+        if args.command == "catalog":
+            data = direct.catalog(config)
+            if args.json:
+                display(data, True)
+            else:
+                direct.show_catalog(data)
+            return 0
+        if args.command in OPERATIONS:
+            result = direct.execute(config, args)
+            display(result, True)
+            return 1 if "error" in result else 0
         engine = SearchEngine(config, raw=records)
         if args.command == "mcp":
             try:
@@ -200,6 +228,10 @@ def main(argv=None):
         display(result, args.json)
         return 0 if result["ok"] else 1
     except SearchError as error:
+        if args.command in OPERATIONS:
+            meta = {"provider": args.command, "operation": args.operation}
+            display({"meta": meta, "error": error.to_dict()}, True)
+            return 2
         display(
             {"schema_version": 1, "ok": False, "error": error.to_dict()},
             getattr(args, "json", False),

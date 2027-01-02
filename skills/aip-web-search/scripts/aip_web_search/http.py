@@ -1,9 +1,10 @@
 import json
 import urllib.error
 import urllib.request
+from http.client import HTTPException
 
 from . import __version__
-from .errors import SearchError, redact, sanitized
+from .errors import SearchError, export_part, redact
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -37,7 +38,7 @@ class Http:
             exchange["request"] = {
                 "method": "POST",
                 "url": url,
-                "body": sanitized(payload, secrets),
+                "body": export_part(exchange, "request", payload, secrets),
             }
         try:
             with self.opener.open(request, timeout=timeout) as response:
@@ -47,7 +48,13 @@ class Http:
                 raw = response.read(8 * 1024 * 1024 + 1)
                 if len(raw) > 8 * 1024 * 1024:
                     raise SearchError("response_too_large", "提供方返回内容超过 8 MiB")
-                data = raw.decode("utf-8", errors="replace")
+                length = response.headers.get("Content-Length")
+                if length and length.isdigit() and int(length) != len(raw):
+                    raise SearchError("incomplete_response", "接收长度与 HTTP Content-Length 不符")
+                try:
+                    data = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    raise SearchError("invalid_response", "上游响应不是有效的 UTF-8 文本") from None
                 if "json" in response.headers.get("Content-Type", "").lower():
                     try:
                         data = json.loads(data)
@@ -55,7 +62,7 @@ class Http:
                         raise SearchError("invalid_response", "提供方没有返回有效 JSON") from None
                 if exchange is not None:
                     try:
-                        data = sanitized(data, secrets)
+                        data = export_part(exchange, "response", data, secrets)
                     except RecursionError:
                         raise SearchError("invalid_response", "上游 JSON 嵌套过深") from None
                     exchange["response"] = data
@@ -65,7 +72,7 @@ class Http:
                 exchange["status"] = error.code
             try:
                 raw = error.read(4096).decode("utf-8", errors="replace")
-            except OSError:
+            except (OSError, HTTPException):
                 raw = ""
             finally:
                 error.close()
@@ -79,5 +86,7 @@ class Http:
             raise SearchError(code, message or f"HTTP {error.code}", status=error.code) from None
         except TimeoutError:
             raise SearchError("timeout", "提供方请求超时") from None
+        except HTTPException:
+            raise SearchError("invalid_response", "HTTP 响应不完整或格式异常") from None
         except (urllib.error.URLError, OSError) as error:
             raise SearchError("network_error", redact(str(error), secrets)[:500]) from None

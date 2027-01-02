@@ -36,14 +36,16 @@ npx skills add Async23/aipane --skill aip-cold-critique
 
 #### 多渠道联网搜索
 
-[`aip-web-search`](skills/aip-web-search/SKILL.md) 默认并行搜索已配置的渠道，各家可能分别计费。用 `--provider` 指定一家，或用 `aip-web-search stats` 查看本机累计调用统计。五家服务由本机直接请求，Google 搜索由官方 Antigravity CLI 执行。金色虚线表示 Codex 和 Grok 按需刷新登录态。
+运行 [`aip-web-search`](skills/aip-web-search/SKILL.md) 离线查看本机配置和已接入的操作。按渠道调用时只请求选中的一家，是否并行检索或换源由当前 Agent 决定。各家可能分别计费。
+
+用 `aip-web-search deepseek search "RFC 9309" --count 3 --dry-run` 预览请求。去掉 `--dry-run` 后，`response` 保留脱敏后的上游数据，包括原顺序、重复链接和各个文本字段。
+
+图中实线表示可选路径，金色虚线表示按需续期。图下方的 Kimi → DeepSeek 顺序仅适用于旧版自动读页。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="skills/aip-web-search/assets/architecture-dark.png">
   <img src="skills/aip-web-search/assets/architecture-light.png" alt="搜索技能指导当前 Agent 启动 aip-web-search。五家服务直连，Google 通过本机 Antigravity 搜索。" width="100%">
 </picture>
-
-本机搜索或抓取时加上 `--raw`，就能同时查看脱敏后的上游记录。例如只展示了前 5 条时，可以直接检查同一次请求拿到的其余链接。
 
 [安装与示例](skills/aip-web-search/references/usage.md) · [接口和权限说明](skills/aip-web-search/references/architecture.md)
 

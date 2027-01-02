@@ -219,8 +219,8 @@ def validate_url(url):
         if (
             value.scheme not in ("http", "https")
             or not value.hostname
-            or value.username
-            or value.password
+            or value.username is not None
+            or value.password is not None
         ):
             raise ValueError
         hostname = value.hostname.lower()

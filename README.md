@@ -36,14 +36,16 @@ npx skills add Async23/aipane --skill aip-cold-critique
 
 #### Web search across six providers
 
-[`aip-web-search`](skills/aip-web-search/SKILL.md) searches configured providers in parallel by default. Each provider may charge for the request. Use `--provider` to select one or `aip-web-search stats` to see local usage totals. The CLI calls five services directly and uses the official Antigravity CLI for Google. The dashed lines show when Codex and Grok renew a login.
+Run [`aip-web-search`](skills/aip-web-search/SKILL.md) to see local configuration and available operations offline. Each provider command sends one request to the selected service. The agent chooses when to use another service. Each may charge separately.
+
+Try `aip-web-search deepseek search "RFC 9309" --count 3 --dry-run` to preview the request. Omit `--dry-run` to get the redacted provider payload in `response`, with the original order, repeated links and separate text fields intact.
+
+The diagram shows the five direct connections and the local Antigravity CLI. The Kimi → DeepSeek order only applies to legacy automatic fetches.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="skills/aip-web-search/assets/architecture-dark.png">
   <img src="skills/aip-web-search/assets/architecture-light.png" alt="The skill guides the active agent to run aip-web-search. MiniMax, Kimi, DeepSeek, Codex and Grok receive direct requests. Google uses a local Antigravity agent." width="100%">
 </picture>
-
-Add `--raw` to a local search or fetch to inspect the redacted provider response alongside the usual results. This lets you check links beyond the display limit without repeating a search.
 
 [Setup and examples](skills/aip-web-search/references/usage.md) · [Provider capabilities](skills/aip-web-search/references/architecture.md)
 

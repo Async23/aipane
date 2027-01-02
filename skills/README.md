@@ -28,11 +28,13 @@
 | 18 | 会话收尾 | `aip-bye` | 说“能关吗”即可核实退出会中断什么、还有什么没收尾，以及新会话能否接手 | 无（纯文档，可独立复用） | [SKILL.md](aip-bye/SKILL.md) |
 | 19 | 独立评审与思考 | `aip-anchor` | 从熟悉的例子理解新知识，辨别类比的边界，找到下次能用的判断线索 | 无（纯文档，可独立复用） | [SKILL.md](aip-anchor/SKILL.md) |
 | 20 | 独立评审与思考 | `aip-quiz` | 把用户当作已经学会的人，直接出题，按回答追问，只补没想通的地方 | 无（纯文档，可独立复用） | [SKILL.md](aip-quiz/SKILL.md) |
-| 21 | 搜索与核实 | `aip-web-search` | 并行搜索已配置的渠道，按需读页或检索 X，保留来源和本机用量统计 | Python 3.11+、PyYAML 6，按需配置对应 Key 或官方 CLI | [SKILL.md](aip-web-search/SKILL.md) |
+| 21 | 搜索与核实 | `aip-web-search` | 按渠道搜索、读页或检索 X，预览请求并保留上游返回的业务字段 | Python 3.11+、PyYAML 6，按需配置对应 Key 或官方 CLI | [SKILL.md](aip-web-search/SKILL.md) |
 
 ### 多渠道联网搜索
 
-[`aip-web-search`](aip-web-search/SKILL.md) 默认并行搜索已配置的渠道，各家可能分别计费。Agent 可为各家分配不同检索词，选定网页后按需读正文。图中每条实线表示一种调用，金色虚线只负责登录续期。
+运行 [`aip-web-search`](aip-web-search/SKILL.md) 离线查看各渠道的操作和配置状态。当前 Agent 按任务选择来源，各家可能分别计费。用 `aip-web-search codex find --help` 查看页内查找示例。
+
+图中实线表示可选路径，金色虚线表示按需续期。图下方的 Kimi → DeepSeek 顺序仅适用于旧版自动读页。
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="aip-web-search/assets/architecture-dark.png">

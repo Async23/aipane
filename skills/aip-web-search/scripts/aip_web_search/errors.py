@@ -64,3 +64,11 @@ def sanitized(value, secrets=()):
     if isinstance(value, str):
         return re.sub(r"(?i)\bBearer\s+[\w.+/=-]+", "Bearer [REDACTED]", redact(value, secrets))
     return value
+
+
+def export_part(exchange, part, value, secrets=()):
+    """Record which part changed without reporting removed values or private paths."""
+    safe = sanitized(value, secrets)
+    if safe != value and part not in exchange.get("redacted", ()):
+        exchange.setdefault("redacted", []).append(part)
+    return safe
